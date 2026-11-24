@@ -921,6 +921,11 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 		}
 		if s.direct {
 			applyDirectMode(&req)
+		} else {
+			// Orchestrated goals (/fanout) follow $UTA_ISOLATION. A direct
+			// conversation stays in the working directory: its later turns
+			// resume the worker's session there.
+			req.Isolation = envIsolation(s.app)
 		}
 		engine.ApplyProfile(&req, s.mode)
 		req.Env = append(req.Env, modelEnv...)

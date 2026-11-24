@@ -35,6 +35,7 @@ func newPRCmd() *cobra.Command {
 		workdir        string
 		subtaskTimeout time.Duration
 		runTimeout     time.Duration
+		isoFlags       isolationFlags
 	)
 
 	cmd := &cobra.Command{
@@ -146,6 +147,7 @@ Examples:
 				PreApproveTools: preApprove,
 				Workdir:         workdir,
 				Env:             subtaskEnv,
+				Isolation:       isoFlags.resolve(cmd, app, nil),
 				HITL: &hitl.Gate{
 					StateDir: app.StateDir,
 					Stdin:    cmd.InOrStdin(),
@@ -274,6 +276,7 @@ Examples:
 	cmd.Flags().StringVar(&workdir, "workdir", "", "working directory (defaults to project root)")
 	cmd.Flags().DurationVar(&subtaskTimeout, "subtask-timeout", 10*time.Minute, "per-subtask timeout")
 	cmd.Flags().DurationVar(&runTimeout, "timeout", 30*time.Minute, "overall run timeout")
+	isoFlags.register(cmd)
 
 	return cmd
 }

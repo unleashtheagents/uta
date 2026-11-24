@@ -30,6 +30,10 @@ const (
 	GatePassed             Kind = "gate_passed"
 	GateFailed             Kind = "gate_failed"
 	ProducerRetried        Kind = "producer_retried"
+	WorkspaceCreated       Kind = "workspace_created" // isolation: a subtask got its own checkout
+	WorkspaceIntegrated    Kind = "workspace_integrated"
+	WorkspaceConflict      Kind = "workspace_conflict"
+	WorkspaceKept          Kind = "workspace_kept"
 	IterationStarted       Kind = "iteration_started"
 	IterationCompleted     Kind = "iteration_completed"
 	CriticStarted          Kind = "critic_started"

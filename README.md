@@ -11,6 +11,7 @@ Status: **pre-alpha**. v1 in active development.
 A single agent CLI is great at one back-and-forth conversation. uta is the layer above:
 
 - **Parallelism.** A planner decomposes a goal into independent subtasks and fans them out. Three subtasks run on three providers concurrently instead of waiting in sequence.
+- **Isolated workspaces.** With `--isolate` every parallel worker gets its own git worktree of your project. Its gate runs there, and its changes are merged into your working directory only when it succeeds — so workers never read each other's half-finished edits, colliding edits are merged or re-run instead of overwritten, and a failed subtask leaves your tree untouched. See [`docs/isolation.md`](docs/isolation.md).
 - **Cross-provider.** Each subtask can target a different CLI or cloud inference endpoint — **Nebius Token Factory (`nebius`)** running **NVIDIA Nemotron** models (`nvidia/Nemotron-3-Ultra-550b-a55b`, `nvidia/nemotron-3-super-120b-a12b`, `nvidia/Nemotron-3_5-Lightning`), Google Antigravity CLI (`agy`) for repo-wide context and deep reasoning, Claude Code for delegation-heavy edits, or anything else via a 30-line YAML descriptor.
 - **Replayable.** Every prompt, tool call, token count, and final answer is recorded in SQLite. `uta sessions` / `uta trajectory <id>` lets you inspect, audit, or resume any run later.
 - **Modes & profiles.** A MissionProfile sets policy per task type (dev / ops / audit / research): allowed tools, HITL triggers, budget caps, retrospective cadence.
@@ -48,6 +49,7 @@ uta doctor                                            # verify environment
 uta providers                                         # list detected agent CLIs (claude, agy, etc.)
 uta run -g "summarize this repo in 5 bullets"         # ad-hoc orchestration (worker auto-selected; -y only for scripts)
 uta run -g "build pipeline" --strategy dag           # DAG orchestration with explicit subtask dependencies
+uta run -g "add tests for every package" --isolate    # each parallel worker in its own git worktree; changes merge back on success
 uta pr -g "add rate limiting" --verify 'go test ./...' # git branch + auto-commit + gh PR creation
 uta serve --web --port 8080                           # interactive local Web Dashboard HTTP server
 uta sessions                                          # list past runs
@@ -112,6 +114,7 @@ uta run -g "add a table-driven test for internal/paths and run go test ./..." --
 uta permissions init                                  # starter .uta/permissions.yaml: allow go test, deny rm -rf, hooks
 uta permissions allow 'run_command(go test *)'        # or answer [a]lways at the prompt
 uta undo --diff                                       # what the last run changed; uta undo restores it
+uta workspaces                                        # isolated workspaces left on disk by failed subtasks; uta workspaces clean
 uta nebius see shot.png "what is broken in this UI?"  # Nemotron Super-VL reads the image
 uta nebius extract https://docs.nebius.com/...        # Tavily Extract: read a page in full
 uta run --direct -g "fix the failing test in pkg/x" --worker nebius   # one Super worker with tools, no planner
@@ -181,7 +184,7 @@ uta init --workflow      # writes an example uta.yaml
 uta run -f uta.yaml -y   # run it
 ```
 
-`uta.yaml` lets you fix the worker/planner/synthesizer, pin subtasks per worker (e.g. Gemini for whole-repo context, Claude for delegation), or skip the planner entirely by listing subtasks inline.
+`uta.yaml` lets you fix the worker/planner/synthesizer, pin subtasks per worker (e.g. Gemini for whole-repo context, Claude for delegation), or skip the planner entirely by listing subtasks inline. `defaults.isolation: worktree` gives each subtask its own workspace ([`docs/isolation.md`](docs/isolation.md)).
 
 ## Add a new agent provider
 
@@ -240,6 +243,7 @@ internal/steer/           # steer language lexer, parser, static checker, format
 internal/provider/        # AgentProvider interface + registry
   builtin/                #   claude.go, agy.go, gemini.go
   declarative/            #   YAML-driven provider
+internal/workspace/       # per-subtask git worktrees: snapshot, three-way merge back, cleanup
 internal/trajectory/      # fan-out event bus + SQLite recorder
 internal/store/           # pure-Go SQLite + content-addressed blobs
 internal/config/          # YAML schemas (workflow + provider descriptor)

@@ -28,6 +28,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
+	"github.com/unleashtheagents/uta/internal/workspace"
 )
 
 // ErrHITLDenied wraps every error returned when a human denied a HITL
@@ -260,6 +261,15 @@ type RunRequest struct {
 	// Empty when the active profile declared no MCP servers or every
 	// probe failed.
 	MCPConfigPath string
+
+	// Isolation gives subtasks private workspaces instead of the shared
+	// Workdir. The zero value keeps the shared directory. Set from
+	// --isolate or defaults.isolation in uta.yaml.
+	Isolation Isolation
+
+	// isolated marks a copy of the request whose Workdir is a subtask's
+	// private workspace. Set by runInWorkspace, read by callProvider.
+	isolated bool
 }
 
 // RunResult is what the supervisor returns once a run is done (success or not).
@@ -428,11 +438,24 @@ func (s *Supervisor) validateRunRequest(req RunRequest) error {
 		return fmt.Errorf("synthesizer %q not registered", synthName)
 	}
 	for i, spec := range req.PreSetSubtasks {
+		if !validSubtaskIsolation(spec.Isolation) {
+			return fmt.Errorf("pre-set subtask %d (%q): unknown isolation %q (expected %q or %q)", i, spec.ID, spec.Isolation, IsolationNone, IsolationWorktree)
+		}
 		if spec.Worker == "" {
 			continue
 		}
 		if _, ok := s.deps.Registry.Get(spec.Worker); !ok {
 			return fmt.Errorf("pre-set subtask %d (%q): worker %q not registered", i, spec.ID, spec.Worker)
+		}
+	}
+	if err := req.Isolation.Validate(); err != nil {
+		return err
+	}
+	// Fail before a session exists when isolation was asked for on a
+	// machine that cannot provide it.
+	if req.Isolation.Enabled() || isolationNeeded(req, Plan{Subtasks: req.PreSetSubtasks}) {
+		if err := workspace.CheckGit(context.Background()); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -547,6 +570,9 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		"goal": req.Goal, "worker": req.WorkerName, "planner": plannerName, "synth": synthName,
 		"max_parallel": req.MaxParallel, "strategy": pickStrategy(req.Strategy, Plan{Subtasks: req.PreSetSubtasks}),
 	}
+	if req.Isolation.Enabled() {
+		goalPayload["isolation"] = req.Isolation.Mode
+	}
 	if req.HandoffFrom != "" {
 		goalPayload["handoff_from"] = req.HandoffFrom
 		if req.HandoffTargetMode != "" {
@@ -590,6 +616,20 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 			"subtasks":      plan.Subtasks,
 			"used_fallback": planFell,
 		})
+	}
+
+	// ----- Workspace isolation -----
+	// Opened once the plan is known: a run whose subtasks all share the
+	// working directory never touches git.
+	if isolationNeeded(req, plan) {
+		iso, isoErr := s.openIsolation(ctx, sessionID, req)
+		if isoErr != nil {
+			s.emit(sessionID, "", trajectory.RunFailed, map[string]any{"reason": isoErr.Error()})
+			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
+			return RunResult{SessionID: sessionID, Status: "failed"}, isoErr
+		}
+		defer iso.mgr.Close()
+		ctx = withIsolation(ctx, iso)
 	}
 
 	// ----- Strategy dispatch -----
@@ -767,10 +807,11 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 		"spec_id": spec.ID, "title": spec.Title, "worker": workerName,
 	})
 
-	subCtx, cancel := context.WithTimeout(ctx, subtaskTimeout(spec, req))
-	defer cancel()
-
-	result, err := s.callProvider(subCtx, sessionID, subtaskID, prov, spec.Prompt, req)
+	result, err := s.runInWorkspace(ctx, sessionID, subtaskID, spec, req, func(wreq RunRequest, note string) (provider.RunResult, error) {
+		subCtx, cancel := context.WithTimeout(ctx, subtaskTimeout(spec, wreq))
+		defer cancel()
+		return s.callProvider(subCtx, sessionID, subtaskID, prov, spec.Prompt+note, wreq)
+	})
 	completedAt := time.Now()
 
 	rawRef := ""
@@ -871,7 +912,7 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 		MaxRetries:      maxRetries,
 		MCPConfigPath:   req.MCPConfigPath,
 		Role:            roleFromContext(ctx),
-		ToolGate:        scopeToolGate(req.ToolGate, sessionID, subtaskID),
+		ToolGate:        scopeToolGate(req.ToolGate, sessionID, subtaskID, req.isolated),
 	}
 	gate := capability.NewGate(req.AllowedTools, req.DeniedTools)
 	hState := hitlStateFromContext(ctx)
@@ -1288,6 +1329,12 @@ func classifyError(err error, runCtx context.Context) string {
 			return "run_timeout"
 		}
 		return "timeout"
+	case errors.Is(err, errRaceLost):
+		return "cancelled"
+	case errors.Is(err, ErrWorkspaceConflict):
+		return "conflict"
+	case errors.Is(err, ErrWorkspace):
+		return "workspace"
 	}
 	return "unknown"
 }
@@ -1341,6 +1388,7 @@ func (s *Supervisor) runRace(ctx context.Context, sessionID string, plan Plan, r
 	var mu sync.Mutex
 	var winner *SubtaskOutcome
 	anyFailed := false
+	var merging atomic.Bool
 
 	subCtx, cancelSubs := context.WithCancelCause(ctx)
 	defer cancelSubs(nil)
@@ -1379,6 +1427,17 @@ func (s *Supervisor) runRace(ctx context.Context, sessionID string, plan Plan, r
 			continue
 		}
 
+		// With isolated workspaces only one racer may reach the working
+		// directory: the first to finish claims the merge, the rest are
+		// turned away even if they finish before the cancellation lands.
+		claimed := false
+		racerCtx := withIntegrationAdmit(subCtx, func() bool {
+			if !claimed {
+				claimed = merging.CompareAndSwap(false, true)
+			}
+			return claimed
+		})
+
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1396,13 +1455,13 @@ func (s *Supervisor) runRace(ctx context.Context, sessionID string, plan Plan, r
 			}
 			defer func() { <-sem }()
 
-			outcome := s.runSubtask(subCtx, sessionID, subtaskID, spec, subtaskWorker, subtaskWorkerName, req)
+			outcome := s.runSubtask(racerCtx, sessionID, subtaskID, spec, subtaskWorker, subtaskWorkerName, req)
 			mu.Lock()
 			outcomes[i] = outcome
 			if !outcome.Failed && outcome.Result != "" && winner == nil {
 				oc := outcome
 				winner = &oc
-				cancelSubs(errors.New("race won by subtask " + spec.ID))
+				cancelSubs(fmt.Errorf("%w by subtask %s", errRaceWon, spec.ID))
 			} else if outcome.Failed {
 				anyFailed = true
 			}
@@ -1550,13 +1609,15 @@ type scopedToolGate struct {
 	inner     provider.ToolGate
 	sessionID string
 	subtaskID string
+	// isolated: the calls run in a subtask's private workspace.
+	isolated bool
 }
 
-func scopeToolGate(g provider.ToolGate, sessionID, subtaskID string) provider.ToolGate {
+func scopeToolGate(g provider.ToolGate, sessionID, subtaskID string, isolated bool) provider.ToolGate {
 	if g == nil {
 		return nil
 	}
-	return &scopedToolGate{inner: g, sessionID: sessionID, subtaskID: subtaskID}
+	return &scopedToolGate{inner: g, sessionID: sessionID, subtaskID: subtaskID, isolated: isolated}
 }
 
 func (g *scopedToolGate) stamp(req provider.ToolRequest) provider.ToolRequest {
@@ -1565,6 +1626,9 @@ func (g *scopedToolGate) stamp(req provider.ToolRequest) provider.ToolRequest {
 	}
 	if req.SubtaskID == "" {
 		req.SubtaskID = g.subtaskID
+	}
+	if g.isolated {
+		req.Isolated = true
 	}
 	return req
 }

@@ -194,6 +194,11 @@ type ToolRequest struct {
 	Arguments string // raw JSON arguments the model produced
 	Summary   string // the one string that matters for rules: the command, the path, the query
 	Workdir   string
+	// Isolated is true when the tool runs in a per-subtask workspace
+	// (Workdir) instead of the run's working directory. The engine sets it;
+	// gates use it to act on the workspace, and to leave undo points to the
+	// engine, which records them when the workspace is merged back.
+	Isolated bool
 }
 
 // ToolDecision is the gate's answer to a ToolRequest.

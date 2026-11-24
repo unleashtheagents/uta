@@ -170,7 +170,7 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 		Timeout:         req.SubtaskTimeout,
 		PreApproveTools: req.PreApproveTools,
 		MCPConfigPath:   req.MCPConfigPath,
-		ToolGate:        scopeToolGate(req.ToolGate, newSession, subtaskID),
+		ToolGate:        scopeToolGate(req.ToolGate, newSession, subtaskID, false),
 	}
 	gate := capability.NewGate(req.AllowedTools, req.DeniedTools)
 	// HITL state mirrors what Supervisor.Run installs: the approver,

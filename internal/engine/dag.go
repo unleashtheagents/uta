@@ -220,20 +220,61 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 		}
 	}
 
+	lastResult, lastErr := s.runInWorkspace(ctx, sessionID, subtaskID, spec, req, func(wreq RunRequest, note string) (provider.RunResult, error) {
+		return s.runGatedAttempts(ctx, sessionID, subtaskID, spec, prov, wreq, upstreamSummary, note, maxRetries)
+	})
+
+	completedAt := time.Now()
+	rawRef := ""
+	if len(lastResult.RawOutput) > 0 {
+		if ref, perr := s.deps.Blobs.Put(lastResult.RawOutput, providerBlobExt(workerName)); perr == nil {
+			rawRef = ref
+		}
+	}
+
+	if lastErr != nil {
+		kind := classifyError(lastErr, ctx)
+		s.emit(sessionID, subtaskID, trajectory.SubtaskFailed, map[string]any{
+			"spec_id": spec.ID, "error": lastErr.Error(), "kind": kind,
+		})
+		s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+			ID: subtaskID, ProviderSessionID: lastResult.SessionID, Status: "failed",
+			StartedAt: &startedAt, CompletedAt: &completedAt,
+			ResultText: Truncate(lastResult.FinalText, 8000), RawOutputRef: rawRef,
+			Error: lastErr.Error(), ErrorKind: kind,
+		}))
+		return SubtaskOutcome{
+			ID: spec.ID, Title: spec.Title, Worker: workerName,
+			Result: fmt.Sprintf("failed (%s): %v", kind, lastErr), Failed: true,
+		}
+	}
+
+	s.emit(sessionID, subtaskID, trajectory.SubtaskCompleted, map[string]any{
+		"spec_id": spec.ID, "chars": len(lastResult.FinalText), "provider_session_id": lastResult.SessionID,
+		"tokens_in": lastResult.TokensIn, "tokens_out": lastResult.TokensOut, "usd_cents": lastResult.ApproxUSDCents,
+	})
+	s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+		ID: subtaskID, ProviderSessionID: lastResult.SessionID, Status: "completed",
+		StartedAt: &startedAt, CompletedAt: &completedAt,
+		ResultText: Truncate(lastResult.FinalText, 8000), RawOutputRef: rawRef,
+		MetaJSON: subtaskUsageMeta(lastResult.TokensIn, lastResult.TokensOut, lastResult.ApproxUSDCents),
+	}))
+	return SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: workerName, Result: lastResult.FinalText}
+}
+
+// runGatedAttempts runs the subtask's worker and then its gate, re-running
+// the worker with the gate's output while the gate fails and retries remain.
+// Both run in req.Workdir — the shared working directory, or the subtask's
+// own workspace. note is appended to the worker's prompt (it explains a
+// re-run after a workspace conflict).
+func (s *Supervisor) runGatedAttempts(ctx context.Context, sessionID, subtaskID string, spec SubtaskSpec, prov provider.AgentProvider, req RunRequest, upstreamSummary, note string, maxRetries int) (provider.RunResult, error) {
 	var lastResult provider.RunResult
 	var lastErr error
 	var gateOutput string
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		prompt := spec.Prompt
-		if upstreamSummary != "" {
-			prompt = upstreamSummary + prompt
-		}
+		prompt := upstreamSummary + spec.Prompt + note
 		if attempt > 0 && gateOutput != "" {
-			prompt = spec.Prompt
-			if upstreamSummary != "" {
-				prompt = upstreamSummary + prompt
-			}
 			prompt += "\n\n---\nYour previous attempt failed the verification gate (`" + spec.Gate.Cmd + "`). Captured output:\n\n" +
 				gateOutput +
 				"\n\nFix the underlying issue and produce a corrected result. Do not just restate the task."
@@ -284,43 +325,7 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 			break
 		}
 	}
-
-	completedAt := time.Now()
-	rawRef := ""
-	if len(lastResult.RawOutput) > 0 {
-		if ref, perr := s.deps.Blobs.Put(lastResult.RawOutput, providerBlobExt(workerName)); perr == nil {
-			rawRef = ref
-		}
-	}
-
-	if lastErr != nil {
-		kind := classifyError(lastErr, ctx)
-		s.emit(sessionID, subtaskID, trajectory.SubtaskFailed, map[string]any{
-			"spec_id": spec.ID, "error": lastErr.Error(), "kind": kind,
-		})
-		s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
-			ID: subtaskID, ProviderSessionID: lastResult.SessionID, Status: "failed",
-			StartedAt: &startedAt, CompletedAt: &completedAt,
-			ResultText: Truncate(lastResult.FinalText, 8000), RawOutputRef: rawRef,
-			Error: lastErr.Error(), ErrorKind: kind,
-		}))
-		return SubtaskOutcome{
-			ID: spec.ID, Title: spec.Title, Worker: workerName,
-			Result: fmt.Sprintf("failed (%s): %v", kind, lastErr), Failed: true,
-		}
-	}
-
-	s.emit(sessionID, subtaskID, trajectory.SubtaskCompleted, map[string]any{
-		"spec_id": spec.ID, "chars": len(lastResult.FinalText), "provider_session_id": lastResult.SessionID,
-		"tokens_in": lastResult.TokensIn, "tokens_out": lastResult.TokensOut, "usd_cents": lastResult.ApproxUSDCents,
-	})
-	s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
-		ID: subtaskID, ProviderSessionID: lastResult.SessionID, Status: "completed",
-		StartedAt: &startedAt, CompletedAt: &completedAt,
-		ResultText: Truncate(lastResult.FinalText, 8000), RawOutputRef: rawRef,
-		MetaJSON: subtaskUsageMeta(lastResult.TokensIn, lastResult.TokensOut, lastResult.ApproxUSDCents),
-	}))
-	return SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: workerName, Result: lastResult.FinalText}
+	return lastResult, lastErr
 }
 
 // validateDAG checks the plan for missing dep references and cycles.

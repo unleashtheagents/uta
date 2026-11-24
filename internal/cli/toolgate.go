@@ -97,7 +97,10 @@ func (g *toolGate) Check(ctx context.Context, req provider.ToolRequest) (provide
 			return provider.ToolDecision{Allow: false, Reason: reason, Source: "hook"}, nil
 		}
 	}
-	if req.Tool == "write_file" || req.Tool == "edit_file" {
+	// A tool in a subtask's private workspace changes nothing the user can
+	// see yet. The engine records the undo point when (and if) the
+	// workspace is merged into the working directory.
+	if !req.Isolated && (req.Tool == "write_file" || req.Tool == "edit_file") {
 		if err := g.checkpoint(req); err != nil {
 			fmt.Fprintf(g.errw, "[uta] warn: file checkpoint for %s failed: %v\n", req.Summary, err)
 		}
@@ -230,9 +233,16 @@ func (g *toolGate) After(ctx context.Context, req provider.ToolRequest, output s
 }
 
 func (g *toolGate) hookEnv(req provider.ToolRequest, output string, isErr bool) policy.HookEnv {
+	// Hooks run where the tool ran: the subtask's own workspace when the
+	// run is isolated, so a formatter or linter hook sees the files the
+	// tool just touched.
+	workdir := g.workdir
+	if req.Isolated && req.Workdir != "" {
+		workdir = req.Workdir
+	}
 	return policy.HookEnv{
 		Tool: req.Tool, Args: req.Arguments, Summary: req.Summary,
-		Session: req.SessionID, Workdir: g.workdir, Output: output, IsErr: isErr,
+		Session: req.SessionID, Workdir: workdir, Output: output, IsErr: isErr,
 	}
 }
 

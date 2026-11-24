@@ -17,6 +17,10 @@ type SubtaskSpec struct {
 	Needs   []string      `json:"needs,omitempty"`   // DAG dependencies — subtask IDs that must complete first
 	Gate    *Gate         `json:"gate,omitempty"`    // optional verification gate run after the subtask
 	Timeout time.Duration `json:"timeout,omitempty"` // per-subtask override of RunRequest.SubtaskTimeout
+	// Isolation overrides RunRequest.Isolation.Mode for this subtask:
+	// "none" runs it in the shared working directory, "worktree" in its own
+	// workspace. Empty inherits the run's setting.
+	Isolation string `json:"isolation,omitempty"`
 }
 
 // Gate is a verification step that runs after a subtask completes. A non-zero

@@ -65,6 +65,7 @@ func newRunCmd() *cobra.Command {
 		resumeSession  string
 		verifyCmd      string
 		verifyRetries  int
+		isoFlags       isolationFlags
 	)
 
 	cmd := &cobra.Command{
@@ -79,6 +80,9 @@ func newRunCmd() *cobra.Command {
   # drive a workflow file, stream events as JSONL
   uta run -f uta.yaml --print-jsonl
 
+  # parallel workers, each in its own git worktree; changes merge back on success
+  uta run -g "add table tests for every package under internal/" --worker claude --isolate
+
   # re-enter a crashed/cancelled session (completed subtasks are not re-paid)
   uta run --resume-session 1a2b3c4d`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -86,6 +90,7 @@ func newRunCmd() *cobra.Command {
 			var skipSynth bool
 			var workflowGoal string
 			var workflowEnv []string
+			var workflowIsolation *config.WorkflowIsolation
 
 			if workflowFile != "" {
 				wf, err := config.LoadWorkflow(workflowFile)
@@ -93,6 +98,7 @@ func newRunCmd() *cobra.Command {
 					return err
 				}
 				workflowGoal = wf.Goal
+				workflowIsolation = &wf.Defaults.Isolation
 				if workerName == "" {
 					workerName = wf.Defaults.Worker
 				}
@@ -157,7 +163,7 @@ func newRunCmd() *cobra.Command {
 					}
 					spec := engine.SubtaskSpec{
 						ID: id, Title: title, Prompt: st.Prompt, Worker: st.Worker, Needs: st.Needs,
-						Timeout: st.Timeout,
+						Timeout: st.Timeout, Isolation: st.Isolation,
 					}
 					if st.Gate != nil {
 						spec.Gate = &engine.Gate{
@@ -312,6 +318,7 @@ func newRunCmd() *cobra.Command {
 				Strategy:           strategyFlag,
 				Env:                subtaskEnv,
 				MaxWallSeconds:     maxWallSeconds,
+				Isolation:          isoFlags.resolve(cmd, app, workflowIsolation),
 				HITL: &hitl.Gate{
 					StateDir: app.StateDir,
 					Stdin:    cmd.InOrStdin(),
@@ -328,6 +335,9 @@ func newRunCmd() *cobra.Command {
 					return errors.New("--direct cannot be combined with a workflow file that defines subtasks")
 				}
 				applyDirectMode(&req)
+				if req.Isolation.Enabled() {
+					fmt.Fprintln(cmd.ErrOrStderr(), "[uta] note: --direct with isolation runs this turn in a workspace; follow-up turns (uta resume) run in the working directory, and CLI providers such as claude cannot continue a conversation that started elsewhere")
+				}
 			}
 
 			if f, ok := cmd.InOrStdin().(*os.File); ok {
@@ -488,6 +498,7 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&resumeSession, "resume-session", "", "re-enter a crashed/cancelled session: completed subtasks are recovered (not re-paid), the remainder re-runs, synthesis covers the whole plan")
 	cmd.Flags().StringVar(&verifyCmd, "verify", "", "after the run, execute this shell command in the workdir; on non-zero exit, feed its output back to the worker and retry the fix. Put your tests/build here — the single biggest quality lever for local models.")
 	cmd.Flags().IntVar(&verifyRetries, "verify-retries", 2, "max repair attempts when --verify keeps failing")
+	isoFlags.register(cmd)
 
 	return cmd
 }
@@ -726,6 +737,7 @@ func executeHandoffChain(
 			HandoffTargetMode:   match.Handoff.TargetMode,
 			HITL:                baseReq.HITL,
 			ToolGate:            baseReq.ToolGate,
+			Isolation:           baseReq.Isolation,
 		}
 		// ApplyProfile, called below, replaces the budget fields with the
 		// chained mode's own policies — so we do not copy baseReq's caps

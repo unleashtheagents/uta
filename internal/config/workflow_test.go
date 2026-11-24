@@ -564,3 +564,82 @@ func TestExampleWorkflowYAML_LoadsCleanly(t *testing.T) {
 		t.Errorf("defaults.worker: %q", wf.Defaults.Worker)
 	}
 }
+
+func TestLoadWorkflow_IsolationShorthandAndSubtaskOverride(t *testing.T) {
+	path := writeTempWorkflow(t, `
+version: 2
+goal: do the thing
+defaults:
+  worker: claude
+  isolation: worktree
+subtasks:
+  - id: a
+    prompt: build
+  - id: docs
+    prompt: write docs
+    isolation: none
+`)
+	wf, err := LoadWorkflow(path)
+	if err != nil {
+		t.Fatalf("LoadWorkflow: %v", err)
+	}
+	if wf.Defaults.Isolation.Mode != "worktree" {
+		t.Errorf("isolation shorthand: mode = %q, want worktree", wf.Defaults.Isolation.Mode)
+	}
+	if wf.Subtasks[0].Isolation != "" || wf.Subtasks[1].Isolation != "none" {
+		t.Errorf("subtask isolation = %q / %q", wf.Subtasks[0].Isolation, wf.Subtasks[1].Isolation)
+	}
+}
+
+func TestLoadWorkflow_IsolationMapping(t *testing.T) {
+	path := writeTempWorkflow(t, `
+version: 2
+goal: do the thing
+defaults:
+  worker: claude
+  isolation:
+    mode: worktree
+    setup: ["npm ci", "cp \"$UTA_MAIN_WORKDIR/.env\" .env"]
+    include: [dist]
+    exclude: ["*.snap"]
+    on_conflict: fail
+    conflict_retries: 2
+    keep: always
+`)
+	wf, err := LoadWorkflow(path)
+	if err != nil {
+		t.Fatalf("LoadWorkflow: %v", err)
+	}
+	iso := wf.Defaults.Isolation
+	if iso.Mode != "worktree" || len(iso.Setup) != 2 || iso.Setup[0] != "npm ci" ||
+		len(iso.Include) != 1 || iso.Include[0] != "dist" || len(iso.Exclude) != 1 ||
+		iso.OnConflict != "fail" || iso.ConflictRetries != 2 || iso.Keep != "always" {
+		t.Errorf("isolation mapping parsed as %+v", iso)
+	}
+}
+
+func TestLoadWorkflow_IsolationAbsentIsZero(t *testing.T) {
+	path := writeTempWorkflow(t, "version: 2\ngoal: g\ndefaults:\n  worker: claude\n")
+	wf, err := LoadWorkflow(path)
+	if err != nil {
+		t.Fatalf("LoadWorkflow: %v", err)
+	}
+	if wf.Defaults.Isolation.Mode != "" || wf.Defaults.Isolation.Setup != nil {
+		t.Errorf("absent isolation should be the zero value, got %+v", wf.Defaults.Isolation)
+	}
+}
+
+func TestValidate_IsolationRejectsUnknownValues(t *testing.T) {
+	for name, body := range map[string]string{
+		"mode":         "  isolation: container\n",
+		"on_conflict":  "  isolation: {mode: worktree, on_conflict: shrug}\n",
+		"keep":         "  isolation: {mode: worktree, keep: sometimes}\n",
+		"retries":      "  isolation: {mode: worktree, conflict_retries: -1}\n",
+		"subtask mode": "subtasks:\n  - id: a\n    prompt: p\n    isolation: jail\n",
+	} {
+		_, err := LoadWorkflow(writeTempWorkflow(t, "version: 2\ngoal: g\ndefaults:\n  worker: claude\n"+body))
+		if err == nil || !strings.Contains(err.Error(), "isolation") {
+			t.Errorf("%s: expected an isolation validation error, got %v", name, err)
+		}
+	}
+}

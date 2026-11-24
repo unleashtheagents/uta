@@ -39,6 +39,74 @@ type WorkflowDefaults struct {
 	Timeout        time.Duration `yaml:"timeout"`
 	Workdir        string        `yaml:"workdir"`
 	PreApprove     []string      `yaml:"pre_approve"`
+	// Isolation gives each subtask its own workspace; see WorkflowIsolation.
+	Isolation WorkflowIsolation `yaml:"isolation"`
+}
+
+// WorkflowIsolation says where subtasks work. Supports two YAML forms:
+//
+//	isolation: worktree                 # string shorthand for {mode: worktree}
+//
+//	isolation:
+//	  mode: worktree                    # none (default) | worktree
+//	  setup: ["npm ci"]                 # run in each fresh workspace
+//	  include: [".env"]                 # ignored paths to carry in and merge back
+//	  exclude: ["*.snap"]               # paths never carried in or merged back
+//	  on_conflict: retry                # retry (default) | fail
+//	  conflict_retries: 1
+//	  keep: on_failure                  # on_failure (default) | never | always
+//
+// A mapping without mode only supplies the details; --isolate (or
+// UTA_ISOLATION) then switches isolation on.
+type WorkflowIsolation struct {
+	Mode            string   `yaml:"mode"`
+	Setup           []string `yaml:"setup"`
+	Include         []string `yaml:"include"`
+	Exclude         []string `yaml:"exclude"`
+	OnConflict      string   `yaml:"on_conflict"`
+	ConflictRetries int      `yaml:"conflict_retries"`
+	Keep            string   `yaml:"keep"`
+}
+
+// UnmarshalYAML accepts either a plain string (shorthand for {mode:
+// <string>}) or a mapping with the full field set.
+func (w *WorkflowIsolation) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		w.Mode = value.Value
+		return nil
+	}
+	type raw WorkflowIsolation // avoid recursion into our UnmarshalYAML
+	var r raw
+	if err := value.Decode(&r); err != nil {
+		return err
+	}
+	*w = WorkflowIsolation(r)
+	return nil
+}
+
+func (w WorkflowIsolation) validate() error {
+	if !oneOf(w.Mode, "", "none", "worktree") {
+		return fmt.Errorf("defaults.isolation.mode: unknown value %q (expected 'none' or 'worktree')", w.Mode)
+	}
+	if !oneOf(w.OnConflict, "", "retry", "fail") {
+		return fmt.Errorf("defaults.isolation.on_conflict: unknown value %q (expected 'retry' or 'fail')", w.OnConflict)
+	}
+	if !oneOf(w.Keep, "", "never", "on_failure", "always") {
+		return fmt.Errorf("defaults.isolation.keep: unknown value %q (expected 'on_failure', 'never' or 'always')", w.Keep)
+	}
+	if w.ConflictRetries < 0 {
+		return errors.New("defaults.isolation.conflict_retries must be >= 0")
+	}
+	return nil
+}
+
+func oneOf(v string, allowed ...string) bool {
+	for _, a := range allowed {
+		if v == a {
+			return true
+		}
+	}
+	return false
 }
 
 type WorkflowSynthesis struct {
@@ -58,6 +126,8 @@ type WorkflowSubtask struct {
 	Needs   []string      `yaml:"needs"`
 	Gate    *WorkflowGate `yaml:"gate"`
 	Timeout time.Duration `yaml:"timeout"` // optional per-subtask override of defaults.subtask_timeout
+	// Isolation overrides defaults.isolation.mode for this subtask: none | worktree.
+	Isolation string `yaml:"isolation"`
 }
 
 // WorkflowGate is a verification step run after the subtask. Supports two
@@ -150,6 +220,12 @@ func (w *Workflow) Validate() error {
 		if st.Timeout < 0 {
 			return fmt.Errorf("subtask %d (id=%q): timeout must be >= 0", i, st.ID)
 		}
+		if !oneOf(st.Isolation, "", "none", "worktree") {
+			return fmt.Errorf("subtask %d (id=%q): unknown isolation %q (expected 'none' or 'worktree')", i, st.ID, st.Isolation)
+		}
+	}
+	if err := w.Defaults.Isolation.validate(); err != nil {
+		return err
 	}
 	// Validate that every `needs` reference points at a real subtask id.
 	for i, st := range w.Subtasks {
@@ -222,6 +298,15 @@ defaults:
   max_subtasks: 6         # hard cap on the planner's decomposition
   subtask_timeout: 10m
   timeout: 30m
+  # isolation: worktree   # each subtask works in its own git worktree; its changes
+  #                       # are merged back only when it (and its gate) succeeds.
+  #                       # Long form:
+  # isolation:
+  #   mode: worktree
+  #   setup: ["npm ci"]   # run in each fresh workspace (ignored files are not copied)
+  #   include: [".env"]   # ignored paths to carry in and merge back anyway
+  #   on_conflict: retry  # re-run a subtask whose changes collide (or: fail)
+  #   keep: on_failure    # keep a failed subtask's workspace (see: uta workspaces)
 
 synthesis:
   worker: claude          # who writes the final answer (defaults to worker)

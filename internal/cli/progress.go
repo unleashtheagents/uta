@@ -402,6 +402,60 @@ func (r *Renderer) handle(ev trajectory.Event) {
 		delete(r.running, ev.SubtaskID)
 		r.dotLocked(r.yellow("s"))
 
+	case trajectory.WorkspaceIntegrated:
+		// An isolated subtask's changes reached the working directory.
+		var p struct {
+			SpecID     string   `json:"spec_id"`
+			Files      int      `json:"files"`
+			Merged     []string `json:"merged"`
+			LeftBehind []string `json:"left_behind"`
+		}
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			return
+		}
+		if p.Files > 0 {
+			line := fmt.Sprintf("⇢ %s: merged %d file(s) into the working directory", p.SpecID, p.Files)
+			if n := len(p.Merged); n > 0 {
+				line += fmt.Sprintf(" (%d combined with a parallel change)", n)
+			}
+			r.interjectLocked(r.dim(line))
+		}
+		if len(p.LeftBehind) > 0 {
+			r.interjectLocked(r.yellow(fmt.Sprintf("⚠ %s: ignored paths were not merged back: %s (isolation.include carries them)",
+				p.SpecID, strings.Join(p.LeftBehind, ", "))))
+		}
+
+	case trajectory.WorkspaceConflict:
+		var p struct {
+			SpecID    string `json:"spec_id"`
+			Retry     bool   `json:"retry"`
+			Conflicts []struct {
+				Path string `json:"path"`
+			} `json:"conflicts"`
+		}
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			return
+		}
+		paths := make([]string, 0, len(p.Conflicts))
+		for _, c := range p.Conflicts {
+			paths = append(paths, c.Path)
+		}
+		line := fmt.Sprintf("%s: changes collide with a parallel change in %s", p.SpecID, strings.Join(paths, ", "))
+		if p.Retry {
+			r.interjectLocked(r.yellow("⚠ " + line + "; re-running on the current state"))
+		} else {
+			r.interjectLocked(r.red("✗ " + line))
+		}
+
+	case trajectory.WorkspaceKept:
+		var p struct {
+			SpecID string `json:"spec_id"`
+			Dir    string `json:"dir"`
+		}
+		if err := json.Unmarshal(ev.Payload, &p); err == nil && p.Dir != "" {
+			r.interjectLocked(r.dim(fmt.Sprintf("%s: workspace kept at %s (uta workspaces clean removes it)", p.SpecID, p.Dir)))
+		}
+
 	case trajectory.BudgetWarning:
 		var p struct {
 			Message string `json:"message"`
