@@ -22,7 +22,11 @@ import (
 // exists (gen_ai.operation.name, gen_ai.agent.name,
 // gen_ai.usage.input_tokens / output_tokens); uta-specific data uses
 // the uta.* namespace.
-func BuildTrace(sess store.Session, subtasks []store.Subtask, events []store.EventRow) ExportTraceServiceRequest {
+//
+// rootAttrs are appended to the session span. The CLI uses them for the
+// ledger head (see LedgerAttributes), which makes the telemetry backend an
+// independent witness of what the session's event chain ended in.
+func BuildTrace(sess store.Session, subtasks []store.Subtask, events []store.EventRow, rootAttrs ...KeyValue) ExportTraceServiceRequest {
 	traceID := TraceIDFromSession(sess.ID)
 	rootSpanID := SpanIDFrom("session:" + sess.ID)
 
@@ -48,6 +52,7 @@ func BuildTrace(sess store.Session, subtasks []store.Subtask, events []store.Eve
 	if sess.ModeName != "" {
 		root.Attributes = append(root.Attributes, Str("uta.mode", sess.ModeName))
 	}
+	root.Attributes = append(root.Attributes, rootAttrs...)
 
 	spans := []Span{root}
 	spans = append(spans, phaseSpans(sess, events, traceID, rootSpanID)...)
@@ -237,4 +242,28 @@ func statusFor(status string) SpanStatus {
 
 func nanos(t time.Time) string {
 	return itoa64(t.UnixNano())
+}
+
+// LedgerAttributes describes a session's hash chain and attribution for the
+// session span. The principal itself is included only when it was declared
+// through UTA_PRINCIPAL: an address uta merely found in the git
+// configuration stays on the machine unless its owner says otherwise.
+func LedgerAttributes(led store.LedgerSession) []KeyValue {
+	if led.Head == "" {
+		return nil
+	}
+	attrs := []KeyValue{
+		Str("uta.ledger.head", led.Head),
+		Int("uta.ledger.events", led.Count),
+	}
+	if led.Surface != "" {
+		attrs = append(attrs, Str("uta.surface", led.Surface))
+	}
+	if led.PrincipalSource != "" {
+		attrs = append(attrs, Str("uta.principal.source", led.PrincipalSource))
+	}
+	if led.PrincipalSource == "env" && led.PrincipalID != "" {
+		attrs = append(attrs, Str("uta.principal.id", led.PrincipalID))
+	}
+	return attrs
 }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/unleashtheagents/uta/internal/ledger"
 )
 
 // Session is one orchestration run.
@@ -50,14 +52,26 @@ type Subtask struct {
 	MetaJSON          string
 }
 
-// CreateSession persists a freshly-started run row.
+// CreateSession persists a freshly-started run row. The row is sealed with
+// the process's principal and surface, and its chain starts at the seal's
+// genesis hash (see ledger.go).
 func (s *Store) CreateSession(sess Session) error {
+	who := s.principal()
+	genesis := ledger.Genesis(ledger.Seal{
+		SessionID:       sess.ID,
+		CreatedAtNano:   sess.CreatedAt.UnixNano(),
+		PrincipalID:     who.ID,
+		PrincipalSource: who.Source,
+		Surface:         who.Surface,
+	})
 	_, err := s.DB.Exec(
-		`INSERT INTO sessions (id, goal, worker, planner, status, created_at, workflow_path, meta_json, mode_name)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO sessions (id, goal, worker, planner, status, created_at, workflow_path, meta_json, mode_name,
+		                       principal_id, principal_source, surface, ledger_head)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.ID, sess.Goal, sess.Worker, nullable(sess.Planner), sess.Status,
 		sess.CreatedAt.UnixNano(), nullable(sess.WorkflowPath), nonEmpty(sess.MetaJSON, "{}"),
 		nullable(sess.ModeName),
+		who.ID, who.Source, who.Surface, genesis,
 	)
 	return err
 }
@@ -102,18 +116,14 @@ func (s *Store) UpdateSubtask(t Subtask) error {
 	return err
 }
 
-// InsertEvent persists one trajectory event. The seq value must be supplied
-// by the caller (the recorder maintains a monotonic counter per session).
+// InsertEvent persists one trajectory event and chains it to the event
+// before it. The seq value must be supplied by the caller (the recorder
+// maintains a monotonic counter per session).
 func (s *Store) InsertEvent(sessionID, subtaskID string, seq int64, ts time.Time, kind string, payload json.RawMessage) error {
 	if len(payload) == 0 {
 		payload = json.RawMessage("{}")
 	}
-	_, err := s.DB.Exec(
-		`INSERT INTO trajectory_events (session_id, subtask_id, seq, ts, kind, payload_json)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		sessionID, nullable(subtaskID), seq, ts.UnixNano(), kind, string(payload),
-	)
-	return err
+	return s.insertChainedEvent(sessionID, subtaskID, seq, ts, kind, payload)
 }
 
 // ListSessions returns sessions newest-first. limit<=0 means no row cap;

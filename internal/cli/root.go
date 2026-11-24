@@ -16,6 +16,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/orgstate"
 	"github.com/unleashtheagents/uta/internal/paths"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/provider/builtin"
 	"github.com/unleashtheagents/uta/internal/provider/declarative"
@@ -133,6 +134,14 @@ func newApp(_ context.Context) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open store: %w", err)
 	}
+	// Every session this process creates is sealed with who started it and
+	// how (docs/ledger.md). Resolved on first use, so commands that start no
+	// session never ask git.
+	st.SetPrincipal(func() store.Principal {
+		dir, _ := os.Getwd()
+		who := principal.Default(dir)
+		return store.Principal{ID: who.ID, Source: who.Source, Surface: who.Surface}
+	})
 	blobsDir, err := paths.Blobs(app.StateDir)
 	if err != nil {
 		st.Close()
@@ -240,7 +249,7 @@ func Execute() {
 	shellCmd := newShellCmd()
 	addTo("start", newHelloCmd(), newSetupCmd(), newDoctorCmd(), newInitCmd(), newAuthCmd(), newLimitsCmd(), newProvidersCmd(), newNebiusCmd())
 	addTo("orchestrate", newRunCmd(), newPRCmd(), shellCmd, newMissionCmd(), newResumeCmd(), newUndoCmd(), newWorkspacesCmd(), newDiscussCmd(), newImproveCmd(), newAuditCmd(), newEvalCmd(), newShadowCmd(), newHITLCmd())
-	addTo("inspect", newSessionsCmd(), newTrajectoryCmd(), newReplayCmd(), newBenchCmd(), newPerfCmd(), newDashCmd())
+	addTo("inspect", newSessionsCmd(), newTrajectoryCmd(), newLedgerCmd(), newReplayCmd(), newBenchCmd(), newPerfCmd(), newDashCmd())
 	addTo("workspace", newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newPermissionsCmd())
 	addTo("data", newMemoryCmd(), newRecallCmd(), newIdeasCmd(), newExportDBCmd(), newImportCmd())
 	addTo("integrate", newServeCmd())

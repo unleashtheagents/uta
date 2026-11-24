@@ -19,6 +19,9 @@ import (
 type Store struct {
 	DB   *sql.DB
 	Path string
+
+	// who is the attribution new sessions are sealed with; see ledger.go.
+	who principalState
 }
 
 // Open opens (or creates) the SQLite database at path, enables WAL, applies

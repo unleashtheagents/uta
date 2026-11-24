@@ -36,6 +36,17 @@ invoke_agent uta                 root — the whole session
 Failed subtasks map to OTLP status ERROR with the error text as the
 status message; running sessions stay UNSET.
 
+## Ledger head
+
+The session span carries `uta.ledger.head` and `uta.ledger.events`: the hash
+the session's event chain ends in and the number of chained events. A
+collector that has received the trace is therefore a record, outside the
+machine, of what the run's history was at export time; `uta ledger verify
+<session> --expect <head>` checks the local database against it. The span
+also carries `uta.surface` and `uta.principal.source`, and `uta.principal.id`
+only when the principal was declared with `UTA_PRINCIPAL`. See
+[ledger.md](ledger.md).
+
 ## Deterministic ids
 
 Trace and span ids are derived (SHA-256) from session / subtask ids, so

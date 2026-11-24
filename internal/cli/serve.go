@@ -16,6 +16,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/improve"
 	"github.com/unleashtheagents/uta/internal/mcp"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/redact"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/version"
@@ -52,6 +53,7 @@ For client setup, run "uta serve --print-mcp-config <client>" where
 					return err
 				}
 				defer app.Close()
+				app.Store.SetSurface(principal.SurfaceWeb)
 				ctx, cancel := signalContext(cmd.Context())
 				defer cancel()
 				return runWebServer(ctx, app, port, cmd.ErrOrStderr())
@@ -64,6 +66,7 @@ For client setup, run "uta serve --print-mcp-config <client>" where
 				return err
 			}
 			defer app.Close()
+			app.Store.SetSurface(principal.SurfaceMCP)
 
 			server := mcp.NewServer("uta", version.Version)
 			registerMCPTools(server, app)

@@ -134,14 +134,35 @@ func Restore(s *store.Store, blobsDir string, exp *Export, opts ImportOptions) (
 		}
 	}()
 
+	// A session whose export scrubbed some payloads keeps its chain, but
+	// those events no longer match their hashes. The origin says so, and
+	// `uta ledger verify` reports them as unchecked instead of changed.
+	redactedSessions := map[string]bool{}
+	for _, ev := range exp.Events {
+		if ev.Redacted {
+			redactedSessions[ev.SessionID] = true
+		}
+	}
+
 	for _, sess := range exp.Sessions {
+		led := SessionLedger{}
+		origin := ""
+		if sess.Ledger != nil {
+			led = *sess.Ledger
+			origin = "import"
+			if redactedSessions[sess.ID] {
+				origin = "import-redacted"
+			}
+		}
 		_, err := tx.Exec(
-			`INSERT INTO sessions (id, goal, worker, planner, status, created_at, completed_at, final_answer_ref, workflow_path, meta_json)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO sessions (id, goal, worker, planner, status, created_at, completed_at, final_answer_ref, workflow_path, meta_json,
+			                       principal_id, principal_source, surface, ledger_head, ledger_count, ledger_base, ledger_origin)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			sess.ID, sess.Goal, sess.Worker, nullableStr(sess.Planner), sess.Status,
 			sess.CreatedAt.UnixNano(), nullableTime(sess.CompletedAt),
 			nullableStr(rewrite(sess.FinalAnswerRef)), nullableStr(sess.WorkflowPath),
 			defaultStr(sess.MetaJSON, "{}"),
+			led.PrincipalID, led.PrincipalSource, led.Surface, led.Head, led.Count, led.Base, origin,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("insert session %s: %w", sess.ID, err)
@@ -171,10 +192,13 @@ func Restore(s *store.Store, blobsDir string, exp *Export, opts ImportOptions) (
 		if len(payload) == 0 {
 			payload = json.RawMessage("{}")
 		}
+		// The chain fields are restored as recorded, never recomputed: an
+		// import must not be able to launder an edited event.
 		_, err := tx.Exec(
-			`INSERT INTO trajectory_events (session_id, subtask_id, seq, ts, kind, payload_json)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO trajectory_events (session_id, subtask_id, seq, ts, kind, payload_json, ledger_pos, prev_hash, event_hash)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			ev.SessionID, nullableStr(ev.SubtaskID), ev.Seq, ev.Ts.UnixNano(), ev.Kind, string(payload),
+			ev.Pos, ev.PrevHash, ev.Hash,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("insert event seq=%d: %w", ev.Seq, err)

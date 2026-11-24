@@ -21,6 +21,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/provider/builtin"
@@ -127,6 +128,7 @@ inspect providers. Lines starting with '!' run locally in the workdir.`,
 				return err
 			}
 			defer app.Close()
+			app.Store.SetSurface(principal.SurfaceShell)
 
 			detections := app.Registry.DetectAll(cmd.Context())
 			available := availableProviders(app.Registry.Names(), detections)

@@ -86,7 +86,11 @@ the collector.`,
 				if err != nil {
 					return err
 				}
-				trace := otel.BuildTrace(sess, subtasks, events)
+				led, err := app.Store.LedgerSession(id)
+				if err != nil {
+					return err
+				}
+				trace := otel.BuildTrace(sess, subtasks, events, otel.LedgerAttributes(led)...)
 				if otlpEndpoint != "" {
 					return pushOTLP(cmd, otlpEndpoint, trace)
 				}

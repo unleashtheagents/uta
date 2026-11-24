@@ -480,8 +480,8 @@ func dashWebHTML(projectName string) string {
         </div>
         <div class="mode-card">
           <div class="mode-tag">Mode 04 · AUDIT</div>
-          <div class="mode-h">SHA-256 Immutable Ledger</div>
-          <div class="mode-desc">Hash-chained append-only log mapped to EU AI Act Article 12, NIST AI RMF, ISO 42001, and DORA reporting.</div>
+          <div class="mode-h">Hash-Chained Ledger</div>
+          <div class="mode-desc">Every recorded event carries the SHA-256 hash of the one before it and is chained to who started the run. <code>uta ledger verify</code> finds edited, removed and inserted events.</div>
         </div>
       </div>
     </div>

@@ -80,6 +80,19 @@ type SessionRow struct {
 	FinalAnswerRef string     `json:"final_answer_ref,omitempty"`
 	WorkflowPath   string     `json:"workflow_path,omitempty"`
 	MetaJSON       string     `json:"meta_json,omitempty"`
+	// Ledger is the session's chain state (internal/ledger). Absent for a
+	// session recorded before the ledger existed.
+	Ledger *SessionLedger `json:"ledger,omitempty"`
+}
+
+// SessionLedger is what a session's hash chain starts from and ends in.
+type SessionLedger struct {
+	PrincipalID     string `json:"principal_id,omitempty"`
+	PrincipalSource string `json:"principal_source,omitempty"`
+	Surface         string `json:"surface,omitempty"`
+	Head            string `json:"head"`
+	Count           int64  `json:"count"`
+	Base            int64  `json:"base,omitempty"`
 }
 
 // SubtaskRow is the serializable subtask record.
@@ -110,6 +123,13 @@ type EventRow struct {
 	Ts        time.Time       `json:"ts"`
 	Kind      string          `json:"kind"`
 	Payload   json.RawMessage `json:"payload"`
+	// Chain fields; empty for an event recorded before the ledger existed.
+	Pos      int64  `json:"ledger_pos,omitempty"`
+	PrevHash string `json:"prev_hash,omitempty"`
+	Hash     string `json:"event_hash,omitempty"`
+	// Redacted is set when the export scrubbed this payload. The event then
+	// no longer matches its hash; its place in the chain still does.
+	Redacted bool `json:"redacted,omitempty"`
 }
 
 // Options controls Run.
@@ -191,6 +211,20 @@ func Run(s *store.Store, blobsDir string, opts Options) (*Export, error) {
 			WorkflowPath:   sess.WorkflowPath,
 			MetaJSON:       sess.MetaJSON,
 		})
+		led, err := s.LedgerSession(sid)
+		if err != nil {
+			return nil, fmt.Errorf("read ledger state for %s: %w", sid, err)
+		}
+		if led.Head != "" {
+			out.Sessions[len(out.Sessions)-1].Ledger = &SessionLedger{
+				PrincipalID:     led.PrincipalID,
+				PrincipalSource: led.PrincipalSource,
+				Surface:         led.Surface,
+				Head:            led.Head,
+				Count:           led.Count,
+				Base:            led.Base,
+			}
+		}
 
 		subs, err := s.SubtaskListBySession(sid, 0, 0)
 		if err != nil {
@@ -221,7 +255,16 @@ func Run(s *store.Store, blobsDir string, opts Options) (*Export, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read events for %s: %w", sid, err)
 		}
+		chained, err := s.LedgerEvents(sid)
+		if err != nil {
+			return nil, fmt.Errorf("read chain for %s: %w", sid, err)
+		}
+		chainByID := make(map[int64]store.LedgerEvent, len(chained))
+		for _, c := range chained {
+			chainByID[c.ID] = c
+		}
 		for _, ev := range events {
+			c := chainByID[ev.ID]
 			out.Events = append(out.Events, EventRow{
 				SessionID: ev.SessionID,
 				SubtaskID: ev.SubtaskID,
@@ -229,6 +272,9 @@ func Run(s *store.Store, blobsDir string, opts Options) (*Export, error) {
 				Ts:        ev.Ts,
 				Kind:      ev.Kind,
 				Payload:   ev.Payload,
+				Pos:       c.Pos,
+				PrevHash:  c.PrevHash,
+				Hash:      c.Hash,
 			})
 		}
 	}
@@ -326,6 +372,9 @@ func scrubExport(out *Export) redact.Result {
 		}
 		clean, res := redact.Bytes(out.Events[i].Payload)
 		out.Events[i].Payload = clean
+		if res.Total() > 0 && out.Events[i].Hash != "" {
+			out.Events[i].Redacted = true
+		}
 		total.Merge(res)
 	}
 	for base, b64 := range out.Blobs {
