@@ -14,6 +14,8 @@ A single agent CLI is great at one back-and-forth conversation. uta is the layer
 - **Isolated workspaces.** With `--isolate` every parallel worker gets its own git worktree of your project. Its gate runs there, and its changes are merged into your working directory only when it succeeds — so workers never read each other's half-finished edits, colliding edits are merged or re-run instead of overwritten, and a failed subtask leaves your tree untouched. See [`docs/isolation.md`](docs/isolation.md).
 - **Cross-provider.** Each subtask can target a different CLI or cloud inference endpoint — **Nebius Token Factory (`nebius`)** running **NVIDIA Nemotron** models (`nvidia/Nemotron-3-Ultra-550b-a55b`, `nvidia/nemotron-3-super-120b-a12b`, `nvidia/Nemotron-3_5-Lightning`), Google Antigravity CLI (`agy`) for repo-wide context and deep reasoning, Claude Code for delegation-heavy edits, any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, vLLM, a company gateway) through uta's own agent loop with one `uta providers add`, or any other agent CLI via a 30-line YAML descriptor. See [`docs/openai-providers.md`](docs/openai-providers.md).
 - **Replayable.** Every prompt, tool call, token count, and final answer is recorded in SQLite. `uta sessions` / `uta trajectory <id>` lets you inspect, audit, or resume any run later.
+- **Checks that cannot be gamed.** When `--verify` or a gate fails and a worker repairs, a deterministic guard watches the tests, lint suppressions and CI configuration. A deleted or skipped test is put back, and a check that passes only because of a suppression does not count. The rules are a YAML file you can extend. See [`docs/verify-guard.md`](docs/verify-guard.md).
+- **Follows the PR to green.** `uta pr watch` waits for the pull request's CI, feeds the log of a failed step to a worker, pushes the fix and waits again, with a bounded number of fixes, no force-push and no fork PRs. See [`docs/pr-watch.md`](docs/pr-watch.md).
 - **Tamper-evident.** Every recorded event carries the SHA-256 hash of the one before it, and the first is chained to who started the run and how. `uta ledger verify` reports edited, removed and inserted events and names the position. See [`docs/ledger.md`](docs/ledger.md).
 - **Modes & profiles.** A MissionProfile sets policy per task type (dev / ops / audit / research): allowed tools, HITL triggers, budget caps, retrospective cadence.
 - **Bidirectional MCP.** uta can call MCP servers as tools, **and** expose itself as an MCP server so Claude Code, Cursor, etc. can call into uta's planner.
@@ -53,6 +55,7 @@ uta run -g "summarize this repo in 5 bullets"         # ad-hoc orchestration (wo
 uta run -g "build pipeline" --strategy dag           # DAG orchestration with explicit subtask dependencies
 uta run -g "add tests for every package" --isolate    # each parallel worker in its own git worktree; changes merge back on success
 uta pr -g "add rate limiting" --verify 'go test ./...' # git branch + auto-commit + gh PR creation
+uta pr watch --verify 'go test ./...'                 # wait for CI; while a check fails, repair, push, wait again
 uta serve --web --port 8080                           # interactive local Web Dashboard HTTP server
 uta sessions                                          # list past runs
 uta trajectory <id>                                   # the full event timeline
@@ -269,6 +272,8 @@ internal/workspace/       # per-subtask git worktrees: snapshot, three-way merge
 internal/trajectory/      # fan-out event bus + SQLite recorder
 internal/store/           # pure-Go SQLite + content-addressed blobs
 internal/ledger/          # hash chain over a session's events + verification (docs/ledger.md)
+internal/verifyguard/     # keeps repair turns from weakening tests, lint and CI config; rules in default.yaml
+internal/ghpr/            # read-only view of a pull request and its checks through gh
 internal/principal/       # who started a session, and from which surface
 internal/config/          # YAML schemas (workflow + provider descriptor)
 internal/paths/           # ~/.uta resolution

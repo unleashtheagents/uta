@@ -29,6 +29,7 @@ func newPRCmd() *cobra.Command {
 		prTitle        string
 		verifyCmd      string
 		verifyRetries  int
+		guardFlags     verifyGuardFlags
 		draft          bool
 		dryRun         bool
 		preApprove     []string
@@ -53,7 +54,10 @@ Examples:
   uta pr -g "refactor error handling" --branch feat/errors --draft --verify 'go test ./...'
 
   # Dry run: run the mission and branch, but print the proposed PR instead of calling gh
-  uta pr -g "add unit tests for internal/paths" --dry-run`,
+  uta pr -g "add unit tests for internal/paths" --dry-run
+
+  # Afterwards: wait for CI and repair while a check fails
+  uta pr watch --verify 'go test ./...'`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(goal) == "" && len(args) > 0 {
 				goal = strings.Join(args, " ")
@@ -181,6 +185,14 @@ Examples:
 			})
 			go sent.Watch(ctx, bus)
 
+			// Workflow gates get the same protection as --verify: a retry
+			// that weakens the checks is undone and does not pass the gate.
+			gateRules, gerr := guardFlags.rules(app, workdir)
+			if gerr != nil {
+				return gerr
+			}
+			req.GateGuard = gateRules
+
 			result, runErr := sup.Run(ctx, req)
 			if result.SessionID != "" {
 				_ = state.TouchActiveSession(app.StateDir, result.SessionID)
@@ -195,7 +207,12 @@ Examples:
 
 			// Run verify repair loop if --verify is specified
 			if strings.TrimSpace(verifyCmd) != "" {
+				guard, gerr := guardFlags.build(app, workdir)
+				if gerr != nil {
+					return gerr
+				}
 				ok := runVerifyRepair(ctx, verifyConfig{
+					guard:         guard,
 					cmd:           verifyCmd,
 					maxRepairs:    verifyRetries,
 					workdir:       workdir,
@@ -270,6 +287,7 @@ Examples:
 	cmd.Flags().StringVar(&prTitle, "title", "", "Pull Request title (defaults to 'uta: <goal>')")
 	cmd.Flags().StringVar(&verifyCmd, "verify", "", "verification test/build command run before PR creation")
 	cmd.Flags().IntVar(&verifyRetries, "verify-retries", 2, "max repair attempts when --verify keeps failing")
+	guardFlags.register(cmd)
 	cmd.Flags().BoolVar(&draft, "draft", false, "create Pull Request as draft")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "run mission and commit, but print proposed PR instead of calling gh")
 	cmd.Flags().StringSliceVar(&preApprove, "pre-approve", nil, "tools allowed without prompting")
@@ -277,6 +295,7 @@ Examples:
 	cmd.Flags().DurationVar(&subtaskTimeout, "subtask-timeout", 10*time.Minute, "per-subtask timeout")
 	cmd.Flags().DurationVar(&runTimeout, "timeout", 30*time.Minute, "overall run timeout")
 	isoFlags.register(cmd)
+	cmd.AddCommand(newPRWatchCmd())
 
 	return cmd
 }

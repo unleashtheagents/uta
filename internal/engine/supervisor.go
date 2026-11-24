@@ -27,6 +27,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
+	"github.com/unleashtheagents/uta/internal/verifyguard"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 	"github.com/unleashtheagents/uta/internal/workspace"
 )
@@ -266,6 +267,13 @@ type RunRequest struct {
 	// Workdir. The zero value keeps the shared directory. Set from
 	// --isolate or defaults.isolation in uta.yaml.
 	Isolation Isolation
+
+	// GateGuard, when set, watches the files that make up a subtask's
+	// checks while its producer retries after a failed gate. A retry that
+	// weakens them (deletes or skips a test, adds a lint suppression, edits
+	// the CI configuration) is undone where possible and does not count as
+	// a pass. Nil switches the guard off.
+	GateGuard *verifyguard.Rules
 
 	// isolated marks a copy of the request whose Workdir is a subtask's
 	// private workspace. Set by runInWorkspace, read by callProvider.

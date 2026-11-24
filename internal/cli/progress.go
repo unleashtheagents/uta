@@ -457,6 +457,35 @@ func (r *Renderer) handle(ev trajectory.Event) {
 			r.interjectLocked(r.red("✗ " + line))
 		}
 
+	case trajectory.GateTampered:
+		// A retry weakened the checks instead of fixing the code.
+		var p struct {
+			SpecID     string `json:"spec_id"`
+			Restored   int    `json:"restored"`
+			Left       int    `json:"left"`
+			Error      string `json:"error"`
+			Violations []struct {
+				File string `json:"file"`
+			} `json:"violations"`
+		}
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			return
+		}
+		if p.Error != "" {
+			r.interjectLocked(r.yellow("verify guard: " + p.Error))
+			return
+		}
+		files := make([]string, 0, len(p.Violations))
+		seenFile := map[string]bool{}
+		for _, v := range p.Violations {
+			if !seenFile[v.File] {
+				seenFile[v.File] = true
+				files = append(files, v.File)
+			}
+		}
+		r.interjectLocked(r.yellow(fmt.Sprintf("⚑ %s: the retry weakened the checks (%d undone, %d left for the worker): %s",
+			p.SpecID, p.Restored, p.Left, strings.Join(files, ", "))))
+
 	case trajectory.WorkspaceKept:
 		var p struct {
 			SpecID string `json:"spec_id"`

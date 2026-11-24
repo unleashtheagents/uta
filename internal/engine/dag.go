@@ -12,6 +12,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
+	"github.com/unleashtheagents/uta/internal/verifyguard"
 )
 
 // runDAG executes a plan whose subtasks have dependencies (Needs) and may
@@ -272,12 +273,28 @@ func (s *Supervisor) runGatedAttempts(ctx context.Context, sessionID, subtaskID 
 	var lastErr error
 	var gateOutput string
 
+	// guard watches the checks from the first failed gate on. The first
+	// attempt was the work itself and may write tests freely; a retry is a
+	// repair and has to satisfy the checks as they stand.
+	var guard *verifyguard.Guard
+	var guardFeedback string
+	var outstanding []verifyguard.Violation
+
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		prompt := upstreamSummary + spec.Prompt + note
-		if attempt > 0 && gateOutput != "" {
+		if attempt > 0 {
+			// A gate that fails without printing anything (`test -f out.txt`)
+			// still has to tell the worker that it failed.
+			captured := gateOutput
+			if strings.TrimSpace(captured) == "" {
+				captured = "(the command printed nothing)"
+			}
 			prompt += "\n\n---\nYour previous attempt failed the verification gate (`" + spec.Gate.Cmd + "`). Captured output:\n\n" +
-				gateOutput +
+				captured +
 				"\n\nFix the underlying issue and produce a corrected result. Do not just restate the task."
+			if guardFeedback != "" {
+				prompt += "\n\n" + guardFeedback
+			}
 			s.emit(sessionID, subtaskID, trajectory.ProducerRetried, map[string]any{
 				"attempt": attempt, "max_retries": maxRetries, "gate_cmd": spec.Gate.Cmd,
 			})
@@ -297,32 +314,78 @@ func (s *Supervisor) runGatedAttempts(ctx context.Context, sessionID, subtaskID 
 			break
 		}
 
+		guardFeedback, outstanding = "", nil
+		if guard != nil {
+			rep, gerr := guard.Audit()
+			switch {
+			case gerr != nil:
+				s.emit(sessionID, subtaskID, trajectory.GateTampered, map[string]any{
+					"cmd": spec.Gate.Cmd, "attempt": attempt, "error": gerr.Error(),
+				})
+			case !rep.Clean():
+				outstanding = rep.Outstanding()
+				guardFeedback = rep.Feedback()
+				s.emit(sessionID, subtaskID, trajectory.GateTampered, map[string]any{
+					"cmd": spec.Gate.Cmd, "attempt": attempt, "spec_id": spec.ID,
+					"violations": rep.Violations,
+					"restored":   len(rep.Violations) - len(outstanding),
+					"left":       len(outstanding),
+				})
+			}
+		}
+
 		s.emit(sessionID, subtaskID, trajectory.GateStarted, map[string]any{
 			"cmd": spec.Gate.Cmd, "attempt": attempt,
 		})
 		gateRes := runGate(ctx, spec.Gate, req.Workdir)
+		// A gate that exits 0 only because of a change the guard could not
+		// undo has not passed.
+		passed := gateRes.Passed() && len(outstanding) == 0
 		evKind := trajectory.GateFailed
-		if gateRes.Passed() {
+		if passed {
 			evKind = trajectory.GatePassed
 		}
-		s.emit(sessionID, subtaskID, evKind, map[string]any{
+		payload := map[string]any{
 			"cmd":         spec.Gate.Cmd,
 			"exit":        gateRes.ExitCode,
 			"duration_ms": gateRes.Duration.Milliseconds(),
 			"stdout_tail": Truncate(gateRes.Stdout, 2000),
 			"stderr_tail": Truncate(gateRes.Stderr, 2000),
 			"err":         errString(gateRes.Err),
-		})
+		}
+		if gateRes.Passed() && !passed {
+			payload["weakened_checks"] = len(outstanding)
+		}
+		s.emit(sessionID, subtaskID, evKind, payload)
 
-		if gateRes.Passed() {
+		if passed {
 			break
 		}
 
 		gateOutput = gateRes.CombinedOutputTail(4000)
+		if gateRes.Passed() {
+			gateOutput = "The gate now exits 0, but only with changes that weaken the checks still in place. That does not count as a fix."
+		}
 
 		if attempt == maxRetries {
-			lastErr = fmt.Errorf("gate %q failed after %d attempt(s): exit %d", spec.Gate.Cmd, attempt+1, gateRes.ExitCode)
+			if gateRes.Passed() {
+				lastErr = fmt.Errorf("gate %q passes only with weakened checks after %d attempt(s): %s",
+					spec.Gate.Cmd, attempt+1, outstanding[0])
+			} else {
+				lastErr = fmt.Errorf("gate %q failed after %d attempt(s): exit %d", spec.Gate.Cmd, attempt+1, gateRes.ExitCode)
+			}
 			break
+		}
+
+		if guard == nil && req.GateGuard != nil {
+			g := verifyguard.New(req.GateGuard, req.Workdir)
+			if serr := g.Snapshot(); serr != nil {
+				s.emit(sessionID, subtaskID, trajectory.GateTampered, map[string]any{
+					"cmd": spec.Gate.Cmd, "attempt": attempt, "error": "snapshot failed, guard off: " + serr.Error(),
+				})
+			} else {
+				guard = g
+			}
 		}
 	}
 	return lastResult, lastErr

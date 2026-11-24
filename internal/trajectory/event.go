@@ -30,6 +30,7 @@ const (
 	GatePassed             Kind = "gate_passed"
 	GateFailed             Kind = "gate_failed"
 	ProducerRetried        Kind = "producer_retried"
+	GateTampered           Kind = "gate_tampered"     // a retry weakened the checks; see internal/verifyguard
 	WorkspaceCreated       Kind = "workspace_created" // isolation: a subtask got its own checkout
 	WorkspaceIntegrated    Kind = "workspace_integrated"
 	WorkspaceConflict      Kind = "workspace_conflict"

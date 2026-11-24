@@ -23,6 +23,7 @@ import (
 func newImproveCmd() *cobra.Command {
 	var (
 		verifyCmd       string
+		guardFlags      verifyGuardFlags
 		worker          string
 		gatherWorker    string
 		budget          time.Duration
@@ -137,8 +138,14 @@ means running the command again).`,
 				"improve loop · worker=%s · gather-worker=%s · verify=%q · budget=%s · gather-when-empty=%t\n",
 				worker, gatherWorker, verifyCmd, budgetStr(budget), gatherWhenEmpty)
 
+			gateRules, gerr := guardFlags.rules(app, workdir)
+			if gerr != nil {
+				return gerr
+			}
+
 			start := time.Now()
 			loopReq := improve.LoopRequest{
+				GateGuard:       gateRules,
 				Worker:          worker,
 				GatherWorker:    gatherWorker,
 				Workdir:         workdir,
@@ -238,6 +245,7 @@ means running the command again).`,
 			return nil
 		},
 	}
+	guardFlags.register(cmd)
 	cmd.Flags().StringVar(&verifyCmd, "verify", "",
 		"verification command run after each iteration's edits. REQUIRED unless --dry-run.\n"+
 			"Examples: 'go test ./...', 'npm test', 'pytest -q', 'cargo test', 'forge test', 'make verify'")

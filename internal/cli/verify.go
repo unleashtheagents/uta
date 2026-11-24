@@ -6,14 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/trajectory"
+	"github.com/unleashtheagents/uta/internal/verifyguard"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
@@ -36,19 +41,37 @@ type verifyRunner struct {
 	// on an infrastructure failure (the turn couldn't run at all).
 	repair func(ctx context.Context, failure string) error
 	out    io.Writer // operator-facing progress
+	// guard, when set, watches the files that make up the checks while the
+	// worker repairs. A repair that weakens them (deletes or skips a test,
+	// adds a lint suppression, edits the CI configuration) is undone where
+	// possible and never counts as a pass. See docs/verify-guard.md.
+	guard checkGuard
+}
+
+// checkGuard is the part of verifyguard.Guard the loop uses.
+type checkGuard interface {
+	Snapshot() error
+	Audit() (verifyguard.Report, error)
 }
 
 // run drives verify → (repair → verify)* and reports whether the check
 // ultimately passes. Batch-friendly: with latency free, more repair
 // attempts is pure upside for a local model.
 func (v verifyRunner) run(ctx context.Context) bool {
+	guard := v.guard
+	// feedback is what the guard found after the last repair turn, for the
+	// worker; outstanding are the findings it could not undo. While there is
+	// one, a passing check does not count.
+	var feedback string
+	var outstanding []verifyguard.Violation
+
 	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
 			fmt.Fprintln(v.out, "verify: cancelled.")
 			return false
 		}
 		code, tail := v.verify(ctx)
-		if code == 0 {
+		if code == 0 && len(outstanding) == 0 {
 			if attempt == 0 {
 				fmt.Fprintf(v.out, "[uta] verify passed: %s\n", v.cmdLabel)
 			} else {
@@ -56,20 +79,69 @@ func (v verifyRunner) run(ctx context.Context) bool {
 			}
 			return true
 		}
+		if code == 0 {
+			tail = "The command now exits 0, but only with the changes listed below still in place. That does not count as a fix."
+		}
 		if attempt >= v.maxRepairs {
+			if code == 0 {
+				fmt.Fprintf(v.out, "[uta] verify not accepted after %d repair attempt(s): %s passes only with weakened checks:\n",
+					v.maxRepairs, v.cmdLabel)
+				for _, viol := range outstanding {
+					fmt.Fprintf(v.out, "[uta]   %s\n", viol)
+				}
+				return false
+			}
 			fmt.Fprintf(v.out, "[uta] verify still failing after %d repair attempt(s): %s (exit %d)\n",
 				v.maxRepairs, v.cmdLabel, code)
 			return false
 		}
-		fmt.Fprintf(v.out, "[uta] verify failed (exit %d) — repairing, attempt %d/%d…\n",
-			code, attempt+1, v.maxRepairs)
-		if err := v.repair(ctx, tail); err != nil {
+		if code == 0 {
+			fmt.Fprintf(v.out, "[uta] verify passes only with weakened checks — repairing, attempt %d/%d…\n",
+				attempt+1, v.maxRepairs)
+		} else {
+			fmt.Fprintf(v.out, "[uta] verify failed (exit %d) — repairing, attempt %d/%d…\n",
+				code, attempt+1, v.maxRepairs)
+		}
+
+		// The first turn of the run was free to write and change tests: it
+		// was doing the work. From here on the worker is repairing, and the
+		// checks as they are now are what it has to satisfy.
+		if guard != nil && attempt == 0 {
+			if err := guard.Snapshot(); err != nil {
+				fmt.Fprintf(v.out, "[uta] verify guard: off for this run, the snapshot failed: %v\n", err)
+				guard = nil
+			}
+		}
+
+		failure := tail
+		if feedback != "" {
+			failure += "\n\n" + feedback
+		}
+		if err := v.repair(ctx, failure); err != nil {
 			if errors.Is(err, context.Canceled) {
 				fmt.Fprintln(v.out, "verify: repair cancelled.")
 				return false
 			}
 			fmt.Fprintf(v.out, "[uta] verify: repair turn failed to run: %v\n", err)
 			return false
+		}
+
+		feedback, outstanding = "", nil
+		if guard != nil {
+			rep, err := guard.Audit()
+			if err != nil {
+				fmt.Fprintf(v.out, "[uta] verify guard: audit failed: %v\n", err)
+				continue
+			}
+			if !rep.Clean() {
+				outstanding = rep.Outstanding()
+				feedback = rep.Feedback()
+				fmt.Fprintf(v.out, "[uta] verify guard: the repair weakened the checks (%d undone, %d left for the worker):\n",
+					len(rep.Violations)-len(outstanding), len(outstanding))
+				for _, viol := range rep.Violations {
+					fmt.Fprintf(v.out, "[uta]   %s\n", viol)
+				}
+			}
 		}
 	}
 }
@@ -93,6 +165,8 @@ type verifyConfig struct {
 	deniedTools   []string
 	mcpConfigPath string
 	modeName      string
+	// guard watches the checks during repair turns; nil switches it off.
+	guard *verifyguard.Guard
 }
 
 // runVerifyRepair is the production wiring: it executes cfg.cmd in the
@@ -110,6 +184,10 @@ func runVerifyRepair(ctx context.Context, cfg verifyConfig) bool {
 		repair: func(ctx context.Context, failure string) error {
 			return runRepairTurn(ctx, cfg, failure)
 		},
+	}
+	// A nil *Guard must stay a nil interface, or the loop would call it.
+	if cfg.guard != nil {
+		v.guard = cfg.guard
 	}
 	return v.run(ctx)
 }
@@ -152,9 +230,24 @@ func execVerifyCommand(ctx context.Context, cmdline, workdir string, timeout tim
 // skipped — the worker re-reads the (now-broken) files from disk and fixes
 // them, which is why this works for stateless local editors like aider.
 func runRepairTurn(ctx context.Context, cfg verifyConfig, failure string) error {
+	prompt := fmt.Sprintf(
+		"The verification command `%s` is failing. Its output:\n\n%s\n\n"+
+			"Edit the code in the working directory so this command passes. "+
+			"Make the smallest change that fixes it. Do not disable, skip or delete the check itself, "+
+			"do not add lint suppressions, and do not edit the CI or linter configuration: "+
+			"such changes are detected and undone.",
+		cfg.cmd, failure)
+	_, err := runWorkerTurn(ctx, cfg, "repair: make `"+cfg.cmd+"` pass", "fix failing verification", prompt)
+	return err
+}
+
+// runWorkerTurn runs one preset single-subtask turn (no planner, no
+// synthesis) and returns its session id. It is the unit both repair loops
+// are built from: `--verify` and `uta pr watch`.
+func runWorkerTurn(ctx context.Context, cfg verifyConfig, goal, title, prompt string) (string, error) {
 	bus := trajectory.NewBus()
 	rdr := NewRenderer(cfg.errw, cfg.noColor)
-	rdr.ShowGoal("repair: make `"+cfg.cmd+"` pass", cfg.worker)
+	rdr.ShowGoal(goal, cfg.worker)
 	renderDone := rdr.Subscribe(bus)
 
 	sup := engine.New(engine.Deps{
@@ -163,18 +256,13 @@ func runRepairTurn(ctx context.Context, cfg verifyConfig, failure string) error 
 		Recorder:   trajectory.NewRecorder(cfg.app.Store),
 		Bus:        bus,
 		Registry:   cfg.app.Registry,
+		Usage:      cfg.app.Usage,
 		Memory:     memory.NewFromEnv(cfg.app.Store.DB),
 		Whiteboard: whiteboard.New(cfg.app.Store.DB),
 	})
 
-	prompt := fmt.Sprintf(
-		"The verification command `%s` is failing. Its output:\n\n%s\n\n"+
-			"Edit the code in the working directory so this command passes. "+
-			"Make the smallest change that fixes it; do not disable or delete the check itself.",
-		cfg.cmd, failure)
-
-	_, err := sup.Run(ctx, engine.RunRequest{
-		Goal:            "repair: make `" + cfg.cmd + "` pass",
+	res, err := sup.Run(ctx, engine.RunRequest{
+		Goal:            goal,
 		WorkerName:      cfg.worker,
 		MaxParallel:     1,
 		SubtaskTimeout:  cfg.timeout,
@@ -187,14 +275,14 @@ func runRepairTurn(ctx context.Context, cfg verifyConfig, failure string) error 
 		ModeName:        cfg.modeName,
 		SkipSynthesis:   true,
 		PreSetSubtasks: []engine.SubtaskSpec{{
-			ID: "repair", Title: "fix failing verification", Prompt: prompt,
+			ID: "repair", Title: title, Prompt: prompt,
 		}},
 		HITL: &hitl.Gate{StateDir: cfg.app.StateDir, Stdin: cfg.stdin, Stderr: cfg.errw},
 	})
 
 	bus.Shutdown()
 	<-renderDone
-	return err
+	return res.SessionID, err
 }
 
 // systemShell picks the interpreter for user-supplied command lines: sh
@@ -208,4 +296,42 @@ func systemShell() (shell, flag string) {
 		return p, "-c"
 	}
 	return "cmd", "/C"
+}
+
+// verifyGuardFlags is the opt-out every command with a repair loop shares.
+type verifyGuardFlags struct {
+	off bool
+}
+
+func (f *verifyGuardFlags) register(cmd *cobra.Command) {
+	cmd.Flags().BoolVar(&f.off, "no-verify-guard", false,
+		"let repair turns change tests, lint suppressions and CI configuration (by default such changes are undone and do not count as a fix; see docs/verify-guard.md)")
+}
+
+// rules returns the guard's rules for workdir, or nil when the guard is
+// switched off by the flag or by UTA_VERIFY_GUARD=off. A rules file that
+// does not load is an error: a guard that silently fell back to other rules
+// would not be one.
+func (f *verifyGuardFlags) rules(app *App, workdir string) (*verifyguard.Rules, error) {
+	if f.off || verifyGuardDisabledByEnv(os.Getenv("UTA_VERIFY_GUARD")) {
+		return nil, nil
+	}
+	return verifyguard.Load(workdir, app.GlobalHome)
+}
+
+// build returns a guard over workdir, or nil when it is switched off.
+func (f *verifyGuardFlags) build(app *App, workdir string) (*verifyguard.Guard, error) {
+	rules, err := f.rules(app, workdir)
+	if err != nil || rules == nil {
+		return nil, err
+	}
+	return verifyguard.New(rules, workdir), nil
+}
+
+func verifyGuardDisabledByEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "off", "0", "false", "no":
+		return true
+	}
+	return false
 }

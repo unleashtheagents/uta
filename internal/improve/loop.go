@@ -13,6 +13,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/verifyguard"
 )
 
 // ApplyProfile transforms req in-place using the supplied MissionProfile.
@@ -61,6 +62,10 @@ type LoopRequest struct {
 	Env           []string // extra env for every subtask
 	VerifyCommand string   // gate command run after each iteration. REQUIRED — there is no default;
 	// the loop is language-agnostic, so the operator must say what "passing" means.
+	// GateGuard watches the checks while the worker retries after a failed
+	// gate, so a red gate cannot be turned green by deleting or skipping a
+	// test (internal/verifyguard). Nil switches it off.
+	GateGuard       *verifyguard.Rules
 	PerIdeaTimeout  time.Duration // per-iteration cap; default 20m
 	GatherTimeout   time.Duration // cap for one gather call; default 10m
 	Budget          time.Duration // total wall-clock budget; 0 = no cap
@@ -340,6 +345,7 @@ func executeIdea(ctx context.Context, sup *engine.Supervisor, board *Board, req 
 		PreSetSubtasks:  []engine.SubtaskSpec{subtask},
 		SkipSynthesis:   true,
 		Strategy:        "dag",
+		GateGuard:       req.GateGuard,
 		// Profile-derived policy: forward unchanged to the inner Run so
 		// capability gates, HITL triggers, and budget caps fire on each
 		// iteration. Set by engine.ApplyProfileToLoop from the active

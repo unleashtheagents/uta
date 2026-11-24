@@ -65,6 +65,7 @@ func newRunCmd() *cobra.Command {
 		resumeSession  string
 		verifyCmd      string
 		verifyRetries  int
+		guardFlags     verifyGuardFlags
 		isoFlags       isolationFlags
 	)
 
@@ -363,6 +364,14 @@ func newRunCmd() *cobra.Command {
 			}
 
 			runStart := time.Now()
+			// Workflow gates get the same protection as --verify: a retry
+			// that weakens the checks is undone and does not pass the gate.
+			gateRules, gerr := guardFlags.rules(app, workdir)
+			if gerr != nil {
+				return gerr
+			}
+			req.GateGuard = gateRules
+
 			result, runErr := sup.Run(ctx, req)
 
 			// Record this session against the active thread (if any) so
@@ -451,7 +460,12 @@ func newRunCmd() *cobra.Command {
 			// equalizer for weaker local models — ground truth compensates
 			// for what the model guesses wrong.
 			if strings.TrimSpace(verifyCmd) != "" {
+				guard, gerr := guardFlags.build(app, workdir)
+				if gerr != nil {
+					return gerr
+				}
 				ok := runVerifyRepair(ctx, verifyConfig{
+					guard:         guard,
 					cmd:           verifyCmd,
 					maxRepairs:    verifyRetries,
 					workdir:       workdir,
@@ -498,6 +512,7 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&resumeSession, "resume-session", "", "re-enter a crashed/cancelled session: completed subtasks are recovered (not re-paid), the remainder re-runs, synthesis covers the whole plan")
 	cmd.Flags().StringVar(&verifyCmd, "verify", "", "after the run, execute this shell command in the workdir; on non-zero exit, feed its output back to the worker and retry the fix. Put your tests/build here — the single biggest quality lever for local models.")
 	cmd.Flags().IntVar(&verifyRetries, "verify-retries", 2, "max repair attempts when --verify keeps failing")
+	guardFlags.register(cmd)
 	isoFlags.register(cmd)
 
 	return cmd

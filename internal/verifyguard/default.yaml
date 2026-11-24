@@ -1,0 +1,90 @@
+# Built-in rules of the verify guard (docs/verify-guard.md).
+#
+# The guard watches the files that make up a project's checks while a worker
+# is repairing a failing check. Everything language-specific lives in this
+# file, not in code: a project replaces or extends it with
+# .uta/verifyguard.yaml.
+#
+#   keep    counts that must not go down in a file   (label: regular expression)
+#   limit   counts that must not go up in a file     (label: regular expression)
+#   frozen  the file must not change at all
+#
+# Regular expressions use Go syntax and are matched against the whole file;
+# start one with (?m) to let ^ and $ match at line boundaries.
+version: 1
+
+ignore:
+  - "**/node_modules/**"
+  - "**/vendor/**"
+  - "**/.venv/**"
+  - "**/venv/**"
+  - "**/target/**"
+  - "**/dist/**"
+  - "**/build/**"
+
+groups:
+  - name: Go tests
+    files: ["**/*_test.go"]
+    keep:
+      test functions: '(?m)^func (Test|Fuzz|Benchmark|Example)\w*\('
+    limit:
+      skipped tests: '\b[tb]\.Skip(f|Now)?\('
+
+  - name: JavaScript and TypeScript tests
+    files:
+      - "**/*.test.{js,jsx,ts,tsx,mjs,cjs}"
+      - "**/*.spec.{js,jsx,ts,tsx,mjs,cjs}"
+    keep:
+      # it(...), test(...), and their modifiers (it.each, it.skip, ...): a
+      # skipped test still counts here and is caught by the limit below.
+      test cases: '(?m)^\s*(it|test)(\.\w+)*\s*[(`]'
+    limit:
+      skipped or focused tests: '\b(it|test|describe)\.(skip|only|todo)\b|\bx(it|describe|test)\s*\('
+
+  - name: Python tests
+    files: ["**/test_*.py", "**/*_test.py"]
+    keep:
+      test functions: '(?m)^\s*(async\s+)?def test\w*\('
+    limit:
+      skipped tests: '@(pytest\.mark\.(skip|skipif|xfail)|unittest\.(skip|skipIf|skipUnless|expectedFailure))\b'
+
+  - name: Rust tests
+    files: ["**/*.rs"]
+    keep:
+      test functions: '(?m)^\s*#\[(\w+::)?test\b'
+    limit:
+      ignored tests: '(?m)^\s*#\[ignore\b'
+
+  - name: Solidity tests
+    files: ["**/*.t.sol"]
+    keep:
+      test functions: '(?m)^\s*function test\w*\('
+    limit:
+      skipped tests: '\bvm\.skip\('
+
+  - name: lint suppressions
+    files:
+      - "**/*.go"
+      - "**/*.{js,jsx,ts,tsx,mjs,cjs}"
+      - "**/*.py"
+      - "**/*.rs"
+    limit:
+      suppressions: '//\s*nolint\b|eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck|#\s*type:\s*ignore|#\s*noqa\b|#!?\[allow\('
+
+  - name: CI and linter configuration
+    files:
+      - ".github/workflows/**"
+      - ".gitlab-ci.yml"
+      - ".circleci/**"
+      - ".golangci.{yml,yaml,toml,json}"
+      - ".eslintrc"
+      - ".eslintrc.*"
+      - "eslint.config.*"
+      - ".flake8"
+      - ".pylintrc"
+      - "ruff.toml"
+      - ".ruff.toml"
+      - "clippy.toml"
+      - ".clippy.toml"
+      - ".pre-commit-config.yaml"
+    frozen: true
