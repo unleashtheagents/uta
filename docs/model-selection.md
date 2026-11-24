@@ -1,10 +1,14 @@
 # Selecting the model a provider uses
 
-uta orchestrates provider CLIs (`claude`, `gemini`, ...); it does not talk to
-model APIs itself. Which *model* a worker runs on is therefore the provider
-CLI's decision — and every supported CLI lets you steer that decision through
-an environment variable or a flag. uta gives you three places to inject
-either one, from most ad-hoc to most permanent.
+uta orchestrates provider CLIs (`claude`, `gemini`, ...). Which *model* a
+worker runs on is the provider CLI's decision — and every supported CLI lets
+you steer that decision through an environment variable or a flag. uta gives
+you three places to inject either one, from most ad-hoc to most permanent.
+
+Providers that uta drives itself — `nebius` and every `kind: openai`
+endpoint — follow the same three places with their own variable,
+`<NAME>_MODEL`, and can also assign a model per orchestration role in their
+descriptor: see [openai-providers.md](openai-providers.md).
 
 ## TL;DR
 
@@ -21,7 +25,9 @@ For anything you'll do twice, use one of the three mechanisms below.
 |---|---|---|---|
 | `claude` (Claude Code) | `ANTHROPIC_MODEL` | `--model` | `claude-fable-5`, `claude-opus-4-8`, `claude-sonnet-4-6`, `claude-haiku-4-5` — the CLI also accepts short aliases like `fable`, `opus`, `sonnet`, `haiku` |
 | `gemini` (Gemini CLI) | `GEMINI_MODEL` | `-m` / `--model` | `gemini-2.5-pro`, `gemini-2.5-flash` |
-| declarative (`~/.uta/providers/*.yaml`) | whatever the wrapped CLI honors | bake into `invocation.argv` | provider-specific |
+| declarative CLI (`~/.uta/providers/*.yaml`, `kind: cli`) | whatever the wrapped CLI honors | bake into `invocation.argv` | provider-specific |
+| `nebius` | `NEBIUS_MODEL` | — | a model id or a tier alias (`ultra`, `super`, `nano`) |
+| model endpoint (`~/.uta/providers/*.yaml`, `kind: openai`) | `<NAME>_MODEL`, e.g. `OLLAMA_MODEL` | — | any model id the endpoint serves, or an alias from the descriptor; `uta providers models <name>` lists them |
 
 Model ids drift over time — check your provider CLI's own docs for the
 current list. For Claude, prefer the dated-suffix-free aliases above

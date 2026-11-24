@@ -14,7 +14,16 @@ func newProvidersCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "providers",
-		Short: "list detected agent providers",
+		Short: "list providers; add an OpenAI-compatible endpoint as one",
+		Long: `Lists every provider uta knows and whether it can run right now: the
+built-in agent CLIs and model APIs, and whatever is described by a file in
+~/.uta/providers/.
+
+  uta providers                               # what is available
+  uta providers add ollama --model llama3.3   # connect a model endpoint
+  uta providers models ollama                 # which models it offers
+  uta providers remove ollama`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			app, err := newApp(cmd.Context())
 			if err != nil {
@@ -72,6 +81,7 @@ func newProvidersCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON instead of a table")
+	cmd.AddCommand(newProvidersAddCmd(), newProvidersRemoveCmd(), newProvidersModelsCmd())
 	return cmd
 }
 

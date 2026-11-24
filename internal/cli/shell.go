@@ -22,6 +22,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/profile"
+	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/provider/builtin"
 	"github.com/unleashtheagents/uta/internal/skills"
 	"github.com/unleashtheagents/uta/internal/state"
@@ -716,10 +717,24 @@ func (s *utaShell) SetModel(spec string) error {
 		return nil
 	}
 	envVar := modelEnvVarFor(s.worker)
+	// A provider can say for itself which variable selects its model and
+	// which aliases it understands (nebius, every `kind: openai` provider).
+	var selector provider.ModelSelector
+	if s.app != nil && s.app.Registry != nil {
+		if p, ok := s.app.Registry.Get(s.worker); ok {
+			selector, _ = p.(provider.ModelSelector)
+		}
+	}
+	if envVar == "" && selector != nil {
+		envVar = selector.ModelEnvVar()
+	}
 	if envVar == "" {
 		return fmt.Errorf("no known model env var for provider %q — use /model VAR=value (see docs/model-selection.md)", s.worker)
 	}
-	if s.worker == "nebius" {
+	switch {
+	case selector != nil:
+		spec = selector.ResolveModel(spec)
+	case s.worker == "nebius":
 		spec = builtin.ResolveNebiusModel(spec)
 	}
 	s.models[s.worker] = envVar + "=" + spec
@@ -987,7 +1002,7 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 		printWrapped(s.out, result.FinalAnswer)
 	}
 	fmt.Fprintf(s.errw, "\n[uta] session %s status=%s%s\n", shortID(result.SessionID), result.Status, usageSummary(result.Subtasks))
-	if line := nebiusFooterLine(s.app, result.SessionID); line != "" {
+	for _, line := range modelFooterLines(s.app, result.SessionID) {
 		fmt.Fprintln(s.errw, line)
 	}
 	return nil

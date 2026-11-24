@@ -14,13 +14,14 @@ import (
 	"github.com/unleashtheagents/uta/internal/provider"
 )
 
-// MCP tools for Nemotron. Servers come from the run's materialized MCP
+// MCP tools for the agent loop. Servers come from the run's materialized MCP
 // config (RunOptions.MCPConfigPath, written by the engine from the active
 // mission profile) or, when that is empty, from <workdir>/.mcp.json in the
 // shape Claude Code and Cursor use. Each server is launched once per
 // process and reused by every turn; its tools are advertised to the model
 // as mcp__<server>__<tool> and run through the same permissions gate and
-// sentinel as the built-in tools. UTA_NEBIUS_MCP=0 turns this off.
+// sentinel as the built-in tools. The MCP setting (UTA_NEBIUS_MCP=0 for the
+// Nebius preset) turns this off.
 
 const nebiusMCPPrefix = "mcp__"
 
@@ -72,9 +73,14 @@ func loadMCPConfig(path string) ([]mcpServerSpec, error) {
 	return out, nil
 }
 
-// nebiusMCPServers resolves the server list for a call.
+// nebiusMCPServers resolves the server list for a call of the Nebius preset.
 func nebiusMCPServers(opts provider.RunOptions) ([]mcpServerSpec, string) {
-	if v := resolveEnvKey(opts.Env, "UTA_NEBIUS_MCP"); v == "0" || strings.EqualFold(v, "off") || strings.EqualFold(v, "false") {
+	return nebiusProfile.mcpServers(opts)
+}
+
+// mcpServers resolves the server list for a call.
+func (p *chatProfile) mcpServers(opts provider.RunOptions) ([]mcpServerSpec, string) {
+	if isOff(p.setting(opts.Env, OptMCP)) {
 		return nil, ""
 	}
 	if p := strings.TrimSpace(opts.MCPConfigPath); p != "" {
@@ -157,7 +163,8 @@ func (n *Nebius) CloseMCP() {
 // nebiusMCPToolSpecs advertises every connected server's tools. It reports
 // launches and failures once through events.
 func (n *Nebius) nebiusMCPToolSpecs(opts provider.RunOptions, events chan<- provider.Event) []nebiusToolSpec {
-	specs, source := nebiusMCPServers(opts)
+	name := n.prof().name
+	specs, source := n.prof().mcpServers(opts)
 	if len(specs) == 0 {
 		return nil
 	}
@@ -174,7 +181,7 @@ func (n *Nebius) nebiusMCPToolSpecs(opts provider.RunOptions, events chan<- prov
 		if c.err != nil {
 			if events != nil && !announced {
 				pl, _ := json.Marshal(map[string]any{"type": "mcp", "server": spec.Name, "error": c.err.Error(),
-					"text": fmt.Sprintf("[nebius mcp] server %s unavailable: %v", spec.Name, c.err)})
+					"text": fmt.Sprintf("[%s mcp] server %s unavailable: %v", name, spec.Name, c.err)})
 				events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
 			}
 			continue
@@ -185,7 +192,7 @@ func (n *Nebius) nebiusMCPToolSpecs(opts provider.RunOptions, events chan<- prov
 				names = append(names, t.Name)
 			}
 			pl, _ := json.Marshal(map[string]any{"type": "mcp", "server": spec.Name, "tools": names, "source": source,
-				"text": fmt.Sprintf("[nebius mcp] server %s: %d tools (%s)", spec.Name, len(c.tools), strings.Join(names, ", "))})
+				"text": fmt.Sprintf("[%s mcp] server %s: %d tools (%s)", name, spec.Name, len(c.tools), strings.Join(names, ", "))})
 			events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
 		}
 		for _, t := range c.tools {
@@ -238,7 +245,7 @@ func (n *Nebius) callMCPTool(ctx context.Context, call nebiusToolCall, opts prov
 	if !ok {
 		return nebiusToolOutcome{Output: "mcp error: malformed tool name " + call.Function.Name, IsErr: true}
 	}
-	specs, _ := nebiusMCPServers(opts)
+	specs, _ := n.prof().mcpServers(opts)
 	for _, spec := range specs {
 		if nebiusMCPToolName(spec.Name, "x") != nebiusMCPPrefix+server+"__x" {
 			continue

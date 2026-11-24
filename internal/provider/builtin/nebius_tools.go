@@ -20,20 +20,11 @@ import (
 	"github.com/unleashtheagents/uta/internal/textdiff"
 )
 
-// maxNebiusToolRounds caps tool-calling rounds per turn; UTA_NEBIUS_MAX_TOOL_ROUNDS
-// overrides it. When the cap is hit the model gets one closing turn without
-// tools so the user always receives a report of what was done.
+// maxNebiusToolRounds caps tool-calling rounds per turn; the max-tool-rounds
+// setting (UTA_NEBIUS_MAX_TOOL_ROUNDS for the preset) overrides it. When the
+// cap is hit the model gets one closing turn without tools so the user
+// always receives a report of what was done.
 const maxNebiusToolRounds = 12
-
-func resolveNebiusToolRounds(env []string) int {
-	if v := resolveEnvKey(env, "UTA_NEBIUS_MAX_TOOL_ROUNDS"); v != "" {
-		var n int
-		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
-			return n
-		}
-	}
-	return maxNebiusToolRounds
-}
 
 type nebiusToolSpec struct {
 	Type     string             `json:"type"`
@@ -257,13 +248,21 @@ var readOnlyNebiusToolNames = map[string]bool{
 	"tavily_search": true, "tavily_extract": true,
 }
 
-// nebiusToolsFor returns the tool definitions to advertise for a call.
+// nebiusToolsFor returns the tool definitions the Nebius preset advertises
+// for a call; see chatProfile.toolsFor.
+func nebiusToolsFor(opts provider.RunOptions) []nebiusToolSpec {
+	return nebiusProfile.toolsFor(opts)
+}
+
+// toolsFor returns the tool definitions to advertise for a call.
 // Planner, synthesis, judge, compact and sentinel turns never get tools;
 // they reason over text the engine already gathered. When the caller
 // installed a ToolGate the full set is advertised and the gate decides
-// per call (allow / ask / deny from .uta/permissions.yaml).
-func nebiusToolsFor(opts provider.RunOptions) []nebiusToolSpec {
-	if v := resolveEnvKey(opts.Env, "UTA_NEBIUS_AGENTIC"); v != "" {
+// per call (allow / ask / deny from .uta/permissions.yaml). The agentic
+// setting (UTA_NEBIUS_AGENTIC for the preset) forces the full set on or
+// tools off.
+func (p *chatProfile) toolsFor(opts provider.RunOptions) []nebiusToolSpec {
+	if v := p.setting(opts.Env, OptAgentic); v != "" {
 		if v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "off") {
 			return nil
 		}
@@ -741,7 +740,7 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 		if ctxDir != "" {
 			if st, serr := os.Stat(ctxDir); serr == nil && st.IsDir() {
 				if f, ferr := os.OpenFile(filepath.Join(ctxDir, "RESEARCH_DATABASE.md"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); ferr == nil {
-					_, _ = fmt.Fprintf(f, "\n\n<!-- tavily_search by %s at %s -->\n%s\n", "nemotron", time.Now().UTC().Format(time.RFC3339), md)
+					_, _ = fmt.Fprintf(f, "\n\n<!-- tavily_search by %s at %s -->\n%s\n", toolActor(ctx), time.Now().UTC().Format(time.RFC3339), md)
 					_ = f.Close()
 				}
 			}
@@ -753,19 +752,37 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 	}
 }
 
-// FetchModels queries GET /v1/models on Nebius Token Factory and returns the
-// list of remote model IDs reported by the endpoint.
+// toolActorKey carries the name of the model on whose behalf a tool runs.
+type toolActorKey struct{}
+
+// withToolActor records which model asked for the tool calls made with ctx,
+// so anything a tool writes for later readers can say who wrote it.
+func withToolActor(ctx context.Context, model string) context.Context {
+	return context.WithValue(ctx, toolActorKey{}, model)
+}
+
+func toolActor(ctx context.Context) string {
+	if model, _ := ctx.Value(toolActorKey{}).(string); strings.TrimSpace(model) != "" {
+		return model
+	}
+	return "uta agent"
+}
+
+// FetchModels queries GET <base URL>/models (Nebius Token Factory for the
+// preset) and returns the list of remote model IDs reported by the endpoint.
 func (n *Nebius) FetchModels(ctx context.Context) ([]string, error) {
+	p := n.prof()
+	name := p.name
 	apiKey, baseURL, _ := n.resolveConfig(nil)
-	if apiKey == "" {
-		return nil, fmt.Errorf("nebius: %w: NEBIUS_API_KEY is not set", provider.ErrAuth)
+	if apiKey == "" && !p.keyOptional {
+		return nil, p.errNoKey()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/models", nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	p.authorize(req, apiKey)
 
 	client := n.Client
 	if client == nil {
@@ -773,7 +790,7 @@ func (n *Nebius) FetchModels(ctx context.Context) ([]string, error) {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("nebius fetch models: %w: %v", provider.ErrTransport, err)
+		return nil, fmt.Errorf("%s fetch models: %w: %v", name, provider.ErrTransport, err)
 	}
 	defer resp.Body.Close()
 
@@ -783,9 +800,9 @@ func (n *Nebius) FetchModels(ctx context.Context) ([]string, error) {
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return nil, fmt.Errorf("nebius models (%d): %w: %s", resp.StatusCode, provider.ErrAuth, strings.TrimSpace(string(raw)))
+			return nil, fmt.Errorf("%s models (%d): %w: %s", name, resp.StatusCode, provider.ErrAuth, strings.TrimSpace(string(raw)))
 		}
-		return nil, fmt.Errorf("nebius models (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, fmt.Errorf("%s models (%d): %s", name, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var payload struct {
 		Data []struct {
@@ -793,7 +810,7 @@ func (n *Nebius) FetchModels(ctx context.Context) ([]string, error) {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, errors.New("nebius models: invalid JSON response")
+		return nil, fmt.Errorf("%s models: invalid JSON response", name)
 	}
 	ids := make([]string, 0, len(payload.Data))
 	for _, d := range payload.Data {

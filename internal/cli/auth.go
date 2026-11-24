@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -13,7 +14,9 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/paths"
+	"github.com/unleashtheagents/uta/internal/provider/builtin"
 )
 
 // credentialVars maps a provider or service name to the environment variable
@@ -35,6 +38,9 @@ func credentialVarFor(name string) (string, error) {
 	if v, ok := credentialVars[strings.ToLower(n)]; ok {
 		return v, nil
 	}
+	if v, ok := descriptorCredentialVars()[strings.ToLower(n)]; ok {
+		return v, nil
+	}
 	if n == "" || strings.ContainsAny(n, "= \t\n") || strings.ToUpper(n) != n {
 		return "", fmt.Errorf("unknown provider %q (known: %s) — or pass an UPPER_CASE variable name", name, strings.Join(knownCredentialNames(), ", "))
 	}
@@ -46,7 +52,35 @@ func knownCredentialNames() []string {
 	for k := range credentialVars {
 		out = append(out, k)
 	}
+	for k := range descriptorCredentialVars() {
+		if _, dup := credentialVars[k]; !dup {
+			out = append(out, k)
+		}
+	}
 	sort.Strings(out)
+	return out
+}
+
+// descriptorCredentialVars maps each model endpoint described under
+// ~/.uta/providers (kind: openai) to the variable its key is read from, so
+// `uta auth set <provider>` works for providers the user added.
+func descriptorCredentialVars() map[string]string {
+	out := map[string]string{}
+	home, err := paths.Home()
+	if err != nil {
+		return out
+	}
+	descs, _ := config.LoadProvidersDir(filepath.Join(home, "providers"))
+	for _, d := range descs {
+		if !d.IsOpenAI() {
+			continue
+		}
+		keyVar := strings.TrimSpace(d.API.KeyEnv)
+		if keyVar == "" {
+			keyVar = builtin.EnvPrefix(d.Name) + "_API_KEY"
+		}
+		out[strings.ToLower(d.Name)] = keyVar
+	}
 	return out
 }
 
@@ -242,6 +276,12 @@ Pair with 'uta limits' to cap what a key may spend per day or month.`,
 			seen := map[string]bool{}
 			var vars []string
 			for _, v := range credentialVars {
+				if !seen[v] {
+					seen[v] = true
+					vars = append(vars, v)
+				}
+			}
+			for _, v := range descriptorCredentialVars() {
 				if !seen[v] {
 					seen[v] = true
 					vars = append(vars, v)

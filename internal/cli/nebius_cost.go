@@ -16,10 +16,13 @@ import (
 	"github.com/unleashtheagents/uta/internal/store"
 )
 
-// nebiusUsageEvent mirrors the usage payload the Nebius provider emits at
-// the end of every turn (a subtask_stdout event with type "usage").
+// nebiusUsageEvent mirrors the usage payload the agent loop emits at the end
+// of every turn (a subtask_stdout event with type "usage"). Provider names
+// the endpoint; sessions recorded before other endpoints existed carry
+// none and are all Nebius.
 type nebiusUsageEvent struct {
 	Type            string  `json:"type"`
+	Provider        string  `json:"provider"`
 	Model           string  `json:"model"`
 	Role            string  `json:"role"`
 	TokensIn        int64   `json:"tokens_in"`
@@ -115,6 +118,9 @@ func buildNebiusCostReport(sess store.Session, events []store.EventRow) nebiusCo
 			var u nebiusUsageEvent
 			if err := json.Unmarshal(ev.Payload, &u); err != nil || u.Type != "usage" || u.Model == "" {
 				continue
+			}
+			if u.Provider != "" && u.Provider != "nebius" {
+				continue // another endpoint's call: see endpointFooterLines
 			}
 			role := u.Role
 			if role == "" {
@@ -259,22 +265,10 @@ func shortNebiusModel(id string) string {
 	return id
 }
 
-// nebiusFooterLine summarises a finished run's Nemotron usage in one line
-// for the run footer: per-tier calls and USD, the saving against all-Ultra,
-// and sentinel activity. Empty when the run used no Nebius calls.
-func nebiusFooterLine(app *App, sessionID string) string {
-	if app == nil || app.Store == nil || sessionID == "" {
-		return ""
-	}
-	sess, err := app.Store.GetSession(sessionID)
-	if err != nil {
-		return ""
-	}
-	events, err := app.Store.ListEvents(sessionID, 0, 0)
-	if err != nil {
-		return ""
-	}
-	rep := buildNebiusCostReport(sess, events)
+// nebiusFooterFromReport summarises a finished run's Nemotron usage in one
+// line for the run footer: per-tier calls and USD, the saving against
+// all-Ultra, and sentinel activity. Empty when the run used no Nebius calls.
+func nebiusFooterFromReport(rep nebiusCostReport) string {
 	if rep.Calls == 0 {
 		return ""
 	}

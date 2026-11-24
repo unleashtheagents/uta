@@ -437,7 +437,7 @@ func newRunCmd() *cobra.Command {
 			fmt.Fprintf(cmd.ErrOrStderr(), "\n[uta] session %s status=%s subtasks=%d duration=%s%s\n",
 				result.SessionID, result.Status, len(result.Subtasks),
 				time.Since(runStart).Round(time.Second), usageSummary(result.Subtasks))
-			if line := nebiusFooterLine(app, result.SessionID); line != "" {
+			for _, line := range modelFooterLines(app, result.SessionID) {
 				fmt.Fprintln(cmd.ErrOrStderr(), line)
 			}
 

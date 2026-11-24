@@ -13,17 +13,21 @@ import (
 	"github.com/unleashtheagents/uta/internal/provider"
 )
 
-// The Nemotron sentinel is an in-loop guardrail: before the Nebius provider
-// executes a tool call that can change the workspace or run code, it asks a
-// small, fast Nemotron model (Nemotron 3.5 Lightning by default) for a
-// PASS/FAIL verdict with reasoning disabled. Measured round trips on Nebius
-// Token Factory are roughly 300 ms; a FAIL blocks the call and surfaces as a
-// sentinel_alert trajectory event, so the agent sees the refusal as the tool
-// result and uta dash lists the block beside budget alerts.
+// The sentinel is an in-loop guardrail: before the provider executes a tool
+// call that can change the workspace or run code, it asks a small, fast
+// model for a PASS/FAIL verdict with reasoning disabled. On the Nebius
+// preset that model is Nemotron 3.5 Lightning and measured round trips on
+// Nebius Token Factory are roughly 300 ms; a FAIL blocks the call and
+// surfaces as a sentinel_alert trajectory event, so the agent sees the
+// refusal as the tool result and uta dash lists the block beside budget
+// alerts.
 //
-// Controls (process env or RunOptions.Env):
+// Controls (process env or RunOptions.Env), shown for the Nebius preset:
 //   - UTA_NEBIUS_SENTINEL=0            disable (default: on whenever tools are enabled)
 //   - UTA_NEBIUS_SENTINEL_MODEL=<spec> override the verdict model (default: lightning)
+//
+// A provider built from a descriptor has the sentinel off unless the
+// descriptor turns it on; it then uses the model of the sentinel role.
 //
 // The sentinel fails open: a transport error or an unparseable verdict lets
 // the tool run and is recorded as status "error" on the tool_result event.
@@ -41,14 +45,13 @@ When unsure about run_command, FAIL. When unsure about write_file or edit_file, 
 
 Reply with exactly one word: PASS or FAIL.`
 
-// nebiusSentinelStrict reports whether a FAIL on the checkpointed file
-// tools (write_file, edit_file) should hard-block instead of warning.
-// Default off: those writes are path-confined and revertible via the
-// checkpoint store (uta undo), so blast radius does not justify blocking
-// on an uncertain verdict the way run_command does.
-func nebiusSentinelStrict(env []string) bool {
-	v := resolveEnvKey(env, "UTA_NEBIUS_SENTINEL_STRICT")
-	return v == "1" || strings.EqualFold(v, "true")
+// sentinelStrict reports whether a FAIL on the checkpointed file tools
+// (write_file, edit_file) should hard-block instead of warning. Default
+// off: those writes are path-confined and revertible via the checkpoint
+// store (uta undo), so blast radius does not justify blocking on an
+// uncertain verdict the way run_command does.
+func (p *chatProfile) sentinelStrict(env []string) bool {
+	return isOn(p.setting(env, OptSentinelStrict))
 }
 
 // sentinelVerdict is the outcome of one guardrail check.
@@ -70,22 +73,27 @@ var sentinelGuardedTools = map[string]bool{
 	"run_command": true,
 }
 
-func sentinelEnabled(opts provider.RunOptions) bool {
-	v := resolveEnvKey(opts.Env, "UTA_NEBIUS_SENTINEL")
-	return !(v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "off"))
+// sentinelEnabled follows the profile (on for the Nebius preset, the
+// descriptor's choice otherwise) unless the setting says so explicitly.
+func (p *chatProfile) sentinelEnabled(env []string) bool {
+	switch v := p.setting(env, OptSentinel); {
+	case isOff(v):
+		return false
+	case isOn(v):
+		return true
+	}
+	return p.sentinelOn
 }
 
 // sentinelCheck runs the guardrail for one tool call. It returns a zero
 // verdict (Checked=false) when the tool is not guarded or the sentinel is
 // disabled.
 func (n *Nebius) sentinelCheck(ctx context.Context, client *http.Client, apiKey, baseURL string, tc nebiusToolCall, opts provider.RunOptions) sentinelVerdict {
-	if !sentinelGuardedTools[tc.Function.Name] || !sentinelEnabled(opts) {
+	p := n.prof()
+	if !sentinelGuardedTools[tc.Function.Name] || !p.sentinelEnabled(opts.Env) {
 		return sentinelVerdict{}
 	}
-	model := ResolveNebiusModel(resolveEnvKey(opts.Env, "UTA_NEBIUS_SENTINEL_MODEL"))
-	if resolveEnvKey(opts.Env, "UTA_NEBIUS_SENTINEL_MODEL") == "" {
-		model = NebiusModelForRole(provider.RoleSentinel)
-	}
+	model := n.sentinelModel(opts.Env)
 	v := sentinelVerdict{Checked: true, Model: model, Status: "error"}
 
 	args := tc.Function.Arguments
@@ -100,16 +108,17 @@ func (n *Nebius) sentinelCheck(ctx context.Context, client *http.Client, apiKey,
 	userMsg += "\nVerdict?"
 
 	temp := 0.0
-	reqBody, err := json.Marshal(nebiusChatRequest{
+	chatReq := nebiusChatRequest{
 		Model: model,
 		Messages: []nebiusChatMessage{
 			{Role: "system", Content: nebiusSentinelSystemPrompt},
 			{Role: "user", Content: userMsg},
 		},
 		Temperature:     &temp,
-		MaxTokens:       8,
-		ReasoningEffort: "none",
-	})
+		ReasoningEffort: p.offEffort,
+	}
+	p.capOutput(&chatReq, p.sentinelMaxTokens)
+	reqBody, err := json.Marshal(chatReq)
 	if err != nil {
 		v.Reason = "marshal: " + err.Error()
 		return v
@@ -124,7 +133,7 @@ func (n *Nebius) sentinelCheck(ctx context.Context, client *http.Client, apiKey,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	p.authorize(req, apiKey)
 
 	start := time.Now()
 	resp, err := client.Do(req)
@@ -149,7 +158,7 @@ func (n *Nebius) sentinelCheck(ctx context.Context, client *http.Client, apiKey,
 		v.Reason = "unparseable verdict"
 		return v
 	}
-	answer := strings.ToUpper(strings.TrimSpace(parsed.Choices[0].Message.Content))
+	answer := strings.ToUpper(strings.TrimSpace(stripThinkTags(parsed.Choices[0].Message.Content)))
 	switch {
 	case strings.HasPrefix(answer, "FAIL"):
 		v.Blocked = true

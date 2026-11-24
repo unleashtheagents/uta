@@ -6,7 +6,8 @@
 // output into uta's normalized Event stream, and (optionally) how to resume a
 // prior session. New providers can be added by writing one Go file that
 // implements AgentProvider, or by dropping a YAML descriptor into
-// ~/.uta/providers/ that the declarative provider can interpret.
+// ~/.uta/providers/: `kind: cli` wraps another agent CLI, `kind: openai`
+// points uta's own agent loop at an OpenAI-compatible model endpoint.
 package provider
 
 import (
@@ -64,7 +65,7 @@ type RunOptions struct {
 	MCPConfigPath string
 
 	// ToolGate, when non-nil, is consulted before a provider that executes
-	// tools natively (nebius) runs each tool call, and again after the call
+	// tools natively (nebius, any `kind: openai` provider) runs each tool call, and again after the call
 	// returns. It is how the CLI applies .uta/permissions.yaml allow/ask/deny
 	// rules, interactive approval, pre/post hooks and file checkpoints
 	// without the provider knowing any of those exist. Providers that drive
@@ -174,6 +175,25 @@ type AgentProvider interface {
 // CapResume must implement it.
 type Resumable interface {
 	ResumeHeadless(ctx context.Context, sessionID, prompt string, opts RunOptions, events chan<- Event) (RunResult, error)
+}
+
+// ModelSelector is an optional capability interface for providers whose
+// model is chosen through one environment variable. It lets callers offer
+// model selection (the shell's /model, for instance) for a provider they
+// know nothing else about.
+type ModelSelector interface {
+	// ModelEnvVar names the variable, e.g. NEBIUS_MODEL.
+	ModelEnvVar() string
+	// ResolveModel expands a provider-specific alias to a model id and
+	// returns any other name unchanged.
+	ResolveModel(spec string) string
+}
+
+// KeyHolder is an optional capability interface for providers that
+// authenticate with an API key read from the environment.
+type KeyHolder interface {
+	// APIKeyEnvVar names the variable that holds the key.
+	APIKeyEnvVar() string
 }
 
 // Error sentinels. Wrap with fmt.Errorf("...: %w", ErrXxx) so errors.Is works.

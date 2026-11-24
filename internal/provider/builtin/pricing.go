@@ -3,7 +3,6 @@ package builtin
 import (
 	"os"
 	"strconv"
-	"strings"
 )
 
 // geminiPriceFromEnv reads the operator-configured per-1k-token cent rates
@@ -38,12 +37,13 @@ func agyPriceFromEnv() (inputCentsPerKtok, outputCentsPerKtok int64) {
 	return in, out
 }
 
-// nebiusPriceFromEnv reads the operator-configured per-1k-token cent rates
-// for Nebius Token Factory (NVIDIA Nemotron models). When set they override
-// the built-in per-model list prices below.
-func nebiusPriceFromEnv() (inputCentsPerKtok, outputCentsPerKtok int64) {
-	return parseNonNegativeInt64Env("UTA_NEBIUS_INPUT_CENTS_PER_KTOK"),
-		parseNonNegativeInt64Env("UTA_NEBIUS_OUTPUT_CENTS_PER_KTOK")
+// priceFromEnv reads the operator-configured per-1k-token cent rates of an
+// OpenAI-compatible provider: UTA_<PREFIX>_{INPUT,OUTPUT}_CENTS_PER_KTOK
+// (UTA_NEBIUS_... for the Nebius preset). When set they override the
+// profile's per-model list prices.
+func (p *chatProfile) priceFromEnv() (inputCentsPerKtok, outputCentsPerKtok int64) {
+	return parseNonNegativeInt64Env("UTA_" + p.envPrefix + "_INPUT_CENTS_PER_KTOK"),
+		parseNonNegativeInt64Env("UTA_" + p.envPrefix + "_OUTPUT_CENTS_PER_KTOK")
 }
 
 // NebiusListPrice is a Nebius Token Factory pay-as-you-go list price for one
@@ -79,9 +79,8 @@ func NebiusListPriceFor(model string) (NebiusListPrice, bool) {
 	return lp, ok
 }
 
-func nebiusPricingDisabled(env []string) bool {
-	v := strings.ToLower(resolveEnvKey(env, "UTA_NEBIUS_PRICING"))
-	return v == "off" || v == "0" || v == "false"
+func (p *chatProfile) pricingDisabled(env []string) bool {
+	return isOff(p.setting(env, OptPricing))
 }
 
 // NebiusEstimateUSD returns the precise (unrounded) U.S. dollar cost of a
@@ -89,25 +88,40 @@ func nebiusPricingDisabled(env []string) bool {
 // rates when set and the built-in list prices otherwise. ok is false when no
 // price applies (unknown model, or pricing disabled).
 func NebiusEstimateUSD(env []string, model string, tokensIn, tokensOut int64) (usd float64, ok bool) {
-	if nebiusPricingDisabled(env) {
+	return nebiusProfile.estimateUSD(env, model, tokensIn, tokensOut)
+}
+
+// estimateUSD is the precise (unrounded) U.S. dollar cost of one call on
+// this provider: the operator's env rates when set, the profile's list
+// price for the model otherwise. ok is false when no price applies.
+func (p *chatProfile) estimateUSD(env []string, model string, tokensIn, tokensOut int64) (usd float64, ok bool) {
+	if p.pricingDisabled(env) {
 		return 0, false
 	}
-	if inK, outK := nebiusPriceFromEnv(); inK > 0 || outK > 0 {
+	if inK, outK := p.priceFromEnv(); inK > 0 || outK > 0 {
 		return (float64(tokensIn)*float64(inK) + float64(tokensOut)*float64(outK)) / 1000 / 100, true
 	}
-	lp, ok := NebiusListPriceFor(model)
+	if p.price == nil {
+		return 0, false
+	}
+	inCents, outCents, ok := p.price(model)
 	if !ok {
 		return 0, false
 	}
-	return (float64(tokensIn)*float64(lp.InputCentsPerMtok) + float64(tokensOut)*float64(lp.OutputCentsPerMtok)) / 1e6 / 100, true
+	return (float64(tokensIn)*inCents + float64(tokensOut)*outCents) / 1e6 / 100, true
 }
 
-// nebiusEstimateUSDCents is the budget-facing integer form: total cost in
+// nebiusEstimateUSDCents is estimateUSDCents for the Nebius preset.
+func nebiusEstimateUSDCents(env []string, model string, tokensIn, tokensOut int64) int64 {
+	return nebiusProfile.estimateUSDCents(env, model, tokensIn, tokensOut)
+}
+
+// estimateUSDCents is the budget-facing integer form: total cost in
 // cents, rounded up once over both dimensions so a dollar cap is a
 // pessimistic upper bound but tiny calls are not each charged a full cent per
 // dimension.
-func nebiusEstimateUSDCents(env []string, model string, tokensIn, tokensOut int64) int64 {
-	usd, ok := NebiusEstimateUSD(env, model, tokensIn, tokensOut)
+func (p *chatProfile) estimateUSDCents(env []string, model string, tokensIn, tokensOut int64) int64 {
+	usd, ok := p.estimateUSD(env, model, tokensIn, tokensOut)
 	if !ok || usd <= 0 {
 		return 0
 	}

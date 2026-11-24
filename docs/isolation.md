@@ -204,9 +204,11 @@ paths, which were merged, what was left behind), `workspace_conflict`,
 - **Symbolic links** are carried over, but `uta undo` does not restore a
   link a merge replaced.
 - **Resuming a worker's conversation.** `uta resume` runs in the working
-  directory. Providers that keep their own history (nebius) continue
-  normally; a CLI such as claude stores a conversation under the directory
-  it started in and cannot continue one that started in a workspace.
+  directory. A CLI such as claude stores a conversation under the directory
+  it started in and cannot continue one that started in a workspace. nebius
+  and `kind: openai` providers hold the conversation in the running uta
+  process, so they continue within one `uta shell` session but not from a
+  new process.
 - **Scope.** Isolation covers the fan-out, DAG and race strategies of `uta
   run`, `uta pr` and the shell. `uta mission`, `uta improve` and `uta audit`
   still share the working directory.

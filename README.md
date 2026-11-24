@@ -12,7 +12,7 @@ A single agent CLI is great at one back-and-forth conversation. uta is the layer
 
 - **Parallelism.** A planner decomposes a goal into independent subtasks and fans them out. Three subtasks run on three providers concurrently instead of waiting in sequence.
 - **Isolated workspaces.** With `--isolate` every parallel worker gets its own git worktree of your project. Its gate runs there, and its changes are merged into your working directory only when it succeeds — so workers never read each other's half-finished edits, colliding edits are merged or re-run instead of overwritten, and a failed subtask leaves your tree untouched. See [`docs/isolation.md`](docs/isolation.md).
-- **Cross-provider.** Each subtask can target a different CLI or cloud inference endpoint — **Nebius Token Factory (`nebius`)** running **NVIDIA Nemotron** models (`nvidia/Nemotron-3-Ultra-550b-a55b`, `nvidia/nemotron-3-super-120b-a12b`, `nvidia/Nemotron-3_5-Lightning`), Google Antigravity CLI (`agy`) for repo-wide context and deep reasoning, Claude Code for delegation-heavy edits, or anything else via a 30-line YAML descriptor.
+- **Cross-provider.** Each subtask can target a different CLI or cloud inference endpoint — **Nebius Token Factory (`nebius`)** running **NVIDIA Nemotron** models (`nvidia/Nemotron-3-Ultra-550b-a55b`, `nvidia/nemotron-3-super-120b-a12b`, `nvidia/Nemotron-3_5-Lightning`), Google Antigravity CLI (`agy`) for repo-wide context and deep reasoning, Claude Code for delegation-heavy edits, any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, vLLM, a company gateway) through uta's own agent loop with one `uta providers add`, or any other agent CLI via a 30-line YAML descriptor. See [`docs/openai-providers.md`](docs/openai-providers.md).
 - **Replayable.** Every prompt, tool call, token count, and final answer is recorded in SQLite. `uta sessions` / `uta trajectory <id>` lets you inspect, audit, or resume any run later.
 - **Modes & profiles.** A MissionProfile sets policy per task type (dev / ops / audit / research): allowed tools, HITL triggers, budget caps, retrospective cadence.
 - **Bidirectional MCP.** uta can call MCP servers as tools, **and** expose itself as an MCP server so Claude Code, Cursor, etc. can call into uta's planner.
@@ -47,6 +47,7 @@ Every run ends with a one-line footer such as `[uta] nebius: ultra 2 calls $0.00
 uta hello                                             # what is this, what's installed, what to try next
 uta doctor                                            # verify environment
 uta providers                                         # list detected agent CLIs (claude, agy, etc.)
+uta providers add ollama --model llama3.3             # connect an OpenAI-compatible endpoint (local or hosted) as a provider
 uta run -g "summarize this repo in 5 bullets"         # ad-hoc orchestration (worker auto-selected; -y only for scripts)
 uta run -g "build pipeline" --strategy dag           # DAG orchestration with explicit subtask dependencies
 uta run -g "add tests for every package" --isolate    # each parallel worker in its own git worktree; changes merge back on success
@@ -186,7 +187,26 @@ uta run -f uta.yaml -y   # run it
 
 `uta.yaml` lets you fix the worker/planner/synthesizer, pin subtasks per worker (e.g. Gemini for whole-repo context, Claude for delegation), or skip the planner entirely by listing subtasks inline. `defaults.isolation: worktree` gives each subtask its own workspace ([`docs/isolation.md`](docs/isolation.md)).
 
-## Add a new agent provider
+## Add a model endpoint
+
+Any service that speaks the OpenAI chat-completions API can be a provider:
+a hosted API, a gateway, or a model server on your own machine. uta drives
+it with its own agent loop, so the model gets uta's file, search, command
+and MCP tools behind the permissions gate, and `uta undo` and `--isolate`
+work.
+
+```sh
+uta providers add ollama --model llama3.3          # presets: openai, openrouter, groq, nvidia, ollama, lmstudio, vllm
+uta providers add work --base-url https://llm.example.com/v1 --model <model id>
+uta auth set work                                  # the key stays out of the descriptor
+uta run -g "add tests for internal/parse" --worker ollama --isolate --pre-approve '*' -y
+```
+
+A descriptor can assign a model per role (a large one plans, small ones
+work in parallel), list prices so dollar budgets hold, and set the loop's
+options: [`docs/openai-providers.md`](docs/openai-providers.md).
+
+## Add a new agent CLI
 
 Drop a YAML descriptor in `~/.uta/providers/`:
 
@@ -241,8 +261,8 @@ internal/cli/             # cobra commands (run, pr, shell, mission, serve, dash
 internal/engine/          # supervisor — orchestration core (fanout, dag, race, reflector, mission)
 internal/steer/           # steer language lexer, parser, static checker, formatter, schema
 internal/provider/        # AgentProvider interface + registry
-  builtin/                #   claude.go, agy.go, gemini.go
-  declarative/            #   YAML-driven provider
+  builtin/                #   claude.go, agy.go, gemini.go, the agent loop for OpenAI-compatible endpoints (nebius preset)
+  declarative/            #   YAML descriptors: agent CLIs (kind: cli) and model endpoints (kind: openai)
 internal/workspace/       # per-subtask git worktrees: snapshot, three-way merge back, cleanup
 internal/trajectory/      # fan-out event bus + SQLite recorder
 internal/store/           # pure-Go SQLite + content-addressed blobs

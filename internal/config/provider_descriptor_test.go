@@ -342,3 +342,126 @@ func equalSlices(a, b []string) bool {
 	}
 	return true
 }
+
+// writeDescriptor writes YAML to a temp file and loads it.
+func writeDescriptor(t *testing.T, yaml string) (*ProviderDescriptor, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "p.yaml")
+	if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	return LoadProviderDescriptor(path)
+}
+
+func TestLoadProviderDescriptor_OpenAIKind(t *testing.T) {
+	d, err := writeDescriptor(t, `name: lab
+kind: OpenAI
+notes: lab cluster
+api:
+  base_url: https://llm.lab.example/v1
+  key_env: LAB_TOKEN
+  headers:
+    X-Team: research
+model: qwen-coder
+roles:
+  planner: deepthink
+  compact: tiny
+aliases:
+  big: deepthink
+pricing:
+  deepthink: {input_usd_per_mtok: 2.5, output_usd_per_mtok: 10}
+  "*": {input_usd_per_mtok: 0.2, output_usd_per_mtok: 0.6}
+options:
+  stream: false
+  max_tokens: 4096
+  max_tokens_param: max_completion_tokens
+  temperature: 0
+  max_tool_rounds: 20
+  reasoning_effort: medium
+  sentinel: true
+`)
+	if err != nil {
+		t.Fatalf("LoadProviderDescriptor: %v", err)
+	}
+	if !d.IsOpenAI() || d.Kind != ProviderKindOpenAI {
+		t.Errorf("kind = %q, want it normalized to %q", d.Kind, ProviderKindOpenAI)
+	}
+	if d.API.BaseURL != "https://llm.lab.example/v1" || d.API.KeyEnv != "LAB_TOKEN" || d.API.Headers["X-Team"] != "research" {
+		t.Errorf("api = %+v", d.API)
+	}
+	if d.Model != "qwen-coder" || d.Roles["planner"] != "deepthink" || d.Aliases["big"] != "deepthink" {
+		t.Errorf("models = %q / %v / %v", d.Model, d.Roles, d.Aliases)
+	}
+	if p := d.Pricing["*"]; p.InputUSDPerMtok != 0.2 || p.OutputUSDPerMtok != 0.6 {
+		t.Errorf("fallback price = %+v", p)
+	}
+	o := d.Options
+	if o.Stream == nil || *o.Stream || o.MaxTokens == nil || *o.MaxTokens != 4096 || o.Sentinel == nil || !*o.Sentinel {
+		t.Errorf("options = %+v", o)
+	}
+	// An explicit zero is a value, not "unset".
+	if o.Temperature == nil || *o.Temperature != 0 {
+		t.Errorf("temperature: 0 was lost: %v", o.Temperature)
+	}
+	// The CLI-wrapper defaults do not belong on an endpoint.
+	if len(d.Detect.Args) != 0 || d.Output.Format != "" {
+		t.Errorf("CLI defaults applied to an endpoint: detect=%v output=%q", d.Detect.Args, d.Output.Format)
+	}
+}
+
+func TestLoadProviderDescriptor_OpenAIKindErrors(t *testing.T) {
+	const ok = "name: lab\nkind: openai\napi:\n  base_url: http://localhost:8000/v1\nmodel: m\n"
+	if _, err := writeDescriptor(t, ok); err != nil {
+		t.Fatalf("minimal descriptor rejected: %v", err)
+	}
+	cases := []struct {
+		name, yaml, want string
+	}{
+		{"unknown kind", "name: lab\nkind: grpc\n", "kind must be"},
+		{"missing base url", "name: lab\nkind: openai\nmodel: m\n", "api.base_url is required"},
+		{"base url without scheme", "name: lab\nkind: openai\napi:\n  base_url: localhost:8000/v1\nmodel: m\n", "http:// or https://"},
+		{"missing model", "name: lab\nkind: openai\napi:\n  base_url: http://x/v1\n", "model is required"},
+		{"upper-case name", "name: Lab\nkind: openai\napi:\n  base_url: http://x/v1\nmodel: m\n", "lower-case"},
+		{"unknown role", ok + "roles:\n  reviewer: m2\n", `unknown role "reviewer"`},
+		{"empty role model", ok + "roles:\n  planner: \"\"\n", "roles.planner names no model"},
+		{"negative price", ok + "pricing:\n  m: {input_usd_per_mtok: -1}\n", "cannot be negative"},
+		{"bad token param", ok + "options:\n  max_tokens_param: tokens\n", "max_tokens_param"},
+		{"zero tool rounds", ok + "options:\n  max_tool_rounds: 0\n", "at least 1"},
+		{"negative max tokens", ok + "options:\n  max_tokens: -5\n", "options.max_tokens cannot be negative"},
+		{"unknown option", ok + "options:\n  top_p: 0.9\n", "top_p"},
+		{"cli fields on an endpoint", ok + "binary: /usr/bin/x\n", "kind: cli"},
+		{"endpoint fields without kind", "name: lab\napi:\n  base_url: http://x/v1\nmodel: m\n", "add 'kind: openai'"},
+		{"endpoint fields on a cli", "name: lab\nbinary: x\ninvocation:\n  argv: [\"{{prompt}}\"]\nmodel: m\n", "only valid with 'kind: openai'"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := writeDescriptor(t, tc.yaml)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadProviderDescriptor_KeyInsteadOfVariableNameIsNotEchoed(t *testing.T) {
+	// Assembled at runtime: a key-shaped literal in the source would trip
+	// GitHub push protection (see internal/redact/redact_test.go).
+	secret := "sk-" + "proj-" + strings.Repeat("abcdefghij", 4)
+	_, err := writeDescriptor(t, "name: lab\nkind: openai\napi:\n  base_url: http://x/v1\n  key_env: "+secret+"\nmodel: m\n")
+	if err == nil || !strings.Contains(err.Error(), "name of an environment variable") {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("the pasted key is repeated in the error: %v", err)
+	}
+}
+
+func TestLoadProviderDescriptor_ModelFromWorkerRole(t *testing.T) {
+	d, err := writeDescriptor(t, "name: lab\nkind: openai\napi:\n  base_url: http://x/v1\nroles:\n  worker: w\n  planner: p\n")
+	if err != nil {
+		t.Fatalf("a descriptor with only role models was rejected: %v", err)
+	}
+	if d.Model != "" || d.Roles["worker"] != "w" {
+		t.Errorf("descriptor = %+v", d)
+	}
+}

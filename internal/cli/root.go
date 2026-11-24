@@ -170,8 +170,9 @@ func newApp(_ context.Context) (*App, error) {
 		}
 	}
 
-	// Declarative providers from <globalHome>/providers/*.yaml. Errors are
-	// non-fatal — we warn but don't abort startup over a malformed descriptor.
+	// Declarative providers from <globalHome>/providers/*.yaml: agent CLIs
+	// and OpenAI-compatible model endpoints. Errors are non-fatal — we warn
+	// but don't abort startup over a malformed descriptor.
 	provsDir, _ := paths.ProvidersDir(globalHome)
 	descriptors, descErrs := config.LoadProvidersDir(provsDir)
 	for _, e := range descErrs {
@@ -181,7 +182,7 @@ func newApp(_ context.Context) (*App, error) {
 		if disabled[strings.ToLower(d.Name)] {
 			continue
 		}
-		p, err := declarative.New(d)
+		p, err := declarative.Build(d)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warn: provider %s: %v\n", d.Name, err)
 			continue

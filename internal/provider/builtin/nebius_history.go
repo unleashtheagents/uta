@@ -13,21 +13,22 @@ import (
 	"github.com/unleashtheagents/uta/internal/provider"
 )
 
-// Conversation compaction. A resumed Nebius conversation keeps its full
-// message history; in direct mode that grows with every turn. Once the
-// history exceeds the token threshold, everything but the system prompt and
-// the most recent exchanges is summarized by the compact tier (Nemotron 3
-// Nano) into one message, so the expensive worker tier keeps reading a
-// short, dense context. UTA_NEBIUS_COMPACT_HISTORY_TOKENS sets the
-// threshold (default 40000); 0 disables.
+// Conversation compaction. A resumed conversation keeps its full message
+// history; in direct mode that grows with every turn. Once the history
+// exceeds the token threshold, everything but the system prompt and the
+// most recent exchanges is summarized by the compact role's model (Nemotron
+// 3 Nano on the Nebius preset) into one message, so the expensive worker
+// model keeps reading a short, dense context. The compact-history setting
+// (UTA_NEBIUS_COMPACT_HISTORY_TOKENS for the preset) sets the threshold
+// (default 40000); 0 disables.
 
 const (
 	nebiusDefaultHistoryCompactTokens = 40000
 	nebiusHistoryKeepRecent           = 4
 )
 
-func nebiusHistoryCompactThreshold(env []string) int64 {
-	if v := resolveEnvKey(env, "UTA_NEBIUS_COMPACT_HISTORY_TOKENS"); v != "" {
+func (p *chatProfile) compactThreshold(env []string) int64 {
+	if v := p.setting(env, OptCompactHistoryTokens); v != "" {
 		var n int64
 		if _, err := fmt.Sscanf(v, "%d", &n); err == nil {
 			return n
@@ -73,15 +74,17 @@ func renderTranscript(msgs []nebiusChatMessage) string {
 	return b.String()
 }
 
-// nebiusOneShot is a plain non-streaming chat completion used for
-// side calls (history compaction).
-func nebiusOneShot(ctx context.Context, client *http.Client, apiKey, baseURL, model, system, user string, maxTokens int, effort string) (string, int64, int64, error) {
+// oneShot is a plain non-streaming chat completion used for side calls
+// (history compaction).
+func (p *chatProfile) oneShot(ctx context.Context, client *http.Client, apiKey, baseURL, model, system, user string, maxTokens int, effort string) (string, int64, int64, error) {
 	msgs := []nebiusChatMessage{}
 	if system != "" {
 		msgs = append(msgs, nebiusChatMessage{Role: "system", Content: system})
 	}
 	msgs = append(msgs, nebiusChatMessage{Role: "user", Content: user})
-	body, err := json.Marshal(nebiusChatRequest{Model: model, Messages: msgs, MaxTokens: maxTokens, ReasoningEffort: effort})
+	chatReq := nebiusChatRequest{Model: model, Messages: msgs, ReasoningEffort: effort}
+	p.capOutput(&chatReq, maxTokens)
+	body, err := json.Marshal(chatReq)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -91,7 +94,7 @@ func nebiusOneShot(ctx context.Context, client *http.Client, apiKey, baseURL, mo
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	p.authorize(req, apiKey)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("%w: %v", provider.ErrTransport, err)
@@ -118,7 +121,8 @@ func nebiusOneShot(ctx context.Context, client *http.Client, apiKey, baseURL, mo
 // when it is over the threshold. It returns the (possibly) new history and
 // the tokens the compaction itself consumed.
 func (n *Nebius) compactHistory(ctx context.Context, client *http.Client, apiKey, baseURL string, history []nebiusChatMessage, opts provider.RunOptions, events chan<- provider.Event) ([]nebiusChatMessage, int64, int64) {
-	threshold := nebiusHistoryCompactThreshold(opts.Env)
+	p := n.prof()
+	threshold := p.compactThreshold(opts.Env)
 	if threshold <= 0 || len(history) <= nebiusHistoryKeepRecent+2 {
 		return history, 0, 0
 	}
@@ -146,14 +150,14 @@ func (n *Nebius) compactHistory(ctx context.Context, client *http.Client, apiKey
 	_, _, model, _ := n.resolveConfigForRole(opts.Env, provider.RoleCompact)
 	compactCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	summary, in, out, err := nebiusOneShot(compactCtx, client, apiKey, baseURL, model,
+	summary, in, out, err := p.oneShot(compactCtx, client, apiKey, baseURL, model,
 		"You compact the earlier part of a conversation between a user and a coding agent so the agent can continue without it. Keep: the user's goals and constraints, decisions made, files and symbols touched, commands run and their outcomes, open questions, and anything the agent promised to do. Drop pleasantries and repeated tool output. Write dense prose or bullets, at most 600 words.",
 		"Conversation so far:\n\n"+renderTranscript(older)+"\n\nWrite the compacted summary.",
-		1200, "none")
+		1200, p.offEffort)
 	if err != nil || summary == "" {
 		if events != nil {
 			pl, _ := json.Marshal(map[string]any{"type": "history_compacted", "ok": false, "error": fmt.Sprint(err),
-				"text": fmt.Sprintf("[nebius compact] history compaction failed (%v); continuing with full history", err)})
+				"text": fmt.Sprintf("[%s compact] history compaction failed (%v); continuing with full history", p.name, err)})
 			events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
 		}
 		return history, in, out
@@ -168,7 +172,7 @@ func (n *Nebius) compactHistory(ctx context.Context, client *http.Client, apiKey
 	if events != nil {
 		pl, _ := json.Marshal(map[string]any{"type": "history_compacted", "ok": true, "model": model,
 			"messages_before": len(history), "messages_after": len(newHistory), "tokens_before": before, "tokens_after": after,
-			"text": fmt.Sprintf("[nebius compact] %s compacted %d messages (~%d tokens) into a summary (~%d tokens)", model, len(older), before, after)})
+			"text": fmt.Sprintf("[%s compact] %s compacted %d messages (~%d tokens) into a summary (~%d tokens)", p.name, model, len(older), before, after)})
 		events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
 	}
 	return newHistory, in, out

@@ -132,28 +132,6 @@ func ResolveNebiusModel(spec string) string {
 	}
 }
 
-// extractPromptModelOverride inspects a prompt for an inline `[model:<spec>]` or
-// `[nebius:<spec>]` directive (e.g. `[model:ultra]`, `[model:super]`, `[model:nano]`,
-// `[model:lightning]`, `[model:vl]`), strips the directive from the prompt text,
-// and resolves the per-turn NVIDIA Nemotron model on Nebius Token Factory.
-func extractPromptModelOverride(prompt, defaultModel string) (string, string) {
-	for _, prefix := range []string{"[model:", "[nebius:"} {
-		idx := strings.Index(strings.ToLower(prompt), prefix)
-		if idx < 0 {
-			continue
-		}
-		rest := prompt[idx+len(prefix):]
-		end := strings.IndexByte(rest, ']')
-		if end <= 0 {
-			continue
-		}
-		spec := strings.TrimSpace(rest[:end])
-		cleaned := strings.TrimSpace(prompt[:idx] + " " + rest[end+1:])
-		return cleaned, ResolveNebiusModel(spec)
-	}
-	return prompt, defaultModel
-}
-
 // NebiusRouteDecision describes how the Nebius × NVIDIA Nemotron coordinator
 // assigns models across planning, worker fan-out, and sentinel verification.
 type NebiusRouteDecision struct {
@@ -200,21 +178,34 @@ func RouteNebiusGoal(goal string) NebiusRouteDecision {
 	return dec
 }
 
-// Nebius is the built-in Nebius Token Factory provider for NVIDIA Nemotron models
-// (e.g., nvidia/Nemotron-3-Ultra-550b-a55b, nvidia/nemotron-3-super-120b-a12b,
-// nvidia/Nemotron-3_5-Lightning, nvidia/Nemotron-3.5-Super-VL).
+// OpenAICompatible is uta's own agent loop over an OpenAI-compatible
+// chat-completions endpoint: it sends the conversation, runs the tool calls
+// the model asks for (file tools, commands, web research, MCP servers)
+// behind the permissions gate, and feeds the results back until the model
+// answers.
 //
-// Configuration via environment variables (process env or RunOptions.Env):
+// The zero value is the built-in Nebius Token Factory provider for NVIDIA
+// Nemotron models (e.g., nvidia/Nemotron-3-Ultra-550b-a55b,
+// nvidia/nemotron-3-super-120b-a12b, nvidia/Nemotron-3_5-Lightning,
+// nvidia/Nemotron-3.5-Super-VL); the Nebius alias names that preset.
+// NewOpenAICompatible builds the same loop for any other endpoint.
+//
+// Configuration via environment variables (process env or RunOptions.Env),
+// shown for the Nebius preset; another provider reads the same names under
+// its own prefix (OLLAMA_MODEL, UTA_OLLAMA_INJECT_RULES, ...):
 //   - NEBIUS_API_KEY:       Bearer token for Nebius Token Factory (required)
 //   - NEBIUS_MODEL:         Model identifier or alias (default: nvidia/nemotron-3-super-120b-a12b)
 //   - NEBIUS_BASE_URL:      API base URL (default: https://api.tokenfactory.nebius.com/v1)
 //   - NEBIUS_SYSTEM_PROMPT: Optional system prompt prepended to new sessions
 //   - UTA_NEBIUS_INJECT_RULES: Set to "1" to auto-inject AGENTS.md / CLAUDE.md / GEMINI.md + skills
-type Nebius struct {
+type OpenAICompatible struct {
 	Client  *http.Client
 	BaseURL string
 	Model   string
 	APIKey  string
+
+	// profile describes the endpoint; nil selects the Nebius preset.
+	profile *chatProfile
 
 	mu       sync.Mutex
 	sessions map[string][]nebiusChatMessage
@@ -273,20 +264,12 @@ func nebiusReasoningEffortForModel(model string) string {
 	return ""
 }
 
-// resolveReasoningEffort picks the reasoning_effort for a call. The compact
-// role always answers without a thinking phase: compaction is a rewrite, and
-// a thinking budget there only competes with the digest for output tokens.
+// resolveReasoningEffort picks the reasoning_effort for a call of the Nebius
+// preset. The compact role always answers without a thinking phase:
+// compaction is a rewrite, and a thinking budget there only competes with
+// the digest for output tokens.
 func resolveReasoningEffort(env []string, model string, role provider.Role) string {
-	if v := strings.ToLower(resolveEnvKey(env, "UTA_NEBIUS_REASONING_EFFORT")); v != "" {
-		if v == "default" {
-			return ""
-		}
-		return v
-	}
-	if role == provider.RoleCompact || role == provider.RoleSentinel {
-		return "none"
-	}
-	return nebiusReasoningEffortForModel(model)
+	return nebiusProfile.reasoningEffort(env, model, role)
 }
 
 // stripThinkTags removes a leaked <think>...</think> block that some chat
@@ -314,6 +297,10 @@ type nebiusChatRequest struct {
 	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
 	ServiceTier     string              `json:"service_tier,omitempty"`
 	StreamOptions   *nebiusStreamOpts   `json:"stream_options,omitempty"`
+	// MaxCompletionTokens carries the output cap for endpoints that take it
+	// under this name; set through chatProfile.capOutput, never together
+	// with MaxTokens.
+	MaxCompletionTokens int `json:"max_completion_tokens,omitempty"`
 }
 
 type nebiusStreamOpts struct {
@@ -338,16 +325,6 @@ func nebiusRetryDelay(attempt int, retryAfter string) time.Duration {
 		d = 8 * time.Second
 	}
 	return d
-}
-
-func resolveNebiusRetries(env []string) int {
-	if v := resolveEnvKey(env, "UTA_NEBIUS_MAX_RETRIES"); v != "" {
-		var n int
-		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n >= 0 {
-			return n
-		}
-	}
-	return nebiusMaxRetries
 }
 
 type nebiusChatResponse struct {
@@ -377,7 +354,7 @@ type nebiusChatResponse struct {
 	} `json:"error,omitempty"`
 }
 
-func (n *Nebius) Name() string { return "nebius" }
+func (n *Nebius) Name() string { return n.prof().name }
 
 // NebiusModelForRole returns the Nemotron tier the coordinator assigns to an
 // orchestration role when no explicit model was configured: Ultra plans,
@@ -397,64 +374,61 @@ func NebiusModelForRole(role provider.Role) string {
 }
 
 // resolveConfig resolves credentials, endpoint and model. An explicitly
-// configured model (Nebius.Model, NEBIUS_MODEL in the process env or in
-// opts.Env) always wins. Otherwise the model follows the call's role via
-// NebiusModelForRole unless UTA_NEBIUS_ROUTING=0 pins DefaultNebiusModel.
-// routing reports which path chose the model: "explicit", "role" or "default".
+// configured model (the Model field, <PREFIX>_MODEL in the process env or in
+// opts.Env; NEBIUS_MODEL for the preset) always wins. Otherwise the model
+// follows the call's role (for the preset: NebiusModelForRole) unless
+// UTA_<PREFIX>_ROUTING=0 pins the profile's default model. routing reports
+// which path chose the model: "explicit", "role" or "default".
 func (n *Nebius) resolveConfig(env []string) (apiKey, baseURL, model string) {
 	apiKey, baseURL, model, _ = n.resolveConfigForRole(env, "")
 	return apiKey, baseURL, model
 }
 
 func (n *Nebius) resolveConfigForRole(env []string, role provider.Role) (apiKey, baseURL, model, routing string) {
+	p := n.prof()
+	baseURLVar, modelVar := p.envPrefix+"_BASE_URL", p.envPrefix+"_MODEL"
 	apiKey = n.APIKey
 	if apiKey == "" {
-		apiKey = os.Getenv("NEBIUS_API_KEY")
+		apiKey = os.Getenv(p.keyEnv)
 	}
 	baseURL = n.BaseURL
 	if baseURL == "" {
-		baseURL = os.Getenv("NEBIUS_BASE_URL")
+		baseURL = os.Getenv(baseURLVar)
 	}
 	model = n.Model
 	if model == "" {
-		model = os.Getenv("NEBIUS_MODEL")
+		model = os.Getenv(modelVar)
 	}
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
+		if !ok || v == "" {
 			continue
 		}
 		switch k {
-		case "NEBIUS_API_KEY":
-			if v != "" {
-				apiKey = v
-			}
-		case "NEBIUS_BASE_URL":
-			if v != "" {
-				baseURL = v
-			}
-		case "NEBIUS_MODEL":
-			if v != "" {
-				model = v
-			}
+		case p.keyEnv:
+			apiKey = v
+		case baseURLVar:
+			baseURL = v
+		case modelVar:
+			model = v
 		}
 	}
 	if baseURL == "" {
-		baseURL = DefaultNebiusBaseURL
+		baseURL = p.baseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 	routing = "explicit"
 	if strings.TrimSpace(model) == "" {
-		routingEnv := resolveEnvKey(env, "UTA_NEBIUS_ROUTING")
-		if role != "" && routingEnv != "0" && !strings.EqualFold(routingEnv, "off") && !strings.EqualFold(routingEnv, "false") {
-			model = NebiusModelForRole(role)
-			routing = "role"
-		} else {
-			model = DefaultNebiusModel
-			routing = "default"
+		if role != "" && !isOff(p.setting(env, OptRouting)) {
+			if m := p.roleModel(role); m != "" {
+				model, routing = m, "role"
+			}
+		}
+		if strings.TrimSpace(model) == "" {
+			model, routing = p.model, "default"
 		}
 	}
-	model = ResolveNebiusModel(model)
+	model = p.alias(model)
 	return strings.TrimSpace(apiKey), baseURL, model, routing
 }
 
@@ -469,27 +443,36 @@ func resolveEnvKey(env []string, key string) string {
 	return strings.TrimSpace(val)
 }
 
-func (n *Nebius) Detect(_ context.Context) provider.Detection {
+func (n *Nebius) Detect(ctx context.Context) provider.Detection {
+	p := n.prof()
 	apiKey, baseURL, model := n.resolveConfig(nil)
-	if apiKey == "" {
-		return provider.Detection{
-			Available:  false,
-			BinaryPath: baseURL,
-			Version:    model,
-			Notes:      "NEBIUS_API_KEY not set (Nebius Token Factory · NVIDIA Nemotron)",
+	d := provider.Detection{BinaryPath: baseURL, Version: model}
+	switch {
+	case apiKey == "" && n.profile == nil:
+		d.Notes = "NEBIUS_API_KEY not set (Nebius Token Factory · NVIDIA Nemotron)"
+		return d
+	case apiKey == "" && !p.keyOptional:
+		d.Notes = fmt.Sprintf("%s not set (uta auth set %s)", p.keyEnv, p.name)
+		return d
+	case apiKey == "":
+		// No key to vouch for the endpoint: see whether a server answers.
+		if err := n.reachable(ctx, baseURL); err != nil {
+			d.Notes = fmt.Sprintf("no server answers at %s", baseURL)
+			d.Err = fmt.Errorf("probe %s: %w", baseURL, err)
+			return d
 		}
 	}
-	return provider.Detection{
-		Available:  true,
-		BinaryPath: baseURL,
-		Version:    model,
-		Capabilities: []provider.Capability{
-			provider.CapResume,
-			provider.CapStreamJSON,
-			provider.CapToolPreApprove,
-		},
-		Notes: fmt.Sprintf("Nebius Token Factory · %s", model),
+	d.Available = true
+	d.Capabilities = []provider.Capability{
+		provider.CapResume,
+		provider.CapStreamJSON,
+		provider.CapToolPreApprove,
 	}
+	d.Notes = fmt.Sprintf("%s · %s", p.label, model)
+	if p.notes != "" {
+		d.Notes = p.notes + " · " + model
+	}
+	return d
 }
 
 func (n *Nebius) RunHeadless(ctx context.Context, prompt string, opts provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
@@ -498,7 +481,7 @@ func (n *Nebius) RunHeadless(ctx context.Context, prompt string, opts provider.R
 
 func (n *Nebius) ResumeHeadless(ctx context.Context, sessionID, prompt string, opts provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
 	if strings.TrimSpace(sessionID) == "" {
-		return provider.RunResult{}, fmt.Errorf("nebius resume: empty session id: %w", provider.ErrUnsupported)
+		return provider.RunResult{}, fmt.Errorf("%s resume: empty session id: %w", n.Name(), provider.ErrUnsupported)
 	}
 	return n.runTurn(ctx, sessionID, prompt, opts, events)
 }
@@ -514,20 +497,22 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 	if role == "" {
 		role = provider.RoleWorker
 	}
+	p := n.prof()
+	name := p.name
 	apiKey, baseURL, model, routing := n.resolveConfigForRole(opts.Env, role)
-	if apiKey == "" {
-		return provider.RunResult{ExitCode: 1}, fmt.Errorf("nebius: %w: NEBIUS_API_KEY is not set", provider.ErrAuth)
+	if apiKey == "" && !p.keyOptional {
+		return provider.RunResult{ExitCode: 1}, p.errNoKey()
 	}
-	if cleaned, override := extractPromptModelOverride(prompt, model); override != model {
+	if cleaned, override := p.promptModelOverride(prompt, model); override != model {
 		prompt, model, routing = cleaned, override, "prompt"
 	} else {
 		prompt = cleaned
 	}
 
 	if sessionID == "" {
-		sessionID = "nebius-" + uuid.NewString()
+		sessionID = name + "-" + uuid.NewString()
 	}
-	reasoningEffort := resolveReasoningEffort(opts.Env, model, role)
+	reasoningEffort := p.reasoningEffort(opts.Env, model, role)
 
 	// Expand @file mentions inside opts.Workdir (inspired by Google Antigravity & Claude Code).
 	effectivePrompt := prompt
@@ -543,8 +528,8 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 	n.mu.Unlock()
 
 	if len(history) == 0 {
-		sysPrompt := resolveEnvKey(opts.Env, "NEBIUS_SYSTEM_PROMPT")
-		if inject := resolveEnvKey(opts.Env, "UTA_NEBIUS_INJECT_RULES"); inject == "1" || strings.EqualFold(inject, "true") {
+		sysPrompt := p.setting(opts.Env, OptSystemPrompt)
+		if isOn(p.setting(opts.Env, OptInjectRules)) {
 			cat := skills.Discover(opts.Workdir, "")
 			if prog := cat.BuildProgressiveContext(4096); prog != "" {
 				if sysPrompt != "" {
@@ -581,24 +566,25 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		Content: effectivePrompt,
 	})
 
-	tools := nebiusToolsFor(opts)
+	tools := p.toolsFor(opts)
 	if len(tools) > 0 {
 		tools = append(tools, n.nebiusMCPToolSpecs(opts, events)...)
 	}
 	// Streaming: on by default whenever there is a listener, so assistant
 	// text reaches the terminal as it is generated; tool-call deltas are
-	// assembled from the stream. NEBIUS_STREAM=0 forces one-shot JSON;
-	// NEBIUS_STREAM=1 forces SSE even without a listener.
-	streamEnv := resolveEnvKey(opts.Env, "NEBIUS_STREAM")
-	useStream := streamEnv == "1" || (streamEnv != "0" && events != nil)
-	serviceTier := resolveEnvKey(opts.Env, "NEBIUS_SERVICE_TIER")
-	maxRetries := resolveNebiusRetries(opts.Env)
+	// assembled from the stream. The stream setting (NEBIUS_STREAM for the
+	// preset) forces one-shot JSON when off and SSE even without a listener
+	// when on.
+	streamEnv := p.setting(opts.Env, OptStream)
+	useStream := isOn(streamEnv) || (!isOff(streamEnv) && events != nil)
+	serviceTier := p.setting(opts.Env, OptServiceTier)
+	maxRetries := p.maxRetries(opts.Env)
 
 	if events != nil {
 		sidPayload, _ := json.Marshal(map[string]string{
 			"session_id": sessionID,
 			"model":      model,
-			"provider":   "nebius",
+			"provider":   name,
 			"role":       string(role),
 			"routing":    routing,
 			"reasoning":  reasoningEffort,
@@ -614,11 +600,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 	var lastRawBytes []byte
 
 	var maxTokens int
-	if v := resolveEnvKey(opts.Env, "UTA_NEBIUS_MAX_TOKENS"); v != "" {
-		fmt.Sscanf(v, "%d", &maxTokens)
+	if v, ok := p.intSetting(opts.Env, OptMaxTokens); ok {
+		maxTokens = int(v)
 	}
 	var temperature *float64
-	if v := resolveEnvKey(opts.Env, "UTA_NEBIUS_TEMPERATURE"); v != "" {
+	if v := p.setting(opts.Env, OptTemperature); v != "" {
 		var t float64
 		if _, err := fmt.Sscanf(v, "%g", &t); err == nil {
 			temperature = &t
@@ -627,7 +613,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 	var totalReasoningTokens, totalCachedTokens int64
 	reasoningRetried := false
 
-	maxRounds := resolveNebiusToolRounds(opts.Env)
+	maxRounds := p.toolRounds(opts.Env)
 	closingTurn := false
 	for round := 0; round <= maxRounds; round++ {
 		roundTools := tools
@@ -644,16 +630,16 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			Tools:           roundTools,
 			Stream:          useStream,
 			Temperature:     temperature,
-			MaxTokens:       maxTokens,
 			ReasoningEffort: reasoningEffort,
 			ServiceTier:     serviceTier,
 		}
+		p.capOutput(&chatReq, maxTokens)
 		if useStream {
 			chatReq.StreamOptions = &nebiusStreamOpts{IncludeUsage: true}
 		}
 		reqBody, err := json.Marshal(chatReq)
 		if err != nil {
-			return provider.RunResult{ExitCode: 1}, fmt.Errorf("nebius marshal request: %w", err)
+			return provider.RunResult{ExitCode: 1}, fmt.Errorf("%s marshal request: %w", name, err)
 		}
 
 		var (
@@ -669,7 +655,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		for attempt := 0; ; attempt++ {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
 			if err != nil {
-				return provider.RunResult{ExitCode: 1}, fmt.Errorf("nebius build request: %w: %v", provider.ErrTransport, err)
+				return provider.RunResult{ExitCode: 1}, fmt.Errorf("%s build request: %w: %v", name, provider.ErrTransport, err)
 			}
 			req.Header.Set("Content-Type", "application/json")
 			if useStream {
@@ -677,23 +663,23 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			} else {
 				req.Header.Set("Accept", "application/json")
 			}
-			req.Header.Set("Authorization", "Bearer "+apiKey)
+			p.authorize(req, apiKey)
 
 			resp, err = client.Do(req)
 			if err != nil {
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					return provider.RunResult{ExitCode: 1}, fmt.Errorf("nebius timed out: %w", provider.ErrTimeout)
+					return provider.RunResult{ExitCode: 1}, fmt.Errorf("%s timed out: %w", name, provider.ErrTimeout)
 				}
 				if errors.Is(ctx.Err(), context.Canceled) {
 					return provider.RunResult{ExitCode: 1}, ctx.Err()
 				}
 				if attempt < maxRetries {
-					if !nebiusSleep(ctx, nebiusRetryDelay(attempt, ""), events, model, attempt+1, "transport: "+err.Error()) {
+					if !nebiusSleep(ctx, nebiusRetryDelay(attempt, ""), events, name, model, attempt+1, "transport: "+err.Error()) {
 						return provider.RunResult{ExitCode: 1}, ctx.Err()
 					}
 					continue
 				}
-				return provider.RunResult{ExitCode: 1}, fmt.Errorf("nebius request failed: %w: %v", provider.ErrTransport, err)
+				return provider.RunResult{ExitCode: 1}, fmt.Errorf("%s request failed: %w: %v", name, provider.ErrTransport, err)
 			}
 
 			retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
@@ -701,7 +687,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 				_ = resp.Body.Close()
 				reason := fmt.Sprintf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-				if !nebiusSleep(ctx, nebiusRetryDelay(attempt, resp.Header.Get("Retry-After")), events, model, attempt+1, reason) {
+				if !nebiusSleep(ctx, nebiusRetryDelay(attempt, resp.Header.Get("Retry-After")), events, name, model, attempt+1, reason) {
 					return provider.RunResult{ExitCode: 1}, ctx.Err()
 				}
 				continue
@@ -723,9 +709,9 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			_ = resp.Body.Close()
 			if readErr != nil {
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					return provider.RunResult{ExitCode: 1}, fmt.Errorf("nebius timed out reading response: %w", provider.ErrTimeout)
+					return provider.RunResult{ExitCode: 1}, fmt.Errorf("%s timed out reading response: %w", name, provider.ErrTimeout)
 				}
-				return provider.RunResult{RawOutput: rawBytes, ExitCode: 1}, fmt.Errorf("nebius read response: %w: %v", provider.ErrTransport, readErr)
+				return provider.RunResult{RawOutput: rawBytes, ExitCode: 1}, fmt.Errorf("%s read response: %w: %v", name, provider.ErrTransport, readErr)
 			}
 			break
 		}
@@ -753,13 +739,13 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 				}
 				switch {
 				case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-					return res, fmt.Errorf("nebius (%d): %w: %s", resp.StatusCode, provider.ErrAuth, errMsg)
+					return res, fmt.Errorf("%s (%d): %w: %s", name, resp.StatusCode, provider.ErrAuth, errMsg)
 				case resp.StatusCode == http.StatusTooManyRequests:
-					return res, fmt.Errorf("nebius (429): %w: %s", provider.ErrQuota, errMsg)
+					return res, fmt.Errorf("%s (429): %w: %s", name, provider.ErrQuota, errMsg)
 				case resp.StatusCode >= 500:
-					return res, fmt.Errorf("nebius (%d): %w: %s", resp.StatusCode, provider.ErrTransport, errMsg)
+					return res, fmt.Errorf("%s (%d): %w: %s", name, resp.StatusCode, provider.ErrTransport, errMsg)
 				default:
-					return res, fmt.Errorf("nebius (%d): %w: %s", resp.StatusCode, provider.ErrWorkerFailed, errMsg)
+					return res, fmt.Errorf("%s (%d): %w: %s", name, resp.StatusCode, provider.ErrWorkerFailed, errMsg)
 				}
 			}
 
@@ -776,15 +762,28 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			assistantMsg.Role = "assistant"
 		}
 		assistantMsg.Content = stripThinkTags(assistantMsg.Content)
-		if strings.TrimSpace(assistantMsg.Content) == "" && len(assistantMsg.ToolCalls) == 0 && reasoningEffort != "none" && !reasoningRetried {
+		if len(assistantMsg.ToolCalls) == 0 && len(roundTools) > 0 && p.textToolCalls(opts.Env) {
+			// The model wrote its tool calls as the text of the answer.
+			if calls := recoverTextToolCalls(assistantMsg.Content, roundTools); len(calls) > 0 {
+				assistantMsg.ToolCalls, assistantMsg.Content = calls, ""
+				if events != nil {
+					text := fmt.Sprintf("[%s] the model wrote %d tool call(s) as text; running them", name, len(calls))
+					pl, _ := json.Marshal(map[string]any{"type": "text_tool_calls", "model": model, "count": len(calls), "text": text})
+					events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
+				}
+			}
+		}
+		if strings.TrimSpace(assistantMsg.Content) == "" && len(assistantMsg.ToolCalls) == 0 && p.offEffort != "" && reasoningEffort != p.offEffort && !reasoningRetried {
 			// The whole output budget went to thinking. Redo this turn once
-			// with reasoning off rather than hand back an empty answer.
+			// with reasoning off rather than hand back an empty answer. Only
+			// on endpoints that are known to have an "off" value.
 			reasoningRetried = true
-			reasoningEffort = "none"
+			reasoningEffort = p.offEffort
 			if events != nil {
+				reason := "empty content with reasoning on; retrying with reasoning_effort=" + p.offEffort
 				pl, _ := json.Marshal(map[string]any{"type": "retry", "model": model, "attempt": 1,
-					"reason": "empty content with reasoning on; retrying with reasoning_effort=none",
-					"text":   "[nebius retry] empty content with reasoning on; retrying with reasoning_effort=none"})
+					"reason": reason,
+					"text":   "[" + name + " retry] " + reason})
 				events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
 			}
 			round--
@@ -855,7 +854,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			if opts.ToolGate != nil {
 				decision, gerr := opts.ToolGate.Check(ctx, gateReq)
 				if gerr != nil {
-					return provider.RunResult{}, fmt.Errorf("nebius tool gate: %w", gerr)
+					return provider.RunResult{}, fmt.Errorf("%s tool gate: %w", name, gerr)
 				}
 				if !decision.Allow {
 					gated = true
@@ -875,17 +874,18 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			}
 			if !gated {
 				verdict = n.sentinelCheck(ctx, client, apiKey, baseURL, tc, opts)
-				if verdict.Blocked && !nebiusSentinelStrict(opts.Env) &&
+				if verdict.Blocked && !p.sentinelStrict(opts.Env) &&
 					(tc.Function.Name == "write_file" || tc.Function.Name == "edit_file") {
 					// File tools are path-confined and every write is
 					// checkpointed (revertible with uta undo), so a FAIL
 					// here warns instead of blocking; run_command stays
-					// hard. UTA_NEBIUS_SENTINEL_STRICT=1 restores blocking.
+					// hard. The strict setting (UTA_NEBIUS_SENTINEL_STRICT=1
+					// for the preset) restores blocking.
 					verdict.Blocked = false
 					verdict.Status = "warn"
 					if events != nil {
 						warnPayload, _ := json.Marshal(map[string]any{
-							"rule":       "nemotron_sentinel_tool_warn",
+							"rule":       p.sentinelRule + "_tool_warn",
 							"severity":   "warning",
 							"message":    fmt.Sprintf("%s flagged %s (not blocked: write is checkpointed; uta undo reverts it)", verdict.Model, tc.Function.Name),
 							"tool":       tc.Function.Name,
@@ -900,11 +900,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			if gated {
 				// nothing to execute
 			} else if verdict.Blocked {
-				toolOutput = fmt.Sprintf("blocked by Nemotron sentinel (%s, %d ms): %s", verdict.Model, verdict.LatencyMS, verdict.Reason)
+				toolOutput = fmt.Sprintf("blocked by %s (%s, %d ms): %s", p.sentinelName, verdict.Model, verdict.LatencyMS, verdict.Reason)
 				isErr = true
 				if events != nil {
 					alertPayload, _ := json.Marshal(map[string]any{
-						"rule":       "nemotron_sentinel_tool_block",
+						"rule":       p.sentinelRule + "_tool_block",
 						"severity":   "high",
 						"message":    fmt.Sprintf("%s blocked %s: %s", verdict.Model, tc.Function.Name, verdict.Reason),
 						"tool":       tc.Function.Name,
@@ -922,7 +922,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 				if strings.HasPrefix(tc.Function.Name, nebiusMCPPrefix) {
 					outcome = n.callMCPTool(ctx, tc, opts)
 				} else {
-					outcome = executeNebiusTool(ctx, tc, opts)
+					outcome = executeNebiusTool(withToolActor(ctx, model), tc, opts)
 				}
 				toolOutput, isErr = outcome.Output, outcome.IsErr
 				if opts.ToolGate != nil {
@@ -975,11 +975,12 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 	if totalTokensOut <= 0 {
 		totalTokensOut = estimateTokens(finalText)
 	}
-	usd, _ := NebiusEstimateUSD(opts.Env, model, totalTokensIn, totalTokensOut)
+	usd, _ := p.estimateUSD(opts.Env, model, totalTokensIn, totalTokensOut)
 
 	if events != nil {
 		statPayload, _ := json.Marshal(map[string]any{
 			"type":             "usage",
+			"provider":         name,
 			"model":            model,
 			"role":             string(role),
 			"tokens_in":        totalTokensIn,
@@ -987,7 +988,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			"reasoning_tokens": totalReasoningTokens,
 			"cached_tokens":    totalCachedTokens,
 			"usd":              usd,
-			"text":             fmt.Sprintf("[nebius usage] model=%s role=%s in=%d out=%d reasoning=%d cached=%d usd=%.6f", model, role, totalTokensIn, totalTokensOut, totalReasoningTokens, totalCachedTokens, usd),
+			"text":             fmt.Sprintf("[%s usage] model=%s role=%s in=%d out=%d reasoning=%d cached=%d usd=%.6f", name, model, role, totalTokensIn, totalTokensOut, totalReasoningTokens, totalCachedTokens, usd),
 		})
 		events <- provider.Event{
 			Kind:      provider.EventStdoutChunk,
@@ -1003,7 +1004,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		ExitCode:       0,
 		TokensIn:       totalTokensIn,
 		TokensOut:      totalTokensOut,
-		ApproxUSDCents: nebiusEstimateUSDCents(opts.Env, model, totalTokensIn, totalTokensOut),
+		ApproxUSDCents: p.estimateUSDCents(opts.Env, model, totalTokensIn, totalTokensOut),
 	}, nil
 }
 
@@ -1137,7 +1138,7 @@ func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Even
 
 // nebiusSleep waits for the retry delay, reporting the retry on the event
 // channel. It returns false when the context ended first.
-func nebiusSleep(ctx context.Context, d time.Duration, events chan<- provider.Event, model string, attempt int, reason string) bool {
+func nebiusSleep(ctx context.Context, d time.Duration, events chan<- provider.Event, name, model string, attempt int, reason string) bool {
 	if events != nil {
 		pl, _ := json.Marshal(map[string]any{
 			"type":           "retry",
@@ -1145,7 +1146,7 @@ func nebiusSleep(ctx context.Context, d time.Duration, events chan<- provider.Ev
 			"attempt":        attempt,
 			"retry_delay_ms": d.Milliseconds(),
 			"reason":         reason,
-			"text":           fmt.Sprintf("[nebius retry %d in %s] %s", attempt, d.Round(time.Millisecond), reason),
+			"text":           fmt.Sprintf("[%s retry %d in %s] %s", name, attempt, d.Round(time.Millisecond), reason),
 		})
 		events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
 	}

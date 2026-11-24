@@ -377,6 +377,16 @@ func (r *Renderer) handle(ev trajectory.Event) {
 		r.dotLocked("")
 
 	case trajectory.SubtaskStdout:
+		// A model that wrote its tool calls as text has just had that text
+		// streamed to the screen; say what it was and that it is being run.
+		var p struct {
+			Type  string `json:"type"`
+			Count int    `json:"count"`
+		}
+		if json.Unmarshal(ev.Payload, &p) == nil && p.Type == "text_tool_calls" {
+			r.interjectLocked(r.dim(fmt.Sprintf("↳ the model wrote %d tool call(s) as text; running them", p.Count)))
+			return
+		}
 		r.dotLocked("")
 
 	case trajectory.SubtaskCompleted:
