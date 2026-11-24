@@ -75,6 +75,8 @@ uta run -f examples/workflows/wordlab.yaml -y         # DAG demo: parallel Nemot
 uta mission run examples/nebius-nemotron.steer        # run a Nebius × NVIDIA Nemotron steer mission
 uta mission test examples/nebius-nemotron.steer --script examples/nebius-nemotron.journal.yaml
 uta mission fmt examples/hello.steer                  # canonical formatting (diff; --write rewrites)
+uta mission run examples/branch.steer                 # a person picks an option at a gate; `if` / `else` branch on it
+uta mission run examples/fanout.steer --isolate       # each `par for` branch in its own git worktree, merged back on success
 ```
 
 ### Nebius Token Factory × NVIDIA Nemotron Coordinator (`nebius` provider & `uta nebius`)

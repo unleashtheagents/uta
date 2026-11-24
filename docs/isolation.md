@@ -197,6 +197,34 @@ Trajectory events: `workspace_created`, `workspace_integrated` (the changed
 paths, which were merged, what was left behind), `workspace_conflict`,
 `workspace_kept`.
 
+## Missions
+
+`uta mission run <file> --isolate` gives every branch of a `par for` its
+own workspace. Everything the branch's body does runs there: its calls,
+the verifiers of a `judge` inside it, the attempts of a `retry`.
+
+```sh
+uta mission run fanout.steer --isolate
+```
+
+- A branch merges into the working directory as soon as its body has
+  succeeded, in the order the branches finish.
+- A merge that collides with a sibling's re-runs the body on a fresh
+  workspace that already holds the sibling's change, with a note in the
+  prompt that names the colliding files. It is re-run once; a second
+  collision fails the branch.
+- `--isolate-setup` and `--keep-workspaces` work as for `uta run`. A
+  mission has no workflow file, so the other settings keep their defaults.
+- A `par for` that fails keeps the work of the branches that succeeded.
+  `--resume-session` then replays those branches from the journal and runs
+  only the others again.
+- A branch whose calls finished but whose workspace was never merged is
+  run again on resume. Its recorded results are not reused, because the
+  file changes that went with them are gone.
+- A `par for` nested inside a branch shares that branch's workspace; only
+  the outermost one gets private checkouts.
+- Statements outside a `par for` run in the working directory as before.
+
 ## Limits
 
 - **Submodules and nested repositories** are not populated in a workspace,
@@ -210,8 +238,9 @@ paths, which were merged, what was left behind), `workspace_conflict`,
   process, so they continue within one `uta shell` session but not from a
   new process.
 - **Scope.** Isolation covers the fan-out, DAG and race strategies of `uta
-  run`, `uta pr` and the shell. `uta mission`, `uta improve` and `uta audit`
-  still share the working directory.
+  run`, `uta pr` and the shell, and the branches of `par for` in `uta
+  mission run`. `uta improve` and `uta audit` still share the working
+  directory.
 - **Verification after the merge.** A gate proves a subtask's changes in its
   own workspace, not in combination with what was merged alongside it. Use a
   dependent subtask's gate, or `--verify`, for the combined check.

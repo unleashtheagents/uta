@@ -48,6 +48,9 @@ type Request struct {
 	Severity   string      `json:"severity"`         // info|low|medium|high|critical
 	PromptText string      `json:"prompt"`           // shown to the human verbatim
 	Detail     interface{} `json:"detail,omitempty"` // marshaled into JSON for the pending file
+	// Options, when set, turns the ask from yes/no into a choice: the
+	// answer names one of them (a steer `gate choose`).
+	Options []string `json:"options,omitempty"`
 }
 
 // Pending is the on-disk shape of a HITL pending request — the formal
@@ -79,6 +82,9 @@ type Decision struct {
 	Reason   string `json:"reason,omitempty"`
 	Approver string `json:"approver"` // "tty" | "async" | "test"
 	ActionID string `json:"action_id"`
+	// Option is the choice made when the request listed Options. Empty when
+	// the approver only said yes.
+	Option string `json:"option,omitempty"`
 }
 
 // Approver asks a human and reports back. Implementations:
@@ -151,7 +157,14 @@ func (g *Gate) runTTY(ctx context.Context, r Request, stdin io.Reader, stderr io
 			fmt.Fprintln(stderr, string(b))
 		}
 	}
-	fmt.Fprint(stderr, "Approve? [y/N]: ")
+	if len(r.Options) > 0 {
+		for i, opt := range r.Options {
+			fmt.Fprintf(stderr, "  %d) %s\n", i+1, opt)
+		}
+		fmt.Fprint(stderr, "Choose an option by name or number, or n to refuse: ")
+	} else {
+		fmt.Fprint(stderr, "Approve? [y/N]: ")
+	}
 
 	type readResult struct {
 		line string
@@ -170,6 +183,12 @@ func (g *Gate) runTTY(ctx context.Context, r Request, stdin io.Reader, stderr io
 	case res := <-ch:
 		if res.err != nil && res.err != io.EOF {
 			return Decision{Approver: "tty", ActionID: actionID, Reason: "stdin error: " + res.err.Error()}, nil
+		}
+		if len(r.Options) > 0 {
+			if opt, ok := matchOption(strings.TrimSpace(res.line), r.Options); ok {
+				return Decision{Approved: true, Approver: "tty", ActionID: actionID, Option: opt}, nil
+			}
+			return Decision{Approver: "tty", ActionID: actionID, Reason: "no option chosen at TTY prompt"}, nil
 		}
 		ans := strings.ToLower(strings.TrimSpace(res.line))
 		if ans == "y" || ans == "yes" {
@@ -212,6 +231,7 @@ func (g *Gate) runAsync(ctx context.Context, r Request, stderr io.Writer, action
 		Prompt:      r.PromptText,
 		Detail:      detail,
 		RequestedAt: time.Now().UTC().Format(time.RFC3339),
+		Options:     r.Options,
 	}, "", "  ")
 	if err != nil {
 		return Decision{Approver: "async", ActionID: actionID}, fmt.Errorf("marshal pending: %w", err)
@@ -256,9 +276,11 @@ func (g *Gate) runAsync(ctx context.Context, r Request, stderr io.Writer, action
 		case <-ctx.Done():
 			return Decision{Approver: "async", ActionID: actionID, Reason: "cancelled"}, ctx.Err()
 		case <-ticker.C:
-			if _, err := os.Stat(approved); err == nil {
+			if b, err := os.ReadFile(approved); err == nil {
 				_ = os.Remove(approved)
-				return Decision{Approved: true, Approver: "async", ActionID: actionID}, nil
+				// The marker's content is the chosen option, when one was
+				// given (`uta hitl approve --option X`).
+				return Decision{Approved: true, Approver: "async", ActionID: actionID, Option: strings.TrimSpace(string(b))}, nil
 			}
 			if _, err := os.Stat(denied); err == nil {
 				reason := "denied via file-drop"
@@ -281,7 +303,9 @@ func (g *Gate) runAsync(ctx context.Context, r Request, stderr io.Writer, action
 type StaticApprover struct {
 	Approve bool
 	Reason  string
-	calls   atomic.Int64
+	// Option is returned as the choice for requests that list options.
+	Option string
+	calls  atomic.Int64
 }
 
 // Request implements Approver. ActionID is generated per call so trajectory
@@ -289,7 +313,11 @@ type StaticApprover struct {
 func (s *StaticApprover) Request(_ context.Context, r Request) (Decision, error) {
 	s.calls.Add(1)
 	if s.Approve {
-		return Decision{Approved: true, Approver: "test", ActionID: uuid.NewString()}, nil
+		d := Decision{Approved: true, Approver: "test", ActionID: uuid.NewString()}
+		if len(r.Options) > 0 {
+			d.Option = s.Option
+		}
+		return d, nil
 	}
 	reason := s.Reason
 	if reason == "" {
@@ -425,4 +453,20 @@ func dashIfEmpty(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// matchOption resolves a typed answer to one of the options: the option's
+// exact text, or its 1-based number in the list.
+func matchOption(answer string, options []string) (string, bool) {
+	for _, opt := range options {
+		if opt == answer {
+			return opt, true
+		}
+	}
+	for i, opt := range options {
+		if answer == fmt.Sprint(i+1) {
+			return opt, true
+		}
+	}
+	return "", false
 }

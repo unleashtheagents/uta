@@ -68,6 +68,13 @@ request for the session (stored as pending.json in the same dir).`,
 				return errors.New("--option is not valid with --deny")
 			}
 
+			// `uta sessions` and the suspension notice show short ids; accept
+			// them here like everywhere else. An id the store does not know
+			// is used as given: a pending request can outlive its row.
+			if resolved, rerr := app.Store.ResolveSessionID(sessionID); rerr == nil {
+				sessionID = resolved
+			}
+
 			sessionDir := hitl.SessionDir(app.StateDir, sessionID)
 			if actionID == "" {
 				id, err := hitl.FirstPending(sessionDir)

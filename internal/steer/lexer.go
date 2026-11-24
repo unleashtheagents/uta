@@ -24,6 +24,8 @@ const (
 	tokSemi   // ;
 	tokArrow  // ->
 	tokAssign // =
+	tokEq     // ==
+	tokNe     // !=
 	tokLE     // <=
 	tokDollar // $
 	tokDot    // .
@@ -36,7 +38,7 @@ var tokNames = map[tokKind]string{
 	tokLParen: "'('", tokRParen: "')'", tokLBrace: "'{'", tokRBrace: "'}'",
 	tokLBracket: "'['", tokRBracket: "']'", tokComma: "','", tokColon: "':'",
 	tokSemi: "';'", tokArrow: "'->'", tokAssign: "'='", tokLE: "'<='", tokDollar: "'$'",
-	tokDot: "'.'", tokAt: "'@'",
+	tokDot: "'.'", tokAt: "'@'", tokEq: "'=='", tokNe: "'!='",
 }
 
 type token struct {
@@ -191,7 +193,18 @@ scan:
 	case '@':
 		return token{kind: tokAt, pos: pos}, nil
 	case '=':
+		if l.peekByte() == '=' {
+			l.advance()
+			return token{kind: tokEq, pos: pos}, nil
+		}
 		return token{kind: tokAssign, pos: pos}, nil
+	case '!':
+		if l.peekByte() == '=' {
+			l.advance()
+			return token{kind: tokNe, pos: pos}, nil
+		}
+		d := l.errAt(pos, "unexpected '!' (only '!=' is valid here)")
+		return token{}, &d
 	case '-':
 		if l.peekByte() == '>' {
 			l.advance()

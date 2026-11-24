@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/unleashtheagents/uta/internal/hitl"
+	"github.com/unleashtheagents/uta/internal/store"
 )
 
 // setupHITLHome isolates HOME and UTA_HOME so newApp() opens an empty
@@ -271,5 +273,48 @@ func TestHITLList_JSONOnEmptyIsEmptyArray(t *testing.T) {
 	// without nil-checking the array.
 	if strings.TrimSpace(out) != "[]" {
 		t.Errorf("expected `[]` on empty state, got %q", out)
+	}
+}
+
+// `uta sessions` and the suspension notice show short ids; approving with
+// one has to find the same request as the full id.
+func TestHITLApprove_ShortSessionID(t *testing.T) {
+	utaHome := setupHITLHome(t)
+	const full = "be2c201d-15d8-4eb3-a2df-cc7db6beb6fb"
+	app, err := newApp(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Store.CreateSession(store.Session{ID: full, Goal: "g", Worker: "w", Status: "awaiting_signature", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	app.Close()
+
+	dir := hitl.SessionDir(utaHome, full)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(hitl.Pending{ActionID: "g1-gate", SessionID: full, Action: "gate_choose",
+		Prompt: "Ship or hold?", Options: []string{"ship", "hold"}})
+	for _, name := range []string{"pending.json", "g1-gate.pending.json"} {
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A choice needs an option; the error names them.
+	if _, _, err := runHITL(t, "approve", "be2c201d"); err == nil || !strings.Contains(err.Error(), "requires --option (allowed: ship, hold)") {
+		t.Fatalf("err = %v", err)
+	}
+	out, _, err := runHITL(t, "approve", "be2c201d", "--option", "hold")
+	if err != nil {
+		t.Fatalf("approve with a short id: %v", err)
+	}
+	if !strings.Contains(out, full+"/g1-gate") {
+		t.Errorf("output = %q, want the full session id", out)
+	}
+	marker, err := os.ReadFile(hitl.ApprovedPath(dir, "g1-gate"))
+	if err != nil || strings.TrimSpace(string(marker)) != "hold" {
+		t.Fatalf("approval marker = %q, %v", marker, err)
 	}
 }

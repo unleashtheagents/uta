@@ -72,6 +72,7 @@ const (
 	DiscussionTurnDone     Kind = "discussion_turn_completed"
 	DiscussionCompleted    Kind = "discussion_completed"
 	MissionEmit            Kind = "mission_emit"
+	MissionBranch          Kind = "mission_branch" // an `if` took a branch
 	HandlerTriggered       Kind = "handler_triggered"
 	MissionHalted          Kind = "mission_halted"
 	JudgeCompleted         Kind = "judge_completed"

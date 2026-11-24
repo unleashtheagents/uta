@@ -96,12 +96,13 @@ The example lives at [`examples/hello.steer`](../examples/hello.steer).
   work unchanged. Program text + trajectory is the audit trail.
 - **The paper's control constructs execute.** `par for` fan-out,
   `judge … require k of n` verification, `gate human` suspension,
-  `with cap … from policy` capability raises, `until dry(n)` discovery
-  loops, `retry n on E`, and mission-level `on E ->` handlers are all
-  interpreted in v0 — each detailed below.
+  `gate choose` with a bound choice, `if` / `else`, `with cap … from
+  policy` capability raises, `until dry(n)` discovery loops, `retry n on
+  E`, and mission-level `on E ->` handlers are all interpreted in v0 —
+  each detailed below.
 - **RFC constructs beyond the subset degrade legibly.** Host `fn`,
-  `context`, `recall`, `var`, and `if` parse to a "not implemented in
-  the v0 interpreter" pointer, not a generic syntax error.
+  `context`, `recall`, and `var` parse to a "not implemented in the v0
+  interpreter" pointer, not a generic syntax error.
 
 ## The v0 subset
 
@@ -116,9 +117,13 @@ mission    := "mission" name "{" ["policy" name] budget stmt* onHandler* "}"
 budget     := "budget" (N["k"] "tokens" | "$" N[".NN"] | N ("min"|"s"|"h")),*
 stmt       := "let" name "=" expr ["retry" N "on" Err]
             | "emit" expr
-            | "gate" "human" expr
+            | "gate" "human" expr ["within" D]
+            | ["let" name "="] "gate" "choose" expr "of" "[" "string",* "]" ["within" D]
+            | "if" operand ("==" | "!=") operand "{" stmt* "}"
+              ["else" ("{" stmt* "}" | ifStmt)]
             | "with" "cap" "string" "from" "policy" name "{" stmt* "}"
             | "until" "dry" "(" N ")" "{" stmt* "}"
+operand    := "string" | name
 onHandler  := "on" Err "->" stmt (";" stmt)*      // body may also "halt"
 expr       := "string" | name | call(expr,*)
             | "par" "for" name "in" "[" expr,* "]" "{" expr "}"
@@ -142,6 +147,11 @@ matter how the scheduler interleaved them. List literals are only legal
 as the iteration source — the v0 value model stays Text. See
 [`examples/fanout.steer`](../examples/fanout.steer).
 
+Branches that edit files need `uta mission run --isolate`: without it
+they share the working directory and overwrite each other. With it every
+branch works in its own checkout, and its changes are merged back when
+the branch succeeds; see [isolation.md](isolation.md#missions).
+
 `gate human` suspends the mission until a human signs off: uta writes a
 pending HITL request, closes the session as awaiting-signature, and
 exits cleanly — the state survives a process restart. `uta hitl approve
@@ -150,6 +160,40 @@ exits cleanly — the state survives a process restart. `uta hitl approve
 already-paid calls are recovered from the journal, not re-paid. A denial
 is a typed `GateDenied` failure. See
 [`examples/gated.steer`](../examples/gated.steer).
+
+`gate choose` asks for one of several options instead of a yes, and `let`
+binds the answer: `let decision = gate choose "Ship or hold?" of ["ship",
+"hold"]`. `uta hitl approve <session> --option hold` records it.
+
+`if` runs one of two blocks, depending on a comparison of two operands
+with `==` or `!=`. An operand is a binding or a string; a call is not
+allowed there, so the compared value is always one that was bound, and
+therefore journaled, under a name. The comparison ignores leading and
+trailing whitespace, because the values are text written by models and
+people.
+
+```
+let decision = gate choose "Ship or hold?" of ["ship", "hold"]
+if decision == "ship" {
+  let out = deploy(plan)
+  emit out
+} else {
+  emit plan
+}
+```
+
+- A binding made inside a block is visible only inside that block. After
+  the `if` it would exist on some runs and not on others; a branch hands
+  its result on with `emit`. Both blocks may use the same name.
+- When a compared binding holds a gate choice, the checker knows its
+  options: `if decision == "shp"` is an error at `uta mission check`,
+  not a branch that silently never runs.
+- A condition over two strings is rejected as constant.
+- The trajectory records which branch was taken (`mission_branch`). On
+  `--resume-session` the operands are recovered from the journal, so the
+  same branch is taken again.
+
+See [`examples/branch.steer`](../examples/branch.steer).
 
 `with cap C from policy P` raises one capability for exactly one block:
 inside it the named tool pattern joins the allow set of the mission's

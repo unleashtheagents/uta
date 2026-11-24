@@ -23,7 +23,7 @@ import (
 //   - let bindings are unique and identifiers resolve
 //   - warnings: unused lets, unused agent fns, missing emit
 func Check(prog *Program, src string) []Diag {
-	c := &checker{prog: prog, lines: strings.Split(src, "\n"), refines: map[string]int{}, lensSets: map[string][]string{}}
+	c := &checker{prog: prog, lines: strings.Split(src, "\n"), refines: map[string]int{}, lensSets: map[string][]string{}, choices: map[string][]string{}}
 	c.run()
 	return c.diags
 }
@@ -119,6 +119,10 @@ type checker struct {
 	// remains the source of truth). Empty/absent means no specific lens is
 	// guaranteed — only the count in refines.
 	lensSets map[string][]string
+	// choices maps a binding made by `let x = gate choose …` to the options
+	// it can hold, so a condition that compares it with anything else is
+	// caught as a typo instead of becoming a branch that never runs.
+	choices map[string][]string
 }
 
 func (c *checker) errAt(p Pos, format string, args ...any) {
@@ -299,6 +303,16 @@ func (c *checker) checkStmts(m *Mission, stmts []Stmt, lets map[string]Pos, used
 			*emitted = true
 		case *GateStmt:
 			c.checkExpr(s.Message, lets, used, calledFns)
+			if s.Bind != "" {
+				if prev, dup := lets[s.Bind]; dup {
+					c.errAt(s.Pos, "binding %q already declared at line %d (bindings are immutable in v0)", s.Bind, prev.Line)
+				}
+				lets[s.Bind] = s.Pos
+				// A person's choice is not a judged value.
+				c.refines[s.Bind] = 0
+				delete(c.lensSets, s.Bind)
+				c.choices[s.Bind] = s.Options
+			}
 			if s.Options != nil {
 				if len(s.Options) == 0 {
 					c.errAt(s.Pos, "gate choose needs at least one option (e.g. of [\"ship\", \"hold\"])")
@@ -328,7 +342,76 @@ func (c *checker) checkStmts(m *Mission, stmts []Stmt, lets map[string]Pos, used
 				c.errAt(s.Pos, "until dry(%d) has no budget guard — a discovery loop is only bounded by the mission's token or dollar ceiling (add e.g. `budget 50k tokens`)", s.N)
 			}
 			c.checkStmts(m, s.Body, lets, used, calledFns, emitted)
+		case *IfStmt:
+			c.checkCondition(s, lets, used, calledFns)
+			c.checkBranch(m, s.Then, lets, used, calledFns, emitted)
+			c.checkBranch(m, s.Else, lets, used, calledFns, emitted)
 		}
+	}
+}
+
+// checkCondition checks the two operands of an `if`.
+func (c *checker) checkCondition(s *IfStmt, lets map[string]Pos, used, calledFns map[string]bool) {
+	c.checkExpr(s.Left, lets, used, calledFns)
+	c.checkExpr(s.Right, lets, used, calledFns)
+	ll, leftLit := s.Left.(*StringLit)
+	rl, rightLit := s.Right.(*StringLit)
+	if leftLit && rightLit {
+		c.errAt(s.Pos, "the condition compares two strings — it is always %t; compare a binding", (strings.TrimSpace(ll.Value) == strings.TrimSpace(rl.Value)) != s.Negate)
+		return
+	}
+	// A binding that holds a gate choice can only equal one of its options.
+	check := func(name Expr, lit *StringLit) {
+		id, ok := name.(*Ident)
+		if !ok {
+			return
+		}
+		options, isChoice := c.choices[id.Name]
+		if !isChoice {
+			return
+		}
+		for _, opt := range options {
+			if opt == strings.TrimSpace(lit.Value) {
+				return
+			}
+		}
+		c.errAt(lit.Pos, "%q is not an option of the gate that binds %q (options: %s)%s",
+			lit.Value, id.Name, strings.Join(options, ", "), suggest(lit.Value, options))
+	}
+	if rightLit {
+		check(s.Left, rl)
+	}
+	if leftLit {
+		check(s.Right, ll)
+	}
+}
+
+// checkBranch checks one block of an `if`. Names bound inside it are
+// scoped to it: after the `if` such a name would exist on some runs and
+// not on others, so nothing outside the block may rely on it.
+func (c *checker) checkBranch(m *Mission, stmts []Stmt, lets map[string]Pos, used, calledFns map[string]bool, emitted *bool) {
+	if len(stmts) == 0 {
+		return
+	}
+	scope := make(map[string]Pos, len(lets))
+	for k, v := range lets {
+		scope[k] = v
+	}
+	c.checkStmts(m, stmts, scope, used, calledFns, emitted)
+	for name, pos := range scope {
+		if _, outer := lets[name]; outer {
+			continue
+		}
+		if !used[name] {
+			c.warnAt(pos, "binding %q is never used", name)
+		}
+		// The name ends with the block; so do the facts recorded about it.
+		// used is cleared too, so the same name in the other branch is
+		// judged on its own.
+		delete(c.refines, name)
+		delete(c.lensSets, name)
+		delete(c.choices, name)
+		delete(used, name)
 	}
 }
 

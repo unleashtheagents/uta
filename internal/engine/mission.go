@@ -85,6 +85,12 @@ type MissionRequest struct {
 	// `uta hitl` commands read (<HITLStateDir>/hitl/<session>/...).
 	// Required for the gate suspension flow; ignored when HITL is set.
 	HITLStateDir string
+
+	// Isolation gives every branch of a `par for` its own checkout of the
+	// working directory and merges a branch's changes back when the branch
+	// succeeds. The zero value keeps the shared directory, where parallel
+	// branches that edit files overwrite each other. See docs/isolation.md.
+	Isolation Isolation
 }
 
 // ErrSchemaMismatch marks an agent response that failed its declared
@@ -244,6 +250,16 @@ func (s *Supervisor) RunMission(ctx context.Context, req MissionRequest) (RunRes
 		unhealthy:  &sync.Map{},
 	}
 
+	if req.Isolation.Enabled() {
+		iso, isoErr := s.openMissionIsolation(ctx, sessionID, req)
+		if isoErr != nil {
+			var none string
+			return s.failMission(ctx, sessionID, w, isoErr, &none)
+		}
+		defer iso.mgr.Close()
+		w.iso = iso
+	}
+
 	var finalAnswer string
 	if err := w.execStmts(ctx, m.Stmts, &finalAnswer); err != nil {
 		if errors.Is(err, ErrMissionSuspended) {
@@ -362,6 +378,7 @@ func (s *Supervisor) runMissionHandler(ctx context.Context, w *missionWalk, caus
 			unhealthy:  w.unhealthy,
 			raisedCaps: nil, // a handler runs at mission scope; no raise survives the failed block
 		}
+		w.inherit(hw)
 		herr := hw.execStmts(ctx, h.Body, finalAnswer)
 		return errors.Is(herr, errHalt)
 	}
@@ -449,6 +466,54 @@ type missionWalk struct {
 	// Copy-on-raise: execWith swaps in a fresh slice, so par/judge branches
 	// spawned inside the block read a stable set.
 	raisedCaps []string
+
+	// lastChoice is the option the most recent `gate choose` settled on;
+	// execStmts binds it for `let x = gate choose …`.
+	lastChoice string
+	ifSeq      int // if sequence within this scope
+
+	// iso is the mission's workspace manager when isolation is on; nil
+	// otherwise. With it, every branch of a `par for` runs in a private
+	// checkout of the working directory (see evalParFor).
+	iso *isolation
+	// wsDir and wsEnv, when set, replace the request's working directory
+	// and environment: this walk runs inside a par branch's workspace.
+	wsDir string
+	wsEnv []string
+	// note is appended to worker prompts in this scope. A par branch that
+	// has to run again because its changes collided gets one that says so.
+	note string
+	// wsMerged marks the replay of a par branch whose workspace the session
+	// being resumed had already merged: its recorded calls may stand in for
+	// doing the work, because what they did to files is in the tree.
+	wsMerged bool
+}
+
+// workdir is where this scope's calls run.
+func (w *missionWalk) workdir() string {
+	if w.wsDir != "" {
+		return w.wsDir
+	}
+	return w.req.Workdir
+}
+
+// env is the environment this scope's calls get.
+func (w *missionWalk) env() []string {
+	if w.wsDir != "" {
+		return w.wsEnv
+	}
+	return w.req.Env
+}
+
+// inherit copies the scope a sub-walk shares with its parent: the place its
+// calls run in and the authority they run with.
+func (w *missionWalk) inherit(child *missionWalk) *missionWalk {
+	child.iso = w.iso
+	child.wsDir = w.wsDir
+	child.wsEnv = w.wsEnv
+	child.note = w.note
+	child.wsMerged = w.wsMerged
+	return child
 }
 
 // execStmts interprets a statement list — the mission body or a `with cap`
@@ -481,6 +546,11 @@ func (w *missionWalk) execStmts(ctx context.Context, stmts []steer.Stmt, finalAn
 			}
 		case *steer.GateStmt:
 			err = w.evalGate(ctx, stmt)
+			if err == nil && stmt.Bind != "" {
+				w.bindings[stmt.Bind] = w.lastChoice
+			}
+		case *steer.IfStmt:
+			err = w.execIf(ctx, stmt, finalAnswer)
 		case *steer.WithStmt:
 			err = w.execWith(ctx, stmt, finalAnswer)
 		case *steer.UntilStmt:
@@ -493,6 +563,37 @@ func (w *missionWalk) execStmts(ctx context.Context, stmts []steer.Stmt, finalAn
 		}
 	}
 	return nil
+}
+
+// execIf evaluates the condition and runs the block it selects. The
+// operands are bindings and literals, so nothing is called here; the values
+// compared were journaled when they were bound, which is what makes a
+// resumed mission take the same branch again.
+func (w *missionWalk) execIf(ctx context.Context, is *steer.IfStmt, finalAnswer *string) error {
+	left, err := w.eval(ctx, is.Left)
+	if err != nil {
+		return err
+	}
+	right, err := w.eval(ctx, is.Right)
+	if err != nil {
+		return err
+	}
+	// Text from models and people carries stray whitespace; a comparison
+	// that failed on a trailing newline would be a trap.
+	holds := (strings.TrimSpace(left) == strings.TrimSpace(right)) != is.Negate
+	w.ifSeq++
+	taken, body := "then", is.Then
+	if !holds {
+		taken, body = "else", is.Else
+		if len(body) == 0 {
+			taken = "none"
+		}
+	}
+	w.sup.emit(w.sessionID, "", trajectory.MissionBranch, map[string]any{
+		"mission": w.req.Program.Mission.Name, "line": is.Pos.Line,
+		"if": fmt.Sprintf("%si%d", w.prefix, w.ifSeq), "taken": taken,
+	})
+	return w.execStmts(ctx, body, finalAnswer)
 }
 
 // judgedLevel reports the @k refinement a let binding gains from a
@@ -574,6 +675,7 @@ func (w *missionWalk) execUntil(ctx context.Context, u *steer.UntilStmt, finalAn
 			raisedCaps: w.raisedCaps,
 			roundVals:  &vals,
 		}
+		w.inherit(round)
 		if err := round.execStmts(ctx, u.Body, finalAnswer); err != nil {
 			if errors.Is(err, budget.ErrBudgetExceeded) {
 				exit = "budget"
@@ -676,6 +778,10 @@ func (w *missionWalk) evalCall(ctx context.Context, call *steer.CallExpr) (strin
 		prompt += "\n\n" + steer.SchemaInstruction(recType, isList)
 	}
 
+	if w.note != "" && !w.verdictMode {
+		prompt += w.note
+	}
+
 	w.seq++
 	specID := fmt.Sprintf("%sc%d-%s", w.prefix, w.seq, fn.Name)
 
@@ -683,15 +789,36 @@ func (w *missionWalk) evalCall(ctx context.Context, call *steer.CallExpr) (strin
 	// rendered prompt is recovered instead of re-run. Prompt equality is
 	// the correctness guard — if the program (or an upstream result)
 	// changed, the prompt changes, and the frontier starts here.
-	if prior, ok := w.journal[specID]; ok {
+	if prior, ok := w.journal[specID]; ok && w.mayRecover(prior) {
 		if text, ok := w.recoverResult(prior, prompt); ok {
 			now := time.Now()
 			subtaskID := uuid.NewString()
-			recMeta, _ := json.Marshal(map[string]any{"recovered_from": prior.ID})
+			rec := map[string]any{"recovered_from": prior.ID}
+			if journaledInWorkspace(prior) {
+				rec["ws"] = true
+			}
+			// The recovered row has to carry the result itself. A run
+			// resumed from *this* session reads its journal, and a row
+			// without the result would hand it an empty value: every later
+			// prompt would differ, and an `if` on the value would take the
+			// wrong branch.
+			if text != "" {
+				if ref, perr := w.sup.deps.Blobs.Put([]byte(text), "txt"); perr == nil {
+					rec["result_ref"] = ref
+				}
+			}
+			recMeta, _ := json.Marshal(rec)
 			w.sup.dbErr(w.sessionID, subtaskID, "create_subtask", w.sup.deps.Store.CreateSubtask(store.Subtask{
 				ID: subtaskID, SessionID: w.sessionID, Ord: int(atomic.AddInt64(w.ord, 1)) - 1, SpecID: specID,
 				Title: callTitle(fn, call, args) + " (recovered)", PromptRef: prior.PromptRef,
-				Worker: prior.Worker, Status: "completed", StartedAt: &now, CompletedAt: &now,
+				Worker: prior.Worker, Status: "completed", StartedAt: &now,
+				MetaJSON: string(recMeta),
+			}))
+			// CreateSubtask writes the row's identity; the result fields are
+			// set by the update, as for a call that really ran.
+			w.sup.dbErr(w.sessionID, subtaskID, "update_subtask", w.sup.deps.Store.UpdateSubtask(store.Subtask{
+				ID: subtaskID, ProviderSessionID: prior.ProviderSessionID, Status: "completed",
+				StartedAt: &now, CompletedAt: &now,
 				ResultText: Truncate(text, missionResultDisplayLimit), RawOutputRef: prior.RawOutputRef,
 				MetaJSON: string(recMeta),
 			}))
@@ -773,10 +900,11 @@ func (w *missionWalk) callOnce(ctx context.Context, fn *steer.AgentFn, call *ste
 	})
 
 	carrier := RunRequest{
-		Workdir:             w.req.Workdir,
-		Env:                 w.req.Env,
+		Workdir:             w.workdir(),
+		Env:                 w.env(),
 		SubtaskTimeout:      w.req.CallTimeout,
 		TransportMaxRetries: w.req.TransportMaxRetries,
+		isolated:            w.wsDir != "",
 	}
 	// The mission's `policy P` profile installs its capability gate here:
 	// callProvider builds a capability.Gate from these lists and runs every
@@ -880,10 +1008,16 @@ func (w *missionWalk) callOnce(ctx context.Context, fn *steer.AgentFn, call *ste
 			resultRef = ref
 		}
 	}
-	callMeta, _ := json.Marshal(map[string]any{
+	meta := map[string]any{
 		"tokens_in": result.TokensIn, "tokens_out": result.TokensOut,
 		"usd_cents": result.ApproxUSDCents, "result_ref": resultRef,
-	})
+	}
+	if w.wsDir != "" {
+		// What this call did to files is in a workspace, not in the tree,
+		// until the workspace is merged; see mayRecover.
+		meta["ws"] = true
+	}
+	callMeta, _ := json.Marshal(meta)
 	w.sup.dbErr(w.sessionID, subtaskID, "update_subtask", w.sup.deps.Store.UpdateSubtask(store.Subtask{
 		ID: subtaskID, ProviderSessionID: result.SessionID, Status: "completed",
 		StartedAt: &startedAt, CompletedAt: &completedAt,
@@ -932,11 +1066,18 @@ func (w *missionWalk) evalParFor(ctx context.Context, pf *steer.ParForExpr) (str
 			raisedCaps: w.raisedCaps,
 			curLet:     w.curLet,
 		}
+		w.inherit(branch)
 		wg.Add(1)
 		go func(i int, bw *missionWalk) {
 			defer wg.Done()
 			bw.sem <- struct{}{}
 			defer func() { <-bw.sem }()
+			// A par nested inside an isolated branch shares that branch's
+			// workspace: only the outermost par gets private checkouts.
+			if w.iso != nil && w.wsDir == "" {
+				results[i], errs[i] = w.evalIsolatedBranch(ctx, pf, bw)
+				return
+			}
 			results[i], errs[i] = bw.eval(ctx, pf.Body)
 		}(i, branch)
 	}
@@ -955,6 +1096,120 @@ func (w *missionWalk) evalParFor(ctx context.Context, pf *steer.ParForExpr) (str
 		}
 	}
 	return strings.Join(results, "\n\n---\n\n"), nil
+}
+
+// openMissionIsolation prepares the workspace manager for a mission.
+func (s *Supervisor) openMissionIsolation(ctx context.Context, sessionID string, req MissionRequest) (*isolation, error) {
+	if err := req.Isolation.Validate(); err != nil {
+		return nil, err
+	}
+	return s.openIsolation(ctx, sessionID, RunRequest{Workdir: req.Workdir, Isolation: req.Isolation})
+}
+
+// evalIsolatedBranch runs one branch of a `par for` in a private checkout
+// of the working directory and merges its changes back when the body
+// succeeds. A merge that collides with what a sibling merged meanwhile
+// re-runs the body on a fresh checkout that already holds the sibling's
+// changes (or fails, per Isolation.OnConflict).
+//
+// Each branch merges as soon as it is done, and journals that it did. A par
+// that fails as a whole therefore keeps the work of the branches that
+// succeeded, and a resumed mission only re-runs the others:
+//
+//   - a branch whose merge is on the journal is replayed from the journal,
+//     in place: its changes are already in the tree;
+//   - a branch without one runs again in a workspace, and results recorded
+//     for it inside an earlier, unmerged workspace are not reused, because
+//     the edits that went with them are gone.
+func (w *missionWalk) evalIsolatedBranch(ctx context.Context, pf *steer.ParForExpr, bw *missionWalk) (string, error) {
+	branchID := strings.TrimSuffix(bw.prefix, ".")
+	marker := bw.prefix + "ws"
+
+	if prior, merged := w.journal[marker]; merged {
+		bw.wsMerged = true
+		val, err := bw.eval(ctx, pf.Body)
+		if err == nil {
+			w.journalWorkspace(uuid.NewString(), marker, branchID, "completed", "merged (recovered from "+prior.ID+")")
+		}
+		return val, err
+	}
+
+	subtaskID := uuid.NewString()
+	w.journalWorkspace(subtaskID, marker, branchID, "running", "")
+	res, err := w.sup.runInWorkspace(withIsolation(ctx, w.iso), w.sessionID, subtaskID,
+		SubtaskSpec{ID: branchID},
+		RunRequest{Workdir: w.req.Workdir, Env: w.req.Env},
+		func(req RunRequest, note string) (provider.RunResult, error) {
+			// A fresh scope per attempt: the same structural prefix, the
+			// counters back at zero, so a re-run journals under the same
+			// spec ids as the attempt it replaces.
+			bindings := make(map[string]string, len(bw.bindings))
+			for k, v := range bw.bindings {
+				bindings[k] = v
+			}
+			attempt := w.inherit(&missionWalk{
+				sup: w.sup, req: w.req, sessionID: w.sessionID,
+				bindings: bindings, journal: w.journal,
+				prefix: bw.prefix,
+				ord:    w.ord, recovered: w.recovered, sem: w.sem,
+				unhealthy:  w.unhealthy,
+				raisedCaps: w.raisedCaps,
+				curLet:     w.curLet,
+			})
+			attempt.wsDir, attempt.wsEnv, attempt.note = req.Workdir, req.Env, note
+			val, err := attempt.eval(ctx, pf.Body)
+			return provider.RunResult{FinalText: val}, err
+		})
+	if err != nil {
+		w.finishWorkspaceJournal(subtaskID, "failed", err.Error())
+		return "", err
+	}
+	w.finishWorkspaceJournal(subtaskID, "completed", "merged")
+	return res.FinalText, nil
+}
+
+// journalWorkspace writes the journal row for a par branch's workspace. A
+// completed row is the record that the branch's changes reached the working
+// directory; resume reads it to decide between replaying and re-running.
+func (w *missionWalk) journalWorkspace(subtaskID, specID, branchID, status, result string) {
+	now := time.Now()
+	w.sup.dbErr(w.sessionID, subtaskID, "create_subtask", w.sup.deps.Store.CreateSubtask(store.Subtask{
+		ID: subtaskID, SessionID: w.sessionID, Ord: int(atomic.AddInt64(w.ord, 1)) - 1, SpecID: specID,
+		Title: "workspace " + branchID, Worker: "uta", Status: status, StartedAt: &now,
+	}))
+	if status != "running" {
+		w.finishWorkspaceJournal(subtaskID, status, result)
+	}
+}
+
+func (w *missionWalk) finishWorkspaceJournal(subtaskID, status, result string) {
+	now := time.Now()
+	st := store.Subtask{ID: subtaskID, Status: status, StartedAt: &now, CompletedAt: &now}
+	if status == "failed" {
+		st.Error = Truncate(result, missionResultDisplayLimit)
+	} else {
+		st.ResultText = result
+	}
+	w.sup.dbErr(w.sessionID, subtaskID, "update_subtask", w.sup.deps.Store.UpdateSubtask(st))
+}
+
+// journaledInWorkspace reports whether a journaled call ran inside a par
+// branch's workspace.
+func journaledInWorkspace(prior store.Subtask) bool {
+	var meta struct {
+		WS bool `json:"ws"`
+	}
+	if prior.MetaJSON != "" {
+		_ = json.Unmarshal([]byte(prior.MetaJSON), &meta)
+	}
+	return meta.WS
+}
+
+// mayRecover reports whether a journaled call's result may stand in for
+// making the call. A call that ran in a workspace changed files there, not
+// in the tree; its result is only reusable when that workspace was merged.
+func (w *missionWalk) mayRecover(prior store.Subtask) bool {
+	return w.wsMerged || !journaledInWorkspace(prior)
 }
 
 func truncateArg(s string) string {
@@ -1001,6 +1256,7 @@ func (w *missionWalk) evalJudge(ctx context.Context, j *steer.JudgeExpr) (string
 			verdictMode: true,
 			raisedCaps:  w.raisedCaps,
 		}
+		w.inherit(branch)
 		wg.Add(1)
 		go func(i int, bw *missionWalk, call *steer.CallExpr) {
 			defer wg.Done()
@@ -1105,6 +1361,7 @@ func (w *missionWalk) evalRetry(ctx context.Context, r *steer.RetryExpr) (string
 			raisedCaps: w.raisedCaps,
 			curLet:     w.curLet,
 		}
+		w.inherit(att)
 		val, err := att.eval(ctx, r.Expr)
 		if err == nil {
 			return val, nil
@@ -1168,6 +1425,7 @@ func (w *missionWalk) evalGate(ctx context.Context, g *steer.GateStmt) error {
 		return err
 	}
 	w.gateSeq++
+	w.lastChoice = ""
 	specID := fmt.Sprintf("%sg%d-gate", w.prefix, w.gateSeq)
 	actionName := "gate_human"
 	if len(g.Options) > 0 {
@@ -1181,7 +1439,10 @@ func (w *missionWalk) evalGate(ctx context.Context, g *steer.GateStmt) error {
 		if prevRes, ok := w.recoverResult(prior, msg); ok {
 			resLabel := "approved (recovered)"
 			if strings.HasPrefix(prevRes, "chosen: ") {
-				resLabel = prevRes + " (recovered)"
+				// Journal the bare result again, so this session can itself
+				// be resumed from and still yield the choice.
+				resLabel = prevRes
+				w.lastChoice = strings.TrimSuffix(strings.TrimPrefix(prevRes, "chosen: "), " (recovered)")
 			}
 			w.journalGate(specID, msg, "completed", resLabel)
 			w.sup.emit(w.sessionID, "", trajectory.HITLApproved, map[string]any{
@@ -1221,6 +1482,7 @@ func (w *missionWalk) evalGate(ctx context.Context, g *steer.GateStmt) error {
 				w.sup.emit(w.sessionID, "", trajectory.HITLApproved, map[string]any{
 					"action": actionName, "action_id": specID, "approver": "async", "option": choice,
 				})
+				w.lastChoice = choice
 				return nil
 			}
 			w.journalGate(specID, msg, "completed", "approved")
@@ -1268,16 +1530,37 @@ func (w *missionWalk) evalGate(ctx context.Context, g *steer.GateStmt) error {
 		w.sup.emit(w.sessionID, "", trajectory.HITLRequested, reqPayload)
 		decision, aerr := w.req.HITL.Request(ctx, hitl.Request{
 			SessionID: w.sessionID, Action: actionName, Severity: "high", PromptText: msg,
+			Options: g.Options,
 		})
 		if aerr != nil {
 			return aerr
 		}
-		if decision.Approved {
-			resLabel := "approved"
-			if len(g.Options) > 0 {
-				resLabel = "chosen: " + g.Options[0]
+		if decision.Approved && len(g.Options) > 0 {
+			// An approver that names an option must name a real one. One
+			// that only says yes (it predates choices) means the first.
+			choice := g.Options[0]
+			if decision.Option != "" {
+				choice = ""
+				for _, opt := range g.Options {
+					if opt == decision.Option {
+						choice = opt
+					}
+				}
 			}
-			w.journalGate(specID, msg, "completed", resLabel)
+			if choice == "" {
+				decision.Approved = false
+				decision.Reason = fmt.Sprintf("invalid choice %q (want one of: %s)", decision.Option, strings.Join(g.Options, ", "))
+			} else {
+				w.journalGate(specID, msg, "completed", "chosen: "+choice)
+				w.sup.emit(w.sessionID, "", trajectory.HITLApproved, map[string]any{
+					"action": actionName, "action_id": decision.ActionID, "approver": decision.Approver, "option": choice,
+				})
+				w.lastChoice = choice
+				return nil
+			}
+		}
+		if decision.Approved {
+			w.journalGate(specID, msg, "completed", "approved")
 			w.sup.emit(w.sessionID, "", trajectory.HITLApproved, map[string]any{
 				"action": actionName, "action_id": decision.ActionID, "approver": decision.Approver,
 			})

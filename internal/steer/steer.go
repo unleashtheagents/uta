@@ -273,11 +273,47 @@ type EmitStmt struct {
 // writes it as the approval marker's content) instead of a bare y/N,
 // and the journal records the choice. The checker rejects empty and
 // duplicate option lists; nil means a plain `gate human`.
+//
+// A `gate choose` can bind the option the human picked:
+//
+//	let decision = gate choose "Ship or hold?" of ["ship", "hold"]
+//
+// Bind is then the binding's name, and an `if` can branch on it.
 type GateStmt struct {
 	Pos     Pos
 	Message Expr
 	Within  time.Duration // 0 = no deadline
 	Options []string      // non-nil = gate choose
+	Bind    string        // non-empty = `let Bind = gate choose …`
+}
+
+// IfStmt runs one of two blocks depending on a text comparison:
+//
+//	if decision == "ship" {
+//	  let out = deploy(plan)
+//	  emit out
+//	} else {
+//	  emit plan
+//	}
+//
+// Each operand is a binding or a string literal; the comparison ignores
+// leading and trailing whitespace, because the values are text written by
+// models and people. Negate is true for `!=`. Else is nil when there is no
+// else block; `else if` nests another IfStmt as the block's only statement.
+//
+// Bindings made inside a block are visible only inside that block: after
+// the `if`, a name bound in one branch would exist on some runs and not on
+// others. A branch hands its result on with `emit`.
+//
+// The walk journals which branch it took. On resume the operands are
+// recovered from the journal, so the same branch is taken again.
+type IfStmt struct {
+	Pos    Pos
+	Left   Expr
+	Right  Expr
+	Negate bool
+	Then   []Stmt
+	Else   []Stmt
 }
 
 // WithStmt is a scoped capability raise:
@@ -332,6 +368,7 @@ func (s *GateStmt) stmtPos() Pos  { return s.Pos }
 func (s *WithStmt) stmtPos() Pos  { return s.Pos }
 func (s *UntilStmt) stmtPos() Pos { return s.Pos }
 func (s *HaltStmt) stmtPos() Pos  { return s.Pos }
+func (s *IfStmt) stmtPos() Pos    { return s.Pos }
 
 // Expr is a v0 expression: string literal, identifier, or agent call.
 type Expr interface{ exprPos() Pos }
@@ -525,6 +562,10 @@ func (m *Mission) Calls() []*CallExpr {
 				walkStmts(s.Body)
 			case *UntilStmt:
 				walkStmts(s.Body) // each body call appears once; it runs per round
+			case *IfStmt:
+				// Both branches belong in the plan; one of them runs.
+				walkStmts(s.Then)
+				walkStmts(s.Else)
 			}
 		}
 	}
@@ -548,6 +589,9 @@ func (m *Mission) CapRaises() []*WithStmt {
 				walkStmts(s.Body)
 			case *UntilStmt:
 				walkStmts(s.Body)
+			case *IfStmt:
+				walkStmts(s.Then)
+				walkStmts(s.Else)
 			}
 		}
 	}

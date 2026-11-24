@@ -1,0 +1,48 @@
+#!/usr/bin/env -S uta mission run
+// branch.steer — a person decides, the mission branches.
+//
+// `let x = gate choose …` binds the option the human picks, and `if`
+// selects the block that runs. The choice is journaled, so the resumed
+// mission takes the same branch, and a typo in the compared option is a
+// check-time error, not a branch that never runs.
+//
+//   uta mission run branch.steer                 suspends at the gate
+//   uta hitl approve <session> --option hold     pick an option
+//   uta mission run branch.steer --resume-session <session>
+
+agent fn draft(topic: Text) -> Text
+  costs <= 20k tokens
+  prompt """
+  Draft a short release announcement about ${topic}.
+  Three sentences, plain text, no preamble.
+  """
+
+agent fn polish(text: Text) -> Text
+  costs <= 20k tokens
+  prompt """
+  Tighten this announcement without changing its meaning:
+
+  ${text}
+  """
+
+agent fn open_questions(text: Text) -> Text
+  costs <= 20k tokens
+  prompt """
+  List, as short bullets, what a reviewer should check before this
+  announcement is published:
+
+  ${text}
+  """
+
+mission branch_on_a_choice {
+  budget 100k tokens, 10min
+
+  let d = draft("conditionals in steer")
+  let decision = gate choose "Publish the draft, or hold it for review?" of ["publish", "hold"]
+  if decision == "publish" {
+    emit polish(d)
+  } else {
+    let questions = open_questions(d)
+    emit questions
+  }
+}

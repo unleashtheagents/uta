@@ -217,6 +217,9 @@ func writeStmtInline(b *strings.Builder, st Stmt, indent string) {
 		b.WriteString("emit ")
 		writeExpr(b, s.Expr, indent)
 	case *GateStmt:
+		if s.Bind != "" {
+			b.WriteString("let " + s.Bind + " = ")
+		}
 		if s.Options != nil {
 			b.WriteString("gate choose ")
 			writeExpr(b, s.Message, indent)
@@ -246,6 +249,34 @@ func writeStmtInline(b *strings.Builder, st Stmt, indent string) {
 	case *UntilStmt:
 		fmt.Fprintf(b, "until dry(%d) {\n", s.N)
 		for _, inner := range s.Body {
+			writeStmt(b, inner, indent+"  ")
+		}
+		b.WriteString(indent + "}")
+	case *IfStmt:
+		b.WriteString("if ")
+		writeExpr(b, s.Left, indent)
+		if s.Negate {
+			b.WriteString(" != ")
+		} else {
+			b.WriteString(" == ")
+		}
+		writeExpr(b, s.Right, indent)
+		b.WriteString(" {\n")
+		for _, inner := range s.Then {
+			writeStmt(b, inner, indent+"  ")
+		}
+		b.WriteString(indent + "}")
+		if len(s.Else) == 0 {
+			return
+		}
+		// `else if` stays on one line: the nested if is the else block.
+		if nested, ok := s.Else[0].(*IfStmt); ok && len(s.Else) == 1 {
+			b.WriteString(" else ")
+			writeStmtInline(b, nested, indent)
+			return
+		}
+		b.WriteString(" else {\n")
+		for _, inner := range s.Else {
 			writeStmt(b, inner, indent+"  ")
 		}
 		b.WriteString(indent + "}")

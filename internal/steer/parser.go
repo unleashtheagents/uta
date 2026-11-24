@@ -12,7 +12,7 @@ import (
 var reservedConstructs = map[string]string{
 	"context": "named context bindings",
 	"recall":  "memory queries",
-	"var":     "mutable bindings", "if": "conditionals",
+	"var":     "mutable bindings",
 }
 
 // Parse turns one .steer source file into a Program. It fails fast on the
@@ -403,7 +403,7 @@ func (p *parser) parseMission() (*Mission, *Diag) {
 				return nil, d
 			}
 			m.Budget = b
-		case "let", "emit", "gate", "with", "until":
+		case "let", "emit", "gate", "with", "until", "if":
 			st, d := p.parseStmt()
 			if d != nil {
 				return nil, d
@@ -420,7 +420,7 @@ func (p *parser) parseMission() (*Mission, *Diag) {
 				dd := p.errHere("%q (%s) is in the steer RFC but not implemented in the v0 interpreter", p.tok.text, why)
 				return nil, &dd
 			}
-			dd := p.errHere("expected 'policy', 'budget', 'let', 'gate', 'with', 'until', 'on', or 'emit', got %s", p.describe())
+			dd := p.errHere("expected 'policy', 'budget', 'let', 'gate', 'with', 'until', 'if', 'on', or 'emit', got %s", p.describe())
 			return nil, &dd
 		}
 	}
@@ -448,6 +448,21 @@ func (p *parser) parseStmt() (Stmt, *Diag) {
 		if _, d := p.expect(tokAssign, "after the binding name"); d != nil {
 			return nil, d
 		}
+		// `let x = gate choose …` binds the option the human picks. Like
+		// `par` and `judge`, `gate` is a keyword in this position.
+		if p.tok.kind == tokIdent && p.tok.text == "gate" {
+			g, d := p.parseGate()
+			if d != nil {
+				return nil, d
+			}
+			if g.Options == nil {
+				dd := p.lx.errAt(g.Pos, "gate human has no value to bind — only `gate choose … of [...]` produces one (the chosen option)")
+				return nil, &dd
+			}
+			g.Bind = n.text
+			g.Pos = letPos
+			return g, nil
+		}
 		e, d := p.parseExpr()
 		if d != nil {
 			return nil, d
@@ -468,41 +483,176 @@ func (p *parser) parseStmt() (Stmt, *Diag) {
 		}
 		return &EmitStmt{Pos: emitPos, Expr: e}, nil
 	case "gate":
-		gatePos := p.tok.pos
-		if d := p.advance(); d != nil {
-			return nil, d
-		}
-		choose := p.tok.kind == tokIdent && p.tok.text == "choose"
-		if choose {
-			if d := p.advance(); d != nil {
-				return nil, d
-			}
-		} else if d := p.expectKeyword("human", "after 'gate' ('human' or 'choose')"); d != nil {
-			return nil, d
-		}
-		e, d := p.parseExpr()
-		if d != nil {
-			return nil, d
-		}
-		var options []string
-		if choose {
-			options, d = p.parseOptionList()
-			if d != nil {
-				return nil, d
-			}
-		}
-		within, d := p.parseWithinClause()
-		if d != nil {
-			return nil, d
-		}
-		return &GateStmt{Pos: gatePos, Message: e, Within: within, Options: options}, nil
+		return p.parseGate()
 	case "with":
 		return p.parseWith()
 	case "until":
 		return p.parseUntil()
+	case "if":
+		return p.parseIf()
 	}
 	dd := p.errHere("expected a statement, got %s", p.describe())
 	return nil, &dd
+}
+
+// parseGate parses `gate human MSG [within D]` and
+// `gate choose MSG of [...] [within D]`, with the parser on `gate`.
+func (p *parser) parseGate() (*GateStmt, *Diag) {
+	gatePos := p.tok.pos
+	if d := p.advance(); d != nil {
+		return nil, d
+	}
+	choose := p.tok.kind == tokIdent && p.tok.text == "choose"
+	if choose {
+		if d := p.advance(); d != nil {
+			return nil, d
+		}
+	} else if d := p.expectKeyword("human", "after 'gate' ('human' or 'choose')"); d != nil {
+		return nil, d
+	}
+	e, d := p.parseExpr()
+	if d != nil {
+		return nil, d
+	}
+	var options []string
+	if choose {
+		options, d = p.parseOptionList()
+		if d != nil {
+			return nil, d
+		}
+	}
+	within, d := p.parseWithinClause()
+	if d != nil {
+		return nil, d
+	}
+	return &GateStmt{Pos: gatePos, Message: e, Within: within, Options: options}, nil
+}
+
+// parseIf parses a conditional, with the parser on `if`:
+//
+//	if decision == "ship" { … } else if decision == "hold" { … } else { … }
+//
+// The condition compares two operands with == or !=; an operand is a
+// binding or a string literal. Calls are not allowed in a condition: bind
+// the result with `let` first, so the value is journaled under a name.
+func (p *parser) parseIf() (Stmt, *Diag) {
+	pos := p.tok.pos
+	if d := p.advance(); d != nil { // consume 'if'
+		return nil, d
+	}
+	left, d := p.parseOperand()
+	if d != nil {
+		return nil, d
+	}
+	is := &IfStmt{Pos: pos, Left: left}
+	switch p.tok.kind {
+	case tokEq:
+	case tokNe:
+		is.Negate = true
+	case tokAssign:
+		dd := p.errHere("a condition compares with '==' or '!=' ('=' binds a name in `let`)")
+		return nil, &dd
+	default:
+		dd := p.errHere("expected '==' or '!=' in the condition, got %s", p.describe())
+		return nil, &dd
+	}
+	if d := p.advance(); d != nil {
+		return nil, d
+	}
+	if is.Right, d = p.parseOperand(); d != nil {
+		return nil, d
+	}
+	if is.Then, d = p.parseBlock("an if block"); d != nil {
+		return nil, d
+	}
+	if len(is.Then) == 0 {
+		dd := p.lx.errAt(pos, "if block is empty — a branch with no statements decides nothing (use '!=' and drop the else instead)")
+		return nil, &dd
+	}
+	if p.tok.kind != tokIdent || p.tok.text != "else" {
+		return is, nil
+	}
+	elsePos := p.tok.pos
+	if d := p.advance(); d != nil { // consume 'else'
+		return nil, d
+	}
+	if p.tok.kind == tokIdent && p.tok.text == "if" {
+		nested, d := p.parseIf()
+		if d != nil {
+			return nil, d
+		}
+		is.Else = []Stmt{nested}
+		return is, nil
+	}
+	if is.Else, d = p.parseBlock("an else block"); d != nil {
+		return nil, d
+	}
+	if len(is.Else) == 0 {
+		dd := p.lx.errAt(elsePos, "else block is empty — leave the else out")
+		return nil, &dd
+	}
+	return is, nil
+}
+
+// parseOperand parses one side of a condition: a binding or a string.
+func (p *parser) parseOperand() (Expr, *Diag) {
+	t := p.tok
+	switch t.kind {
+	case tokString:
+		if d := p.advance(); d != nil {
+			return nil, d
+		}
+		return &StringLit{Pos: t.pos, Value: t.text}, nil
+	case tokIdent:
+		if d := p.advance(); d != nil {
+			return nil, d
+		}
+		if p.tok.kind == tokLParen {
+			dd := p.lx.errAt(t.pos, "a condition compares bindings and strings — bind the call first (let r = %s(…)) and compare r", t.text)
+			return nil, &dd
+		}
+		return &Ident{Pos: t.pos, Name: t.text}, nil
+	}
+	dd := p.errHere("expected a binding or a string in the condition, got %s", p.describe())
+	return nil, &dd
+}
+
+// parseBlock parses `{ statement* }` and returns the statements. what names
+// the block for error messages ("an if block").
+func (p *parser) parseBlock(what string) ([]Stmt, *Diag) {
+	if _, d := p.expect(tokLBrace, "to open "+what); d != nil {
+		return nil, d
+	}
+	var body []Stmt
+	for p.tok.kind != tokRBrace {
+		if p.tok.kind == tokEOF {
+			dd := p.errHere("unexpected end of file inside %s (missing '}')", what)
+			return nil, &dd
+		}
+		if p.tok.kind != tokIdent {
+			dd := p.errHere("expected a statement, got %s", p.describe())
+			return nil, &dd
+		}
+		switch p.tok.text {
+		case "let", "emit", "gate", "with", "until", "if":
+			st, d := p.parseStmt()
+			if d != nil {
+				return nil, d
+			}
+			body = append(body, st)
+		default:
+			if why := reservedConstructs[p.tok.text]; why != "" {
+				dd := p.errHere("%q (%s) is in the steer RFC but not implemented in the v0 interpreter", p.tok.text, why)
+				return nil, &dd
+			}
+			dd := p.errHere("expected 'let', 'gate', 'with', 'until', 'if', or 'emit' inside %s, got %s", what, p.describe())
+			return nil, &dd
+		}
+	}
+	if d := p.advance(); d != nil { // consume '}'
+		return nil, d
+	}
+	return body, nil
 }
 
 // parseRetryClause wraps an already-parsed let expression when a
@@ -708,7 +858,7 @@ func (p *parser) parseWith() (Stmt, *Diag) {
 			return nil, &dd
 		}
 		switch p.tok.text {
-		case "let", "emit", "gate", "with", "until":
+		case "let", "emit", "gate", "with", "until", "if":
 			st, d := p.parseStmt()
 			if d != nil {
 				return nil, d
@@ -719,7 +869,7 @@ func (p *parser) parseWith() (Stmt, *Diag) {
 				dd := p.errHere("%q (%s) is in the steer RFC but not implemented in the v0 interpreter", p.tok.text, why)
 				return nil, &dd
 			}
-			dd := p.errHere("expected 'let', 'gate', 'with', 'until', or 'emit' inside a with block, got %s", p.describe())
+			dd := p.errHere("expected 'let', 'gate', 'with', 'until', 'if', or 'emit' inside a with block, got %s", p.describe())
 			return nil, &dd
 		}
 	}
@@ -778,7 +928,7 @@ func (p *parser) parseUntil() (Stmt, *Diag) {
 			return nil, &dd
 		}
 		switch p.tok.text {
-		case "let", "emit", "gate", "with", "until":
+		case "let", "emit", "gate", "with", "until", "if":
 			st, d := p.parseStmt()
 			if d != nil {
 				return nil, d
@@ -789,7 +939,7 @@ func (p *parser) parseUntil() (Stmt, *Diag) {
 				dd := p.errHere("%q (%s) is in the steer RFC but not implemented in the v0 interpreter", p.tok.text, why)
 				return nil, &dd
 			}
-			dd := p.errHere("expected 'let', 'gate', 'with', 'until', or 'emit' inside an until body, got %s", p.describe())
+			dd := p.errHere("expected 'let', 'gate', 'with', 'until', 'if', or 'emit' inside an until body, got %s", p.describe())
 			return nil, &dd
 		}
 	}

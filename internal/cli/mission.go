@@ -15,6 +15,7 @@ import (
 
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/engine/capability"
+	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/steer"
@@ -284,6 +285,7 @@ func newMissionRunCmd() *cobra.Command {
 		printJSONL    bool
 		callTimeout   time.Duration
 		resumeSession string
+		isoFlags      isolationFlags
 		maxParallel   int
 	)
 	cmd := &cobra.Command{
@@ -403,6 +405,7 @@ func newMissionRunCmd() *cobra.Command {
 				Policy:          policy,
 				ResumeSessionID: resumeSession,
 				HITLStateDir:    app.StateDir,
+				Isolation:       isoFlags.resolve(cmd, app, nil),
 			})
 
 			// Thread continuity: a mission is a session like any other, so
@@ -427,7 +430,12 @@ func newMissionRunCmd() *cobra.Command {
 				if errors.Is(runErr, engine.ErrMissionSuspended) {
 					fmt.Fprintf(cmd.ErrOrStderr(), "\n[uta] mission %s suspended awaiting a human signature (session %s)\n",
 						prog.Mission.Name, shortID(res.SessionID))
-					fmt.Fprintf(cmd.ErrOrStderr(), "  approve: uta hitl approve %s\n", res.SessionID)
+					// A `gate choose` is answered by naming an option.
+					approve := "uta hitl approve " + res.SessionID
+					if p, perr := hitl.ReadPending(hitl.SessionDir(app.StateDir, res.SessionID)); perr == nil && p != nil && len(p.Options) > 0 {
+						approve += " --option <" + strings.Join(p.Options, "|") + ">"
+					}
+					fmt.Fprintf(cmd.ErrOrStderr(), "  approve: %s\n", approve)
 					fmt.Fprintf(cmd.ErrOrStderr(), "  deny:    uta hitl approve %s --deny\n", res.SessionID)
 					fmt.Fprintf(cmd.ErrOrStderr(), "  resume:  uta mission run %s --resume-session %s\n", args[0], res.SessionID)
 					return nil
@@ -465,6 +473,10 @@ func newMissionRunCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&printJSONL, "print-jsonl", false, "stream every trajectory event to stdout as JSONL")
 	cmd.Flags().DurationVar(&callTimeout, "call-timeout", 10*time.Minute, "timeout per agent fn call")
 	cmd.Flags().StringVar(&resumeSession, "resume-session", "", "replay a prior mission run from its journal: completed calls with matching prompts are recovered (not re-paid), only the frontier re-runs")
+	isoFlags.register(cmd)
+	// The shared flag text speaks of subtasks; in a mission the unit is a
+	// branch. No backticks: cobra would read them as the flag's value name.
+	cmd.Flags().Lookup("isolate").Usage = "give every branch of a par-for its own git worktree of the working directory and merge its changes back when the branch succeeds (also: UTA_ISOLATION=worktree)"
 	cmd.Flags().IntVar(&maxParallel, "max-parallel", 4, "maximum concurrently running par branches")
 	return cmd
 }
