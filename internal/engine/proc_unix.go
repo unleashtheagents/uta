@@ -27,7 +27,11 @@ func runCommand(cmd *exec.Cmd) error {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
-	cmd.SysProcAttr.Setpgid = true
+	// A command the sandbox prepared leads a session of its own, which makes
+	// it a group leader already; asking for a group as well would fail.
+	if !cmd.SysProcAttr.Setsid {
+		cmd.SysProcAttr.Setpgid = true
+	}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil

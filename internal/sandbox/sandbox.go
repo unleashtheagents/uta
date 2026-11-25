@@ -1,0 +1,674 @@
+// Package sandbox confines what a model can do through the tools uta
+// executes itself.
+//
+// A model that may run shell commands can do whatever the user can. Rules
+// that match the text of a command do not change that: a command line says
+// little about what it will do. The sandbox draws the line where it can be
+// enforced, at the operating system:
+//
+//   - a command runs inside an OS sandbox (Seatbelt on macOS, bubblewrap on
+//     Linux) that lets it write only where the rules say, hides the files
+//     that hold credentials, and limits the network;
+//   - the file tools (read_file, write_file, ...) obey the same path rules,
+//     after resolving symbolic links, so they are not a way around it;
+//   - the environment a command gets is filtered, so the keys uta itself
+//     runs with do not reach it.
+//
+// What counts as a credential file, which variables are secrets and where
+// build tools keep their caches is data (default.yaml), not code.
+//
+// The sandbox covers what uta runs. A provider that is a CLI of its own
+// (claude, gemini) executes its own tools and is not confined by it.
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// MainWorkdirEnv names the variable the engine sets for a subtask that runs
+// in a workspace of its own. The rules of the project are the ones of the
+// directory the run was started in, not of the copy.
+const MainWorkdirEnv = "UTA_MAIN_WORKDIR"
+
+// Options configure a Sandbox.
+type Options struct {
+	// Mode, when not empty, decides over the mode in the rules files. It
+	// carries the --sandbox flag and UTA_SANDBOX.
+	Mode Mode
+	// UTAHome is uta's home directory: the user's rules file is read from
+	// it, the sandbox cache lives in it, and commands cannot read the rest.
+	UTAHome string
+	// StateDir is where uta's database lives. Commands cannot write it.
+	StateDir string
+	// Warn receives what a person should be told once per run. nil
+	// discards it.
+	Warn func(msg string)
+}
+
+// Sandbox builds confined commands and answers the file tools' questions.
+// One Sandbox serves a whole uta process and is safe for concurrent use. A
+// nil *Sandbox is valid and confines nothing.
+type Sandbox struct {
+	opts Options
+
+	mu     sync.Mutex
+	rules  map[string]*loadedRules
+	warned map[string]bool
+	tmp    string
+}
+
+type loadedRules struct {
+	rules *Rules
+	err   error
+}
+
+// New returns a sandbox. Nothing is read or started until it is used.
+func New(opts Options) *Sandbox {
+	return &Sandbox{opts: opts, rules: map[string]*loadedRules{}, warned: map[string]bool{}}
+}
+
+var current atomic.Pointer[Sandbox]
+
+// SetCurrent makes s the sandbox of this process: the one every tool, gate
+// and verify command goes through. A front-end sets it once at start-up.
+// Being process-wide is the point: a code path that runs a command cannot
+// forget to ask for it.
+func SetCurrent(s *Sandbox) { current.Store(s) }
+
+// Current returns the sandbox of this process, or nil when none was set.
+func Current() *Sandbox { return current.Load() }
+
+// Close removes the private temporary directory.
+func (s *Sandbox) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	tmp := s.tmp
+	s.tmp = ""
+	s.mu.Unlock()
+	if tmp != "" {
+		_ = os.RemoveAll(tmp)
+	}
+}
+
+// rulesFor loads the rules of the project a command belongs to. They are
+// read once and kept: what a run does must not depend on a rules file that
+// changed while it ran.
+func (s *Sandbox) rulesFor(workdir string, env []string) (*Rules, error) {
+	root := workdir
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, MainWorkdirEnv+"="); ok && v != "" {
+			root = v
+		}
+	}
+	root = absolute(root, "")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l, ok := s.rules[root]; ok {
+		return l.rules, l.err
+	}
+	rules, err := Load(root, s.opts.UTAHome)
+	s.rules[root] = &loadedRules{rules: rules, err: err}
+	return rules, err
+}
+
+func (s *Sandbox) mode(rules *Rules) Mode {
+	if s.opts.Mode != "" {
+		return s.opts.Mode
+	}
+	return rules.Mode
+}
+
+func (s *Sandbox) warnOnce(key, msg string) {
+	s.mu.Lock()
+	seen := s.warned[key]
+	s.warned[key] = true
+	s.mu.Unlock()
+	if !seen && s.opts.Warn != nil {
+		s.opts.Warn(msg)
+	}
+}
+
+// tmpDir returns the private temporary directory of this run, creating it
+// when create is set. Commands of one run share it, so one can read what
+// another left there.
+func (s *Sandbox) tmpDir(create bool) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tmp != "" || !create {
+		return s.tmp, nil
+	}
+	dir, err := os.MkdirTemp("", "uta-sandbox-")
+	if err != nil {
+		return "", fmt.Errorf("sandbox: %w", err)
+	}
+	s.tmp = dir
+	return dir, nil
+}
+
+func (s *Sandbox) cacheDir() string {
+	if s.opts.UTAHome == "" {
+		return ""
+	}
+	return filepath.Join(s.opts.UTAHome, "sandbox-cache")
+}
+
+// policy resolves the rules for one working directory. With commands set
+// it also prepares the directories a command needs.
+func (s *Sandbox) policy(rules *Rules, workdir string, env []string, commands bool) (*Policy, error) {
+	tmp, err := s.tmpDir(commands)
+	if err != nil {
+		return nil, err
+	}
+	cache := s.cacheDir()
+	if commands && cache != "" {
+		if err := os.MkdirAll(cache, 0o755); err != nil {
+			return nil, fmt.Errorf("sandbox: %w", err)
+		}
+	}
+	userHome, _ := os.UserHomeDir()
+	if h := os.Getenv("HOME"); h != "" {
+		userHome = h
+	}
+	var base []string
+	if commands {
+		base = append(os.Environ(), env...)
+	}
+	return rules.resolve(Scope{
+		Workdir:    workdir,
+		Tmp:        tmp,
+		Cache:      cache,
+		UTAHome:    s.opts.UTAHome,
+		StateDir:   s.opts.StateDir,
+		UserHome:   userHome,
+		RuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
+	}, base), nil
+}
+
+// Command is a command ready to run.
+type Command struct {
+	*exec.Cmd
+	// Confined names what confines the command at the operating system:
+	// "seatbelt", "bwrap", or "" when nothing does.
+	Confined string
+
+	policy  *Policy
+	release func()
+}
+
+// Release frees what was set up for the command. Call it once the command
+// has finished, or was never started.
+func (c *Command) Release() {
+	if c != nil && c.release != nil {
+		c.release()
+		c.release = nil
+	}
+}
+
+// Shell returns a command that runs script with the system shell in workdir.
+func (s *Sandbox) Shell(ctx context.Context, workdir string, env []string, script string) (*Command, error) {
+	shell := "/bin/sh"
+	if runtime.GOOS == "windows" {
+		shell = "sh"
+	}
+	return s.Command(ctx, workdir, env, shell, "-c", script)
+}
+
+// Label says how the command is confined, for the record: the name of the
+// mechanism, "unconfined" when the sandbox is on but this system has
+// nothing to confine with, and "" when the sandbox is off.
+func (c *Command) Label() string {
+	switch {
+	case c == nil || c.policy == nil:
+		return ""
+	case c.Confined != "":
+		return c.Confined
+	}
+	return "unconfined"
+}
+
+// Command returns argv as a command that runs in workdir. env is added to
+// the environment of this process before the rules filter it.
+//
+// With the sandbox off the command is exactly what uta ran before the
+// sandbox existed. Otherwise it is confined, or, where the system has
+// nothing to confine it with, runs with the filtered environment and
+// without a terminal; in "require" mode that case is an error instead.
+func (s *Sandbox) Command(ctx context.Context, workdir string, env []string, argv ...string) (*Command, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("sandbox: empty command")
+	}
+	plain := func() *Command {
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Dir = workdir
+		return &Command{Cmd: cmd}
+	}
+	if s == nil {
+		return plain(), nil
+	}
+	rules, err := s.rulesFor(workdir, env)
+	if err != nil {
+		return nil, err
+	}
+	mode := s.mode(rules)
+	if mode == ModeOff {
+		return plain(), nil
+	}
+	pol, err := s.policy(rules, workdir, env, true)
+	if err != nil {
+		return nil, err
+	}
+
+	be := detect()
+	if be.err == nil {
+		be.err = be.selfTest()
+	}
+	if be.err != nil {
+		if mode == ModeRequire {
+			return nil, fmt.Errorf("sandbox: a sandbox is required, and %v", be.err)
+		}
+		s.warnOnce("unconfined", fmt.Sprintf(
+			"sandbox: commands run unconfined: %v. Their environment is still filtered and the file tools still follow the rules. --sandbox off silences this.", be.err))
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		return finish(&Command{Cmd: cmd, policy: pol}), nil
+	}
+
+	c := &Command{Confined: be.name, policy: pol}
+	switch be.name {
+	case backendSeatbelt:
+		args := append([]string{"-p", seatbeltProfile(pol), "--"}, argv...)
+		c.Cmd = exec.CommandContext(ctx, be.bin, args...)
+	case backendBwrap:
+		release, err := holdDir(filepath.Join(pol.Workdir, ".uta"))
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: %w", err)
+		}
+		c.release = release
+		// Protected paths that do not exist cannot be mounted over; `uta
+		// sandbox show` lists them.
+		args, _ := bwrapArgs(pol, lookupPath)
+		c.Cmd = exec.CommandContext(ctx, be.bin, append(append(args, "--"), argv...)...)
+	}
+	return finish(c), nil
+}
+
+// finish sets what every command of an active sandbox gets.
+func finish(c *Command) *Command {
+	c.Dir = c.policy.Workdir
+	c.Env = c.policy.Env
+	c.SysProcAttr = isolateProcess(c.SysProcAttr)
+	cmd := c.Cmd
+	c.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return killGroup(cmd.Process.Pid)
+	}
+	// Something the command started may outlive it and keep the output
+	// pipe open; do not wait for that forever.
+	c.WaitDelay = 2 * time.Second
+	return c
+}
+
+func lookupPath(target string) (exists, dir, link bool) {
+	info, err := os.Lstat(target)
+	if err != nil {
+		return false, false, false
+	}
+	return true, info.IsDir(), info.Mode()&os.ModeSymlink != 0
+}
+
+// Checks reports whether verify commands and workflow gates of the project
+// in workdir run in the sandbox. A rules file that cannot be read counts as
+// yes: the command then fails with the reason instead of running unconfined.
+func (s *Sandbox) Checks(workdir string, env []string) bool {
+	if s == nil {
+		return false
+	}
+	rules, err := s.rulesFor(workdir, env)
+	if err != nil {
+		return true
+	}
+	return s.mode(rules) != ModeOff && rules.Checks
+}
+
+// DeniedError is a file tool's request the rules do not allow.
+type DeniedError struct {
+	Path  string
+	Write bool
+}
+
+func (e *DeniedError) Error() string {
+	if e.Write {
+		return fmt.Sprintf("the sandbox does not allow writing %s", e.Path)
+	}
+	return fmt.Sprintf("the sandbox does not allow reading %s", e.Path)
+}
+
+// CheckRead reports whether a file tool working in workdir may read target.
+// Symbolic links are resolved first: a link in the working directory that
+// points at a hidden file is as unreadable as the file.
+func (s *Sandbox) CheckRead(workdir string, env []string, target string) error {
+	return s.check(workdir, env, target, false)
+}
+
+// CheckWrite is CheckRead for writing.
+func (s *Sandbox) CheckWrite(workdir string, env []string, target string) error {
+	return s.check(workdir, env, target, true)
+}
+
+func (s *Sandbox) check(workdir string, env []string, target string, write bool) error {
+	if s == nil {
+		return nil
+	}
+	rules, err := s.rulesFor(workdir, env)
+	if err != nil {
+		return err
+	}
+	if s.mode(rules) == ModeOff {
+		return nil
+	}
+	pol, err := s.policy(rules, workdir, env, false)
+	if err != nil {
+		return err
+	}
+	resolved := pol.Resolve(target)
+	if write && !pol.Writable(resolved) || !write && !pol.Readable(resolved) {
+		return &DeniedError{Path: target, Write: write}
+	}
+	return nil
+}
+
+// Guard answers many questions about paths in one working directory
+// without resolving the rules again for each. A nil *Guard allows
+// everything.
+type Guard struct{ pol *Policy }
+
+// Guard returns the guard for workdir; it is nil when the sandbox is off.
+func (s *Sandbox) Guard(workdir string, env []string) (*Guard, error) {
+	if s == nil {
+		return nil, nil
+	}
+	rules, err := s.rulesFor(workdir, env)
+	if err != nil {
+		return nil, err
+	}
+	if s.mode(rules) == ModeOff {
+		return nil, nil
+	}
+	pol, err := s.policy(rules, workdir, env, false)
+	if err != nil {
+		return nil, err
+	}
+	return &Guard{pol: pol}, nil
+}
+
+// Resolve returns target with its symbolic links resolved.
+func (g *Guard) Resolve(target string) string {
+	if g == nil {
+		return target
+	}
+	return g.pol.Resolve(target)
+}
+
+// Readable reports whether target may be read. resolved says that target
+// already is what Resolve returns, which saves resolving it again for every
+// file of a directory walk.
+func (g *Guard) Readable(target string, resolved bool) bool {
+	if g == nil {
+		return true
+	}
+	if !resolved {
+		target = g.pol.Resolve(target)
+	}
+	return g.pol.Readable(target)
+}
+
+// Describe says in one sentence, for a model, how its commands are
+// confined in workdir. It is empty when they are not.
+func (s *Sandbox) Describe(workdir string, env []string) string {
+	if s == nil {
+		return ""
+	}
+	rules, err := s.rulesFor(workdir, env)
+	if err != nil || s.mode(rules) == ModeOff {
+		return ""
+	}
+	if be := detect(); be.err != nil || be.selfTest() != nil {
+		return ""
+	}
+	return "Commands run in a sandbox: " + limits(rules.Network) + " Use $TMPDIR for scratch files."
+}
+
+func limits(n Network) string {
+	net := "the network is limited to this machine."
+	switch n {
+	case NetworkNone:
+		net = "there is no network."
+	case NetworkFull:
+		net = "the network is open."
+	}
+	return "they can write only where the operator allows (normally the working directory and $TMPDIR), files that hold credentials are hidden, and " + net
+}
+
+// denialMarkers are what a command prints when the sandbox stopped it.
+var denialMarkers = []string{
+	"operation not permitted", "read-only file system", "permission denied",
+	"could not resolve host", "name resolution", "no such host",
+	"network is unreachable", "eperm", "eacces",
+}
+
+// Hint returns a note to add to the output of a confined command that
+// failed in a way the sandbox may have caused, and "" otherwise. A model
+// that is not told will try to work around the sandbox instead of the task.
+func (c *Command) Hint(output string) string {
+	if c == nil || c.Confined == "" || c.policy == nil {
+		return ""
+	}
+	lower := strings.ToLower(output)
+	for _, m := range denialMarkers {
+		if strings.Contains(lower, m) {
+			return "[uta sandbox] This command ran in a sandbox: " + limits(c.policy.Network) +
+				" If the error above comes from that, do not try to get around it: work inside the working directory, or say which access the task needs."
+		}
+	}
+	return ""
+}
+
+// Status describes the sandbox for one working directory, for people.
+type Status struct {
+	Mode Mode `json:"mode"`
+	// Backend is what confines commands here ("seatbelt", "bwrap"), empty
+	// when nothing can; Reason then says why.
+	Backend  string   `json:"backend,omitempty"`
+	Confined bool     `json:"confined"`
+	Reason   string   `json:"reason,omitempty"`
+	Network  Network  `json:"network"`
+	Checks   bool     `json:"checks"`
+	Workdir  string   `json:"workdir"`
+	Sources  []string `json:"sources"`
+	View
+	// Unprotected lists paths the rules protect but this system's sandbox
+	// cannot, because they do not exist yet: a command could create them.
+	Unprotected []string `json:"unprotected,omitempty"`
+	// EnvDropped names the variables of the current environment a command
+	// does not get; EnvSet lists the ones it gets a value for.
+	EnvDropped []string          `json:"env_dropped"`
+	EnvSet     map[string]string `json:"env_set"`
+}
+
+// Status reports how commands in workdir are confined. It runs the
+// self-test, so "confined" means a probe command really was.
+func (s *Sandbox) Status(workdir string, env []string) (Status, error) {
+	if s == nil {
+		return Status{Mode: ModeOff, Workdir: workdir}, nil
+	}
+	rules, err := s.rulesFor(workdir, env)
+	if err != nil {
+		return Status{}, err
+	}
+	st := Status{Mode: s.mode(rules), Network: rules.Network, Checks: rules.Checks, Sources: rules.Sources, EnvSet: map[string]string{}}
+	pol, err := s.policy(rules, workdir, env, true)
+	if err != nil {
+		return st, err
+	}
+	st.Workdir = pol.Workdir
+	st.View = pol.View()
+	kept := map[string]string{}
+	for _, kv := range pol.Env {
+		name, value, _ := strings.Cut(kv, "=")
+		kept[name] = value
+	}
+	for _, kv := range append(os.Environ(), env...) {
+		name, value, _ := strings.Cut(kv, "=")
+		if got, ok := kept[name]; !ok {
+			st.EnvDropped = append(st.EnvDropped, name)
+		} else if got != value {
+			st.EnvSet[name] = got
+		}
+	}
+	for name, value := range kept {
+		if _, inherited := os.LookupEnv(name); !inherited {
+			st.EnvSet[name] = value
+		}
+	}
+	sort.Strings(st.EnvDropped)
+	if st.Mode == ModeOff {
+		st.Reason = "the sandbox is off"
+		return st, nil
+	}
+	be := detect()
+	if be.err == nil {
+		be.err = be.selfTest()
+	}
+	if be.err != nil {
+		st.Reason = be.err.Error()
+		return st, nil
+	}
+	st.Backend, st.Confined = be.name, true
+	if be.name == backendBwrap {
+		_, st.Unprotected = bwrapArgs(pol, lookupPath)
+	}
+	return st, nil
+}
+
+const (
+	backendSeatbelt = "seatbelt"
+	backendBwrap    = "bwrap"
+)
+
+// backend is what this system offers to confine a command.
+type backend struct {
+	name string
+	bin  string
+	err  error
+}
+
+// detect finds the backend. It is a variable so tests can replace it.
+var detect = func() backend {
+	switch runtime.GOOS {
+	case "darwin":
+		if _, err := os.Stat(seatbeltPath); err != nil {
+			return backend{err: fmt.Errorf("%s is missing", seatbeltPath)}
+		}
+		return backend{name: backendSeatbelt, bin: seatbeltPath}
+	case "linux":
+		bin, err := exec.LookPath("bwrap")
+		if err != nil {
+			return backend{err: errors.New("bubblewrap (bwrap) is not installed")}
+		}
+		return backend{name: backendBwrap, bin: bin}
+	}
+	return backend{err: fmt.Errorf("there is no sandbox for %s yet", runtime.GOOS)}
+}
+
+var (
+	selfTestMu   sync.Mutex
+	selfTestDone = map[string]error{}
+)
+
+// selfTest confines one probe command and checks that the confinement
+// held: the command must be able to write where it may and must fail to
+// write where it may not. A sandbox that is installed but does not work
+// (uta itself running inside another sandbox, a container without the
+// privileges bubblewrap needs) must not be reported as one: a sandbox that
+// confines nothing is worse than none, because it is believed.
+func (b backend) selfTest() error {
+	selfTestMu.Lock()
+	defer selfTestMu.Unlock()
+	if err, done := selfTestDone[b.bin]; done {
+		return err
+	}
+	err := b.probe()
+	selfTestDone[b.bin] = err
+	return err
+}
+
+func (b backend) probe() error {
+	root, err := os.MkdirTemp("", "uta-sandbox-probe-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(root)
+	root = canon(root)
+	inside, outside := filepath.Join(root, "in"), filepath.Join(root, "out")
+	for _, dir := range []string{inside, outside} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	pol := &Policy{Workdir: inside, Network: NetworkNone}
+	pol.addRule(kindWrite, inside)
+
+	script := `echo ok > allowed && { echo no > "$1" ; } 2>/dev/null; exit 0`
+	argv := []string{"/bin/sh", "-c", script, "sh", filepath.Join(outside, "denied")}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var cmd *exec.Cmd
+	switch b.name {
+	case backendSeatbelt:
+		cmd = exec.CommandContext(ctx, b.bin, append([]string{"-p", seatbeltProfile(pol), "--"}, argv...)...)
+	case backendBwrap:
+		args, _ := bwrapArgs(pol, lookupPath)
+		cmd = exec.CommandContext(ctx, b.bin, append(append(args, "--"), argv...)...)
+	default:
+		return errors.New("no sandbox")
+	}
+	cmd.Dir = inside
+	out, runErr := cmd.CombinedOutput()
+	_, allowedErr := os.Stat(filepath.Join(inside, "allowed"))
+	_, deniedErr := os.Stat(filepath.Join(outside, "denied"))
+	switch {
+	case runErr != nil || allowedErr != nil:
+		detail := strings.TrimSpace(string(out))
+		if detail == "" && runErr != nil {
+			detail = runErr.Error()
+		}
+		return fmt.Errorf("%s cannot confine a command here (%s)", b.name, firstLine(detail))
+	case deniedErr == nil:
+		return fmt.Errorf("%s ran a command but did not confine it", b.name)
+	}
+	return nil
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 200 {
+		s = s[:200] + "..."
+	}
+	return s
+}

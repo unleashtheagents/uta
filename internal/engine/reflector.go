@@ -688,7 +688,7 @@ func (s *Supervisor) runReviser(ctx context.Context, sessionID string, ord *int,
 		s.emit(sessionID, subtaskID, trajectory.GateStarted, map[string]any{
 			"cmd": req.Reviser.Gate.Cmd, "iteration": iter,
 		})
-		gr := runGate(ctx, req.Reviser.Gate, req.Workdir)
+		gr := runGate(ctx, req.Reviser.Gate, req.Workdir, req.Env)
 		evKind := trajectory.GateFailed
 		if gr.Passed() {
 			evKind = trajectory.GatePassed

@@ -17,6 +17,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/sandbox"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/verifyguard"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
@@ -204,8 +205,22 @@ func execVerifyCommand(ctx context.Context, cmdline, workdir string, timeout tim
 	defer cancel()
 
 	shell, flag := systemShell()
-	c := exec.CommandContext(cctx, shell, flag, cmdline)
-	c.Dir = workdir
+	var c *exec.Cmd
+	var confined *sandbox.Command
+	// The operator chose the command, but it executes what the worker just
+	// wrote, so it runs in the sandbox like the worker's own commands
+	// (docs/sandbox.md; `checks: false` in the rules turns this off).
+	if sb := sandbox.Current(); sb.Checks(workdir, nil) {
+		sc, serr := sb.Command(cctx, workdir, nil, shell, flag, cmdline)
+		if serr != nil {
+			return 1, "[uta] could not run verify command: " + serr.Error()
+		}
+		defer sc.Release()
+		confined, c = sc, sc.Cmd
+	} else {
+		c = exec.CommandContext(cctx, shell, flag, cmdline)
+		c.Dir = workdir
+	}
 	var buf bytes.Buffer
 	c.Stdout, c.Stderr = &buf, &buf
 	err := c.Run()
@@ -216,6 +231,9 @@ func execVerifyCommand(ctx context.Context, cmdline, workdir string, timeout tim
 	}
 	if err == nil {
 		return 0, tail
+	}
+	if hint := confined.Hint(tail); hint != "" {
+		tail += "\n" + hint
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {

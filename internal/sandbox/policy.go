@@ -1,0 +1,457 @@
+package sandbox
+
+import (
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+)
+
+type ruleKind uint8
+
+const (
+	kindWrite ruleKind = iota
+	kindRead
+	kindDenyWrite
+	kindDenyRead
+)
+
+type pathRule struct {
+	path string
+	kind ruleKind
+}
+
+// Scope is what the placeholders of a rules file stand for in one command.
+type Scope struct {
+	// Workdir is the directory the command runs in.
+	Workdir string
+	// Tmp is the private temporary directory, Cache the sandbox's cache.
+	Tmp, Cache string
+	// UTAHome is uta's own home; StateDir is where its database lives (a
+	// project's .uta directory, or UTAHome).
+	UTAHome, StateDir string
+	// UserHome is what ~ stands for.
+	UserHome string
+	// RuntimeDir is $XDG_RUNTIME_DIR.
+	RuntimeDir string
+}
+
+// Policy is a set of rules resolved for one working directory: every path
+// is absolute and has its symbolic links resolved.
+//
+// Everything is readable and nothing is writable, except as the rules say.
+// For any path the deepest rule that contains it decides; when a deny and an
+// allow name the same path, the deny decides.
+type Policy struct {
+	Workdir string
+	Network Network
+	Tmp     string
+	Cache   string
+	// Env is the environment of a command, as KEY=value.
+	Env []string
+
+	rules []pathRule
+}
+
+// resolve turns rules into a policy for sc. base is the environment the
+// command would otherwise inherit.
+func (r *Rules) resolve(sc Scope, base []string) *Policy {
+	sc.Workdir = canon(absolute(sc.Workdir, ""))
+	p := &Policy{Workdir: sc.Workdir, Network: r.Network, Tmp: canon(sc.Tmp), Cache: canon(sc.Cache)}
+
+	gitDir, gitCommon := gitDirs(sc.Workdir)
+	vars := map[string]string{
+		"workdir":        sc.Workdir,
+		"tmp":            p.Tmp,
+		"cache":          p.Cache,
+		"uta_home":       sc.UTAHome,
+		"git_dir":        gitDir,
+		"git_common_dir": gitCommon,
+		"runtime_dir":    sc.RuntimeDir,
+	}
+
+	add := func(kind ruleKind, entries ...string) {
+		for _, entry := range entries {
+			for _, target := range expandEntry(entry, vars, sc) {
+				p.addRule(kind, target)
+			}
+		}
+	}
+	add(kindWrite, r.Write...)
+	add(kindRead, r.Read...)
+	add(kindDenyWrite, r.DenyWrite...)
+	add(kindDenyRead, r.DenyRead...)
+
+	// What follows does not depend on any rules file. A command needs
+	// somewhere to put temporary files and caches, and it must not be able
+	// to change what uta itself reads to decide what a model may do: the
+	// permission rules and their hooks, these sandbox rules, the verify
+	// guard's rules, and the database the audit ledger lives in.
+	add(kindWrite, "{tmp}", "{cache}")
+	add(kindDenyWrite, filepath.Join(sc.Workdir, ".uta"))
+	if sc.StateDir != "" {
+		add(kindDenyWrite, sc.StateDir)
+	}
+	add(kindDenyRead, "{uta_home}")
+
+	p.Env = r.environ(base, vars, p.Tmp)
+	return p
+}
+
+// addRule records a rule for target. A deny also covers the name itself
+// when the last element of the path is a symbolic link: otherwise the link
+// could be replaced by a real file or directory of the same name.
+func (p *Policy) addRule(kind ruleKind, target string) {
+	if target == "" {
+		return
+	}
+	resolved := canon(target)
+	paths := []string{resolved}
+	if kind == kindDenyWrite || kind == kindDenyRead {
+		if literal := filepath.Join(canon(filepath.Dir(target)), filepath.Base(target)); literal != resolved {
+			paths = append(paths, literal)
+		}
+	}
+	for _, path := range paths {
+		dup := false
+		for _, have := range p.rules {
+			if have.kind == kind && have.path == path {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			p.rules = append(p.rules, pathRule{path: path, kind: kind})
+		}
+	}
+}
+
+// expandEntry turns one entry of a rules file into absolute paths: none
+// when a placeholder has no value, several when it is a pattern.
+func expandEntry(entry string, vars map[string]string, sc Scope) []string {
+	entry, ok := expandPlaceholders(entry, vars)
+	if !ok {
+		return nil
+	}
+	if entry == "~" || strings.HasPrefix(entry, "~/") {
+		if sc.UserHome == "" {
+			return nil
+		}
+		entry = filepath.Join(sc.UserHome, strings.TrimPrefix(entry, "~"))
+	}
+	entry = absolute(entry, sc.Workdir)
+	if !strings.ContainsAny(entry, "*?[") {
+		return []string{entry}
+	}
+	matches, err := filepath.Glob(entry)
+	if err != nil {
+		return nil
+	}
+	sort.Strings(matches)
+	return matches
+}
+
+// expandPlaceholders replaces {name}; ok is false when a name is unknown or
+// has no value here.
+func expandPlaceholders(s string, vars map[string]string) (string, bool) {
+	var b strings.Builder
+	for {
+		i := strings.IndexByte(s, '{')
+		if i < 0 {
+			b.WriteString(s)
+			return b.String(), true
+		}
+		j := strings.IndexByte(s[i:], '}')
+		if j < 0 {
+			b.WriteString(s)
+			return b.String(), true
+		}
+		value, known := vars[s[i+1:i+j]]
+		if !known {
+			// Not a placeholder: a path may contain braces.
+			b.WriteString(s[:i+j+1])
+			s = s[i+j+1:]
+			continue
+		}
+		if value == "" {
+			return "", false
+		}
+		b.WriteString(s[:i])
+		b.WriteString(value)
+		s = s[i+j+1:]
+	}
+}
+
+func absolute(p, base string) string {
+	if p == "" {
+		p = "."
+	}
+	if !filepath.IsAbs(p) {
+		if base == "" {
+			if abs, err := filepath.Abs(p); err == nil {
+				return abs
+			}
+		}
+		p = filepath.Join(base, p)
+	}
+	return filepath.Clean(p)
+}
+
+// canon resolves the symbolic links of p. For a path that does not exist
+// yet, the part that does exist is resolved and the rest appended: the OS
+// checks the path a file would really get.
+func canon(p string) string {
+	if p == "" {
+		return ""
+	}
+	p = filepath.Clean(p)
+	rest := ""
+	for cur := p; ; {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
+// foldCase is true where the usual file system does not tell A from a.
+var foldCase = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+
+// within reports whether p is root or lies below it.
+func within(p, root string) bool {
+	if foldCase {
+		p, root = strings.ToLower(p), strings.ToLower(root)
+	}
+	if p == root {
+		return true
+	}
+	if !strings.HasSuffix(root, string(filepath.Separator)) {
+		root += string(filepath.Separator)
+	}
+	return strings.HasPrefix(p, root)
+}
+
+// Readable reports whether a command may read p. p must be absolute with
+// its symbolic links resolved (see Resolve).
+func (p *Policy) Readable(target string) bool {
+	best, allowed := -1, true
+	for _, r := range p.rules {
+		if r.kind == kindDenyWrite || !within(target, r.path) {
+			continue
+		}
+		deny := r.kind == kindDenyRead
+		if n := len(r.path); n > best || (n == best && deny) {
+			best, allowed = n, !deny
+		}
+	}
+	return allowed
+}
+
+// Writable reports whether a command may write p. A hidden path is not
+// writable either.
+func (p *Policy) Writable(target string) bool {
+	best, allowed := -1, false
+	for _, r := range p.rules {
+		if r.kind == kindRead || !within(target, r.path) {
+			continue
+		}
+		deny := r.kind != kindWrite
+		if n := len(r.path); n > best || (n == best && deny) {
+			best, allowed = n, !deny
+		}
+	}
+	return allowed
+}
+
+// Resolve returns target as the policy sees it: absolute, relative to the
+// working directory when it is not, with symbolic links resolved.
+func (p *Policy) Resolve(target string) string {
+	return canon(absolute(target, p.Workdir))
+}
+
+// paths returns every path a rule names, parents before children. Both
+// enforcers apply them in this order, so the rule for a child is applied
+// after the rule for its parent and overrides it.
+func (p *Policy) paths() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range p.rules {
+		if !seen[r.path] {
+			seen[r.path] = true
+			out = append(out, r.path)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) < len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// guardedParents returns the writable directories above a path that is
+// protected. A rule that names a path stops protecting the file when a
+// directory above it is renamed, so these must stay where they are.
+func (p *Policy) guardedParents() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, target := range p.paths() {
+		if p.Writable(target) {
+			continue
+		}
+		for dir := filepath.Dir(target); dir != filepath.Dir(dir) && p.Writable(dir); dir = filepath.Dir(dir) {
+			if !seen[dir] {
+				seen[dir] = true
+				out = append(out, dir)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// hiddenParents returns the hidden directories above a path that is
+// readable. Tools that walk a path from the top (mkdir -p, realpath) look
+// at each of them; they may see that the directory exists, and nothing more.
+func (p *Policy) hiddenParents() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, target := range p.paths() {
+		if !p.Readable(target) {
+			continue
+		}
+		for dir := filepath.Dir(target); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			if !p.Readable(dir) && !seen[dir] {
+				seen[dir] = true
+				out = append(out, dir)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// View is a policy as lists, for people.
+type View struct {
+	Writable []string `json:"writable"`
+	ReadOnly []string `json:"read_only"`
+	Hidden   []string `json:"hidden"`
+}
+
+// View lists what the policy makes writable, what it keeps read-only inside
+// a writable path, and what it hides. Paths that do not exist are left out
+// of the last two: there is nothing to protect.
+func (p *Policy) View() View {
+	var v View
+	for _, target := range p.paths() {
+		_, err := os.Lstat(target)
+		exists := err == nil
+		switch {
+		case !p.Readable(target):
+			if exists {
+				v.Hidden = append(v.Hidden, target)
+			}
+		case p.Writable(target):
+			if target == p.Workdir {
+				v.Writable = append([]string{target}, v.Writable...)
+			} else {
+				v.Writable = append(v.Writable, target)
+			}
+		default:
+			if parent := filepath.Dir(target); exists && parent != target && p.Writable(parent) {
+				v.ReadOnly = append(v.ReadOnly, target)
+			}
+		}
+	}
+	return v
+}
+
+// gitDirs finds the git directory of the repository dir is in, and the
+// directory shared by all its worktrees. Both are empty outside a
+// repository. It reads what git wrote and does not run git.
+func gitDirs(dir string) (gitDir, commonDir string) {
+	for {
+		dotgit := filepath.Join(dir, ".git")
+		if info, err := os.Lstat(dotgit); err == nil {
+			if info.IsDir() {
+				return dotgit, dotgit
+			}
+			data, err := os.ReadFile(dotgit)
+			if err != nil {
+				return "", ""
+			}
+			line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+			target, ok := strings.CutPrefix(line, "gitdir:")
+			if !ok {
+				return "", ""
+			}
+			gitDir = absolute(strings.TrimSpace(target), dir)
+			commonDir = gitDir
+			if data, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+				commonDir = absolute(strings.TrimSpace(string(data)), gitDir)
+			}
+			return gitDir, commonDir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", ""
+		}
+		dir = parent
+	}
+}
+
+// environ returns the environment of a sandboxed command: base without the
+// variables the rules drop, with the ones they set.
+func (r *Rules) environ(base []string, vars map[string]string, tmp string) []string {
+	matches := func(patterns []string, name string) bool {
+		name = strings.ToUpper(name)
+		for _, pat := range patterns {
+			if ok, _ := path.Match(strings.ToUpper(pat), name); ok {
+				return true
+			}
+		}
+		return false
+	}
+	index := map[string]int{}
+	var out []string
+	put := func(name, value string) {
+		if i, ok := index[name]; ok {
+			out[i] = name + "=" + value
+			return
+		}
+		index[name] = len(out)
+		out = append(out, name+"="+value)
+	}
+	for _, kv := range base {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok || name == "" {
+			continue
+		}
+		if matches(r.EnvDrop, name) && !matches(r.EnvKeep, name) {
+			continue
+		}
+		put(name, value)
+	}
+	names := make([]string, 0, len(r.EnvSet))
+	for name := range r.EnvSet {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if value, ok := expandPlaceholders(r.EnvSet[name], vars); ok {
+			put(name, value)
+		}
+	}
+	if tmp != "" {
+		put("TMPDIR", tmp)
+	}
+	return out
+}

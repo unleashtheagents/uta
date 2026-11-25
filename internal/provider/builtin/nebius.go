@@ -944,6 +944,9 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 					trMap["diff"] = outcome.Diff
 					trMap["path"] = outcome.Path
 				}
+				if outcome.Sandbox != "" {
+					trMap["sandbox"] = outcome.Sandbox
+				}
 				if verdict.Checked {
 					trMap["sentinel"] = verdict.Status
 					trMap["sentinel_model"] = verdict.Model

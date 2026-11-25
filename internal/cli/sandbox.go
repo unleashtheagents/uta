@@ -1,0 +1,208 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/unleashtheagents/uta/internal/paths"
+	"github.com/unleashtheagents/uta/internal/sandbox"
+)
+
+func newSandboxCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "sandbox",
+		Short: "what the commands agents run can touch (.uta/sandbox.yaml)",
+		Long: `The sandbox confines what a model can do through the tools uta executes
+itself.
+
+  - A command (run_command, a verify command, a workflow gate) runs inside
+    an OS sandbox: Seatbelt on macOS, bubblewrap on Linux. It can write only
+    the working directory, $TMPDIR and uta's sandbox cache; files that hold
+    credentials are hidden; the network reaches this machine only.
+  - The file tools (read_file, write_file, ...) follow the same path rules.
+  - Variables whose names look like secrets are not passed on.
+
+Rules are layered: uta's built-in ones, then ~/.uta/sandbox.yaml, then
+<workdir>/.uta/sandbox.yaml. The deeper path decides; on the same path a
+deny decides.
+
+  uta sandbox show                 what applies here, and whether it holds
+  uta sandbox exec -- go test ./...   run a command the way an agent's would run
+  uta sandbox init                 write a commented .uta/sandbox.yaml
+
+Turn it off for one invocation with --sandbox off (or UTA_SANDBOX=off);
+--sandbox require refuses to run a command that cannot be confined.
+
+A provider that is a CLI of its own (claude, gemini, agy) executes its own
+tools and is not covered: use that CLI's own sandbox.`,
+	}
+	cmd.AddCommand(newSandboxShowCmd(), newSandboxExecCmd(), newSandboxInitCmd())
+	return cmd
+}
+
+func newSandboxShowCmd() *cobra.Command {
+	var workdir string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "show",
+		Short: "show the effective rules for a directory and test that the sandbox holds",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			app, err := newApp(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer app.Close()
+			st, err := app.Sandbox.Status(workdir, nil)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if asJSON {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(st)
+			}
+			switch {
+			case st.Mode == sandbox.ModeOff:
+				fmt.Fprintln(out, "sandbox:   off — commands run unconfined, with uta's own environment")
+			case st.Confined:
+				fmt.Fprintf(out, "sandbox:   on (%s) — a test command was confined\n", st.Backend)
+			case st.Mode == sandbox.ModeRequire:
+				fmt.Fprintf(out, "sandbox:   REQUIRED BUT NOT AVAILABLE — commands are refused: %s\n", st.Reason)
+			default:
+				fmt.Fprintf(out, "sandbox:   NOT CONFINED — %s\n           (file tools still follow the rules; the environment is still filtered)\n", st.Reason)
+			}
+			fmt.Fprintf(out, "mode:      %s\n", st.Mode)
+			fmt.Fprintf(out, "network:   %s\n", networkText(st.Network))
+			fmt.Fprintf(out, "checks:    %s\n", map[bool]string{true: "verify commands and workflow gates run in the sandbox", false: "verify commands and workflow gates run unconfined"}[st.Checks])
+			fmt.Fprintf(out, "workdir:   %s\n", st.Workdir)
+			fmt.Fprintf(out, "rules:     %s\n", strings.Join(st.Sources, ", "))
+			list := func(title string, items []string) {
+				fmt.Fprintf(out, "\n%s\n", title)
+				if len(items) == 0 {
+					fmt.Fprintln(out, "  (none)")
+				}
+				for _, item := range items {
+					fmt.Fprintf(out, "  %s\n", item)
+				}
+			}
+			list("a command may write:", st.Writable)
+			list("read-only inside those:", st.ReadOnly)
+			list("hidden (only what exists on this machine is listed):", st.Hidden)
+			if len(st.Unprotected) > 0 {
+				list("NOT protected here, because they do not exist yet and a command could create them:", st.Unprotected)
+			}
+			list("variables of this shell a command does not get:", st.EnvDropped)
+			var set []string
+			for name, value := range st.EnvSet {
+				set = append(set, name+"="+value)
+			}
+			sort.Strings(set)
+			list("variables a command gets a value for:", set)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&workdir, "workdir", "", "directory to show the rules for (default: the current directory)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print as JSON")
+	return cmd
+}
+
+func networkText(n sandbox.Network) string {
+	switch n {
+	case sandbox.NetworkNone:
+		return "none"
+	case sandbox.NetworkFull:
+		return "full"
+	}
+	return "local (this machine only)"
+}
+
+func newSandboxExecCmd() *cobra.Command {
+	var workdir string
+	cmd := &cobra.Command{
+		Use:   "exec [flags] -- <command> [args...]",
+		Short: "run a command the way an agent's command would run",
+		Long: `Runs a command inside the sandbox, with the rules of the working directory,
+and exits with its exit code. Use it to see what a build or a test suite
+does when an agent runs it: what it cannot write, which variable it misses.
+
+One argument is run through the shell:  uta sandbox exec -- 'go test ./... | tail'`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			app, err := newApp(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer app.Close()
+			var c *sandbox.Command
+			if len(args) == 1 {
+				c, err = app.Sandbox.Shell(cmd.Context(), workdir, nil, args[0])
+			} else {
+				c, err = app.Sandbox.Command(cmd.Context(), workdir, nil, args...)
+			}
+			if err != nil {
+				return err
+			}
+			defer c.Release()
+			c.Stdin = cmd.InOrStdin()
+			c.Stdout = cmd.OutOrStdout()
+			c.Stderr = cmd.ErrOrStderr()
+			runErr := c.Run()
+			var ee *exec.ExitError
+			if errors.As(runErr, &ee) {
+				return &exitError{code: ee.ExitCode()}
+			}
+			return runErr
+		},
+	}
+	cmd.Flags().StringVar(&workdir, "workdir", "", "directory to run in (default: the current directory)")
+	return cmd
+}
+
+func newSandboxInitCmd() *cobra.Command {
+	var global, force bool
+	cmd := &cobra.Command{
+		Use:   "init",
+		Short: "write a commented rules file (.uta/sandbox.yaml, or ~/.uta/sandbox.yaml with --global)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var target string
+			if global {
+				home, err := paths.Home()
+				if err != nil {
+					return err
+				}
+				target = sandbox.UserFile(home)
+			} else {
+				cwd, err := os.Getwd()
+				if err != nil {
+					return err
+				}
+				target = sandbox.ProjectFile(cwd)
+			}
+			if _, err := os.Stat(target); err == nil && !force {
+				return fmt.Errorf("%s exists (pass --force to overwrite)", target)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(target, []byte(sandbox.Template), 0o644); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "wrote %s\n", target)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&global, "global", false, "write the user-wide file instead of the project's")
+	cmd.Flags().BoolVar(&force, "force", false, "overwrite an existing file")
+	return cmd
+}

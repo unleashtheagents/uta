@@ -21,6 +21,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/provider/builtin"
 	"github.com/unleashtheagents/uta/internal/provider/declarative"
 	"github.com/unleashtheagents/uta/internal/researchdb"
+	"github.com/unleashtheagents/uta/internal/sandbox"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/version"
 )
@@ -72,12 +73,38 @@ type App struct {
 	// Usage is the user-level spend guard (~/.uta/limits.yaml + usage
 	// ledger), handed to every engine.Deps so caps hold across projects.
 	Usage engine.UsageHook
+	// Sandbox confines the commands and file tools uta runs for a model
+	// (docs/sandbox.md). newApp also makes it the sandbox of the process,
+	// so no command has to pass it on.
+	Sandbox *sandbox.Sandbox
 }
 
 func (a *App) Close() {
+	if a.Sandbox != nil {
+		a.Sandbox.Close()
+		if sandbox.Current() == a.Sandbox {
+			sandbox.SetCurrent(nil)
+		}
+	}
 	if a.Store != nil {
 		a.Store.Close()
 	}
+}
+
+// sandboxFlag is the value of the root --sandbox flag.
+var sandboxFlag string
+
+// sandboxModeOverride is what the user asked for on this invocation: the
+// --sandbox flag, else UTA_SANDBOX, else nothing (the rules files decide).
+func sandboxModeOverride() (sandbox.Mode, error) {
+	if strings.TrimSpace(sandboxFlag) != "" {
+		return sandbox.ParseMode(sandboxFlag)
+	}
+	mode, err := sandbox.ParseMode(os.Getenv("UTA_SANDBOX"))
+	if err != nil {
+		return "", fmt.Errorf("UTA_SANDBOX: %w", err)
+	}
+	return mode, nil
 }
 
 // InProject reports whether this invocation is scoped to a project.
@@ -129,6 +156,18 @@ func newApp(_ context.Context) (*App, error) {
 			}
 		}
 	}
+
+	sandboxMode, err := sandboxModeOverride()
+	if err != nil {
+		return nil, err
+	}
+	app.Sandbox = sandbox.New(sandbox.Options{
+		Mode:     sandboxMode,
+		UTAHome:  globalHome,
+		StateDir: app.StateDir,
+		Warn:     func(msg string) { fmt.Fprintln(os.Stderr, "[uta] "+msg) },
+	})
+	sandbox.SetCurrent(app.Sandbox)
 
 	st, err := store.Open(paths.DB(app.StateDir))
 	if err != nil {
@@ -228,6 +267,7 @@ func Execute() {
 	root.PersistentFlags().Bool("no-color", false, "disable ANSI colors")
 	// Note: no backticks in the usage string — cobra renders backticked text
 	// as the flag's type placeholder ("--mode uta mode list").
+	root.PersistentFlags().StringVar(&sandboxFlag, "sandbox", "", "confine the commands agents run: off, auto or require (default auto; also UTA_SANDBOX; see 'uta sandbox')")
 	root.PersistentFlags().String("mode", "", "MissionProfile name (see 'uta mode list'). When set, the profile's env is merged in and its allowed_tools restricts --pre-approve.")
 
 	// Group commands so `uta --help` reads as a guided menu instead of a
@@ -250,7 +290,7 @@ func Execute() {
 	addTo("start", newHelloCmd(), newSetupCmd(), newDoctorCmd(), newInitCmd(), newAuthCmd(), newLimitsCmd(), newProvidersCmd(), newNebiusCmd())
 	addTo("orchestrate", newRunCmd(), newPRCmd(), shellCmd, newMissionCmd(), newResumeCmd(), newUndoCmd(), newWorkspacesCmd(), newDiscussCmd(), newImproveCmd(), newAuditCmd(), newEvalCmd(), newShadowCmd(), newHITLCmd())
 	addTo("inspect", newSessionsCmd(), newTrajectoryCmd(), newLedgerCmd(), newReplayCmd(), newBenchCmd(), newPerfCmd(), newDashCmd())
-	addTo("workspace", newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newPermissionsCmd())
+	addTo("workspace", newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newPermissionsCmd(), newSandboxCmd())
 	addTo("data", newMemoryCmd(), newRecallCmd(), newIdeasCmd(), newExportDBCmd(), newImportCmd())
 	addTo("integrate", newServeCmd())
 	// A bare `uta` in a terminal is the product, not a help page: run the

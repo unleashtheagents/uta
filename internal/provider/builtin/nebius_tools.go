@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/sandbox"
 	"github.com/unleashtheagents/uta/internal/tavily"
 	"github.com/unleashtheagents/uta/internal/textdiff"
 )
@@ -262,6 +263,28 @@ func nebiusToolsFor(opts provider.RunOptions) []nebiusToolSpec {
 // setting (UTA_NEBIUS_AGENTIC for the preset) forces the full set on or
 // tools off.
 func (p *chatProfile) toolsFor(opts provider.RunOptions) []nebiusToolSpec {
+	return withSandboxNote(p.toolSet(opts), opts)
+}
+
+// withSandboxNote tells the model, in the description of run_command, how
+// its commands are confined. A model that knows the limits works inside
+// them; one that does not spends its turns on errors it cannot explain.
+func withSandboxNote(tools []nebiusToolSpec, opts provider.RunOptions) []nebiusToolSpec {
+	note := sandbox.Current().Describe(opts.Workdir, opts.Env)
+	if note == "" {
+		return tools
+	}
+	out := make([]nebiusToolSpec, len(tools))
+	copy(out, tools)
+	for i := range out {
+		if out[i].Function.Name == "run_command" {
+			out[i].Function.Description += " " + note
+		}
+	}
+	return out
+}
+
+func (p *chatProfile) toolSet(opts provider.RunOptions) []nebiusToolSpec {
 	if v := p.setting(opts.Env, OptAgentic); v != "" {
 		if v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "off") {
 			return nil
@@ -312,6 +335,27 @@ func resolveSafeWorkdirPath(workdir, rel string) (string, error) {
 	return target, nil
 }
 
+// toolPath resolves the path argument of a file tool and asks the sandbox
+// whether the tool may touch it. The first check is about the text of the
+// path; the sandbox looks at where it really leads, so a symbolic link
+// inside the workspace is not a way out of it.
+func toolPath(opts provider.RunOptions, rel string, write bool) (string, error) {
+	target, err := resolveSafeWorkdirPath(opts.Workdir, rel)
+	if err != nil {
+		return "", err
+	}
+	sb := sandbox.Current()
+	if err := sb.CheckRead(opts.Workdir, opts.Env, target); err != nil {
+		return "", err
+	}
+	if write {
+		if err := sb.CheckWrite(opts.Workdir, opts.Env, target); err != nil {
+			return "", err
+		}
+	}
+	return target, nil
+}
+
 // nebiusToolSummary extracts the one argument string that rules and humans
 // care about for a call: the command, the path, the query or the pattern.
 func nebiusToolSummary(call nebiusToolCall) string {
@@ -344,6 +388,9 @@ type nebiusToolOutcome struct {
 	IsErr  bool
 	Diff   string
 	Path   string
+	// Sandbox says how a command was confined (sandbox.Command.Label);
+	// empty for other tools and when the sandbox is off.
+	Sandbox string
 }
 
 func executeNebiusToolCall(ctx context.Context, call nebiusToolCall, opts provider.RunOptions) (string, bool) {
@@ -403,11 +450,12 @@ func intArg(args map[string]any, k string, def int) int {
 }
 
 func executeNebiusTool(ctx context.Context, call nebiusToolCall, opts provider.RunOptions) nebiusToolOutcome {
-	out, isErr, diff, path := executeNebiusToolInner(ctx, call, opts)
-	return nebiusToolOutcome{Output: out, IsErr: isErr, Diff: diff, Path: path}
+	var o nebiusToolOutcome
+	o.Output, o.IsErr, o.Diff, o.Path = executeNebiusToolInner(ctx, call, opts, &o)
+	return o
 }
 
-func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provider.RunOptions) (string, bool, string, string) {
+func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provider.RunOptions, outcome *nebiusToolOutcome) (string, bool, string, string) {
 	var args map[string]any
 	if strings.TrimSpace(call.Function.Arguments) != "" {
 		if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
@@ -425,7 +473,7 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 
 	switch call.Function.Name {
 	case "read_file":
-		target, err := resolveSafeWorkdirPath(opts.Workdir, strArg("path"))
+		target, err := toolPath(opts, strArg("path"), false)
 		if err != nil {
 			return fmt.Sprintf("read_file error: %v", err), true, "", ""
 		}
@@ -440,7 +488,7 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 		return string(data), false, "", ""
 
 	case "write_file":
-		target, err := resolveSafeWorkdirPath(opts.Workdir, strArg("path"))
+		target, err := toolPath(opts, strArg("path"), true)
 		if err != nil {
 			return fmt.Sprintf("write_file error: %v", err), true, "", ""
 		}
@@ -456,7 +504,7 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 			textdiff.Unified(strArg("path"), string(before), content), strArg("path")
 
 	case "edit_file":
-		target, err := resolveSafeWorkdirPath(opts.Workdir, strArg("path"))
+		target, err := toolPath(opts, strArg("path"), true)
 		if err != nil {
 			return fmt.Sprintf("edit_file error: %v", err), true, "", ""
 		}
@@ -483,7 +531,7 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 		if rel == "" {
 			rel = "."
 		}
-		target, err := resolveSafeWorkdirPath(opts.Workdir, rel)
+		target, err := toolPath(opts, rel, false)
 		if err != nil {
 			return fmt.Sprintf("list_dir error: %v", err), true, "", ""
 		}
@@ -508,13 +556,26 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 		}
 		cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		c := exec.CommandContext(cmdCtx, "sh", "-c", cmdStr)
+		var c *exec.Cmd
+		var confined *sandbox.Command
+		if sb := sandbox.Current(); sb != nil {
+			// The model chose this command. It runs confined (docs/sandbox.md).
+			sc, err := sb.Shell(cmdCtx, opts.Workdir, opts.Env, cmdStr)
+			if err != nil {
+				return fmt.Sprintf("run_command error: %v", err), true, "", ""
+			}
+			defer sc.Release()
+			confined, c = sc, sc.Cmd
+			outcome.Sandbox = sc.Label()
+		} else {
+			c = exec.CommandContext(cmdCtx, "sh", "-c", cmdStr)
+			if opts.Workdir != "" {
+				c.Dir = opts.Workdir
+			}
+		}
 		// Without WaitDelay a killed sh leaves grandchildren (curl, go test)
 		// holding the output pipe and CombinedOutput blocks until they exit.
 		c.WaitDelay = 2 * time.Second
-		if opts.Workdir != "" {
-			c.Dir = opts.Workdir
-		}
 		out, err := c.CombinedOutput()
 		const maxOut = 32 * 1024
 		outStr := string(out)
@@ -522,7 +583,11 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 			outStr = outStr[:maxOut] + "\n... [truncated]"
 		}
 		if err != nil {
-			return fmt.Sprintf("command exited with error (%v):\n%s", err, outStr), true, "", ""
+			msg := fmt.Sprintf("command exited with error (%v):\n%s", err, outStr)
+			if hint := confined.Hint(outStr); hint != "" {
+				msg += "\n\n" + hint
+			}
+			return msg, true, "", ""
 		}
 		if strings.TrimSpace(outStr) == "" {
 			return "(exit 0, no output)", false, "", ""
@@ -542,7 +607,11 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 		if rel == "" {
 			rel = "."
 		}
-		root, err := resolveSafeWorkdirPath(opts.Workdir, rel)
+		root, err := toolPath(opts, rel, false)
+		if err != nil {
+			return fmt.Sprintf("search_files error: %v", err), true, "", ""
+		}
+		visible, err := newVisibility(opts, root)
 		if err != nil {
 			return fmt.Sprintf("search_files error: %v", err), true, "", ""
 		}
@@ -571,9 +640,12 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 				return ctx.Err()
 			}
 			if d.IsDir() {
-				if p != root && nebiusSkipDirs[d.Name()] {
+				if p != root && (nebiusSkipDirs[d.Name()] || !visible(p, d)) {
 					return filepath.SkipDir
 				}
+				return nil
+			}
+			if !visible(p, d) {
 				return nil
 			}
 			relPath, _ := filepath.Rel(base, p)
@@ -644,6 +716,10 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 			mod  time.Time
 		}
 		var hits []hit
+		visible, err := newVisibility(opts, base)
+		if err != nil {
+			return fmt.Sprintf("glob error: %v", err), true, "", ""
+		}
 		_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
 				return nil
@@ -652,9 +728,12 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 				return ctx.Err()
 			}
 			if d.IsDir() {
-				if p != base && nebiusSkipDirs[d.Name()] {
+				if p != base && (nebiusSkipDirs[d.Name()] || !visible(p, d)) {
 					return filepath.SkipDir
 				}
+				return nil
+			}
+			if !visible(p, d) {
 				return nil
 			}
 			relPath, _ := filepath.Rel(base, p)
@@ -750,6 +829,27 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 	default:
 		return fmt.Sprintf("unknown tool: %s", call.Function.Name), true, "", ""
 	}
+}
+
+// newVisibility returns the test a directory walk applies to every entry
+// below root: whether the sandbox lets the tools see it. A walk does not
+// follow symbolic links, so the real path of an entry is the real path of
+// the root plus what the walk added; only a link has to be resolved.
+func newVisibility(opts provider.RunOptions, root string) (func(p string, d os.DirEntry) bool, error) {
+	guard, err := sandbox.Current().Guard(opts.Workdir, opts.Env)
+	if err != nil {
+		return nil, err
+	}
+	if guard == nil {
+		return func(string, os.DirEntry) bool { return true }, nil
+	}
+	realRoot := guard.Resolve(root)
+	return func(p string, d os.DirEntry) bool {
+		if d.Type()&os.ModeSymlink != 0 {
+			return guard.Readable(p, false)
+		}
+		return guard.Readable(realRoot+strings.TrimPrefix(p, root), true)
+	}, nil
 }
 
 // toolActorKey carries the name of the model on whose behalf a tool runs.

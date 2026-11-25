@@ -1,0 +1,137 @@
+# Built-in rules of the sandbox (docs/sandbox.md).
+#
+# The sandbox confines what a model can do through the tools uta executes
+# itself. Everything specific to a tool, a language or an operating system
+# lives in this file, not in code. A user adds to it with ~/.uta/sandbox.yaml,
+# a project with .uta/sandbox.yaml; `extends: none` in either drops this file.
+#
+# Paths are absolute, start with ~/ or are relative to the working directory.
+# * ? and [..] match inside one path segment and are expanded against the
+# files that exist when a command starts. Placeholders:
+#
+#   {workdir}         the directory the command runs in
+#   {tmp}             a private temporary directory (also $TMPDIR)
+#   {cache}           a cache directory only sandboxed commands use
+#   {uta_home}        uta's own home (~/.uta)
+#   {git_dir}         the repository's git directory, when there is one
+#   {git_common_dir}  the same, shared by all worktrees of the repository
+#   {runtime_dir}     $XDG_RUNTIME_DIR
+#
+# An entry whose placeholder has no value on this machine is skipped.
+#
+# Everything can be read and nothing can be written, except as listed. The
+# deeper path decides; on the same path a deny decides.
+version: 1
+
+mode: auto # off | auto (confine where the system can) | require (refuse to run unconfined)
+network: local # none | local (this machine only) | full
+checks: true # verify commands and workflow gates run in the sandbox too: they execute what the model wrote
+
+write:
+  - "{workdir}"
+
+deny_write:
+  # git runs what these name later, outside the sandbox.
+  - "{git_common_dir}/hooks"
+  - "{git_common_dir}/config"
+  - "{git_dir}/config.worktree"
+  - "{git_common_dir}/modules/*/hooks"
+  - "{git_common_dir}/modules/*/config"
+  # Files a shell, a login or git reads on start. They are outside the working
+  # directory unless the working directory is the home directory.
+  - "~/.zshenv"
+  - "~/.zshrc"
+  - "~/.zprofile"
+  - "~/.zlogin"
+  - "~/.bashrc"
+  - "~/.bash_profile"
+  - "~/.bash_login"
+  - "~/.profile"
+  - "~/.config/fish"
+  - "~/.gitconfig"
+  - "~/.config/git"
+  - "~/.config/systemd"
+  - "~/.config/autostart"
+  - "~/Library/LaunchAgents"
+
+deny_read:
+  # keys and credentials
+  - "~/.ssh"
+  - "~/.gnupg"
+  - "~/.aws"
+  - "~/.azure"
+  - "~/.config/gcloud"
+  - "~/.kube"
+  - "~/.docker"
+  - "~/.netrc"
+  - "~/.npmrc"
+  - "~/.pypirc"
+  - "~/.git-credentials"
+  - "~/.config/git/credentials"
+  - "~/.config/gh"
+  - "~/.config/hub"
+  - "~/.config/op"
+  - "~/.cargo/credentials"
+  - "~/.cargo/credentials.toml"
+  - "~/.gem/credentials"
+  - "~/.terraform.d"
+  - "~/.vault-token"
+  - "~/.password-store"
+  - "~/.local/share/keyrings"
+  - "~/Library/Keychains"
+  # what other agents keep to log in
+  - "~/.claude"
+  - "~/.claude.json"
+  - "~/.codex"
+  - "~/.gemini"
+  # browsers
+  - "~/Library/Cookies"
+  - "~/Library/Application Support/Google/Chrome"
+  - "~/Library/Application Support/Firefox"
+  - "~/Library/Safari"
+  - "~/.mozilla"
+  - "~/.config/google-chrome"
+  - "~/.config/chromium"
+  # what was typed before
+  - "~/.bash_history"
+  - "~/.zsh_history"
+  - "~/.zsh_sessions"
+  # sockets that reach services running outside the sandbox
+  - "{runtime_dir}"
+  - "/run/docker.sock"
+  - "/var/run/docker.sock"
+  - "/run/containerd"
+  - "/run/podman"
+  - "/tmp/.X11-unix"
+
+env:
+  # Variables a command does not get. Names are matched without regard to
+  # case; * matches any run of characters. `keep` wins over `drop`.
+  drop:
+    - "*_KEY"
+    - "*_API_KEY*"
+    - "*_ACCESS_KEY*"
+    - "*PRIVATE_KEY*"
+    - "*SECRET*"
+    - "*_TOKEN"
+    - "*_TOKENS"
+    - "*_TOKEN_*"
+    - "*PASSWORD*"
+    - "*PASSWD*"
+    - "*_PWD"
+    - "*CREDENTIAL*"
+    - "SSH_AUTH_SOCK"
+    - "SSH_AGENT_PID"
+    - "GPG_AGENT_INFO"
+    - "DOCKER_HOST"
+    - "KUBECONFIG"
+  keep: []
+  # Build tools keep caches outside the project. A sandboxed command cannot
+  # write there, and should not: what it puts in a shared cache would be used
+  # later by builds that run unconfined. These point the common ones at {cache}.
+  set:
+    GOCACHE: "{cache}/go-build"
+    XDG_CACHE_HOME: "{cache}/xdg"
+    npm_config_cache: "{cache}/npm"
+    PIP_CACHE_DIR: "{cache}/pip"
+    YARN_CACHE_FOLDER: "{cache}/yarn"

@@ -337,7 +337,7 @@ func (s *Supervisor) runGatedAttempts(ctx context.Context, sessionID, subtaskID 
 		s.emit(sessionID, subtaskID, trajectory.GateStarted, map[string]any{
 			"cmd": spec.Gate.Cmd, "attempt": attempt,
 		})
-		gateRes := runGate(ctx, spec.Gate, req.Workdir)
+		gateRes := runGate(ctx, spec.Gate, req.Workdir, req.Env)
 		// A gate that exits 0 only because of a change the guard could not
 		// undo has not passed.
 		passed := gateRes.Passed() && len(outstanding) == 0
@@ -352,6 +352,9 @@ func (s *Supervisor) runGatedAttempts(ctx context.Context, sessionID, subtaskID 
 			"stdout_tail": Truncate(gateRes.Stdout, 2000),
 			"stderr_tail": Truncate(gateRes.Stderr, 2000),
 			"err":         errString(gateRes.Err),
+		}
+		if gateRes.Sandbox != "" {
+			payload["sandbox"] = gateRes.Sandbox
 		}
 		if gateRes.Passed() && !passed {
 			payload["weakened_checks"] = len(outstanding)

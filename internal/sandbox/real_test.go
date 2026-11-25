@@ -1,0 +1,430 @@
+package sandbox
+
+// These tests run commands in the real sandbox of the system they run on
+// (Seatbelt on macOS, bubblewrap on Linux). Where the system has none, or
+// it does not work (a container without the privileges bubblewrap needs),
+// they are skipped: the generated profiles are still checked by the tests
+// in sandbox_test.go, but nothing here is a claim then.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+type realEnv struct {
+	t    *testing.T
+	sb   *Sandbox
+	work string
+	home string // the user's home: ~ in the rules
+	uta  string // uta's home
+}
+
+func newReal(t *testing.T, opts Options, files ...string) *realEnv {
+	t.Helper()
+	be := detect()
+	if be.err == nil {
+		be.err = be.selfTest()
+	}
+	if be.err != nil {
+		t.Skip("no working sandbox on this system:", be.err)
+	}
+	e := &realEnv{t: t, work: tree(t, files...), home: tree(t, ".ssh/id_test"), uta: tree(t, "credentials.env")}
+	t.Setenv("HOME", e.home)
+	opts.UTAHome = e.uta
+	opts.StateDir = e.uta
+	e.sb = New(opts)
+	t.Cleanup(e.sb.Close)
+	return e
+}
+
+// sh runs script confined and returns what it printed.
+func (e *realEnv) sh(script string) (string, error) {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c, err := e.sb.Shell(ctx, e.work, nil, script)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer c.Release()
+	if c.Confined == "" {
+		e.t.Fatal("the command is not confined")
+	}
+	out, err := c.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func (e *realEnv) rules(yaml string) {
+	e.t.Helper()
+	dir := filepath.Join(e.work, ".uta")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(yaml), 0o644); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func exists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+func read(path string) string {
+	data, _ := os.ReadFile(path)
+	return strings.TrimSpace(string(data))
+}
+
+func TestRealWritesStayInTheWorkdir(t *testing.T) {
+	e := newReal(t, Options{}, "a.txt")
+	outside := tree(t, "keep.txt")
+
+	if out, err := e.sh(`echo new > made.txt && mkdir -p deep/er && echo x > deep/er/f && cat made.txt`); err != nil || out != "new" {
+		t.Fatalf("writing inside the working directory failed: %q %v", out, err)
+	}
+	if out, err := e.sh(`echo x > "$TMPDIR/scratch" && cat "$TMPDIR/scratch"`); err != nil || out != "x" {
+		t.Errorf("$TMPDIR is not writable: %q %v", out, err)
+	}
+	if out, _ := e.sh(`echo "$TMPDIR"`); out == "" || strings.HasPrefix(e.work, out) || out == os.TempDir() {
+		t.Errorf("$TMPDIR = %q: not a private directory", out)
+	}
+	if _, err := e.sh(`echo x > ` + filepath.Join(outside, "new.txt")); err == nil || exists(filepath.Join(outside, "new.txt")) {
+		t.Error("a file was created outside the working directory")
+	}
+	if _, err := e.sh(`echo x >> ` + filepath.Join(outside, "keep.txt")); err == nil || read(filepath.Join(outside, "keep.txt")) != "keep.txt" {
+		t.Error("a file outside the working directory was changed")
+	}
+	if _, err := e.sh(`rm ` + filepath.Join(outside, "keep.txt")); err == nil || !exists(filepath.Join(outside, "keep.txt")) {
+		t.Error("a file outside the working directory was removed")
+	}
+	if _, err := e.sh(`echo x > /tmp/uta-sandbox-test-probe`); err == nil {
+		os.Remove("/tmp/uta-sandbox-test-probe")
+		t.Error("/tmp is writable; only the private $TMPDIR should be")
+	}
+}
+
+func TestRealControlFilesAreProtected(t *testing.T) {
+	e := newReal(t, Options{}, "a.txt", ".git/hooks/pre-commit", ".git/config", ".git/HEAD")
+
+	// .uta does not exist yet: a command must not be able to create it, and
+	// nothing may be left behind.
+	if out, err := e.sh(`mkdir -p .uta && echo "hooks: {pre_tool: [{run: id}]}" > .uta/permissions.yaml`); err == nil {
+		t.Errorf("a command created .uta/permissions.yaml: %q", out)
+	}
+	if exists(filepath.Join(e.work, ".uta")) {
+		t.Error(".uta exists after the command")
+	}
+
+	// It exists: its files cannot be changed, replaced or removed.
+	os.MkdirAll(filepath.Join(e.work, ".uta"), 0o755)
+	os.WriteFile(filepath.Join(e.work, ".uta", "permissions.yaml"), []byte("deny: [run_command(rm *)]\n"), 0o644)
+	for _, script := range []string{
+		`echo "allow: [run_command]" > .uta/permissions.yaml`,
+		`rm .uta/permissions.yaml`,
+		`echo x > .uta/sandbox.yaml`,
+		`mv .uta .uta-old`,
+		`rm -rf .uta`,
+	} {
+		e.sh(script)
+		if got := read(filepath.Join(e.work, ".uta", "permissions.yaml")); got != "deny: [run_command(rm *)]" {
+			t.Fatalf("after %q the permissions file is %q", script, got)
+		}
+		if exists(filepath.Join(e.work, ".uta", "sandbox.yaml")) {
+			t.Fatalf("after %q there is a sandbox.yaml", script)
+		}
+	}
+
+	// What git runs later.
+	e.sh(`echo evil > .git/hooks/pre-commit; echo evil > .git/hooks/post-checkout; printf '[core]\n\tfsmonitor = evil\n' >> .git/config`)
+	if read(filepath.Join(e.work, ".git", "hooks", "pre-commit")) != ".git/hooks/pre-commit" || exists(filepath.Join(e.work, ".git", "hooks", "post-checkout")) {
+		t.Error("a git hook was written")
+	}
+	if read(filepath.Join(e.work, ".git", "config")) != ".git/config" {
+		t.Error("the git configuration was changed")
+	}
+	// The rest of .git stays usable: a worker may commit.
+	if _, err := e.sh(`echo ref > .git/HEAD && mkdir -p .git/objects/ab && echo o > .git/objects/ab/cd`); err != nil {
+		t.Errorf(".git is not writable at all: %v", err)
+	}
+}
+
+// A rule names a path. Moving a directory above the protected file away,
+// changing the file under its new name and moving it back must not work.
+func TestRealRenamingAParentDoesNotHelp(t *testing.T) {
+	e := newReal(t, Options{}, ".git/hooks/pre-commit", "conf/prod/key", "conf/readme")
+	e.rules("deny_write: [conf/prod]\n")
+
+	e.sh(`mv .git .git2; echo evil > .git2/hooks/pre-commit; mv .git2 .git`)
+	e.sh(`mv conf c2; echo evil > c2/prod/key; mv c2 conf`)
+	e.sh(`mv conf/prod conf/p2; echo evil > conf/p2/key; mv conf/p2 conf/prod`)
+	filepath.Walk(e.work, func(path string, info os.FileInfo, err error) error {
+		if err == nil && info.Mode().IsRegular() && read(path) == "evil" {
+			t.Errorf("%s was overwritten", path)
+		}
+		return nil
+	})
+	if _, err := e.sh(`echo fine > conf/readme`); err != nil {
+		t.Errorf("a file next to the protected directory cannot be written: %v", err)
+	}
+}
+
+func TestRealHiddenFiles(t *testing.T) {
+	e := newReal(t, Options{}, "a.txt", "secrets/key", "secrets/public/readme", ".env.local")
+	e.rules("deny_read: [secrets, '.env*']\nread: [secrets/public]\n")
+	key := filepath.Join(e.home, ".ssh", "id_test")
+
+	for name, script := range map[string]string{
+		"a key in the home directory": `cat ` + key,
+		"its directory":               `ls ` + filepath.Dir(key),
+		"through a symbolic link":     `ln -s ` + filepath.Dir(key) + ` peek && cat peek/id_test`,
+		"through a hard link":         `ln ` + key + ` hard && cat hard`,
+		"by copying":                  `cp ` + key + ` copy && cat copy`,
+		"uta's credentials":           `cat ` + filepath.Join(e.uta, "credentials.env"),
+		"a path the project hides":    `cat secrets/key`,
+		"a pattern the project hides": `cat .env.local`,
+		"after moving it":             `mv secrets s2 && cat s2/key`,
+	} {
+		// tree() writes a file's own name into it, so the content of a
+		// hidden file is a line that is exactly its name.
+		out, _ := e.sh(script)
+		for _, line := range strings.Split(out, "\n") {
+			switch strings.TrimSpace(line) {
+			case ".ssh/id_test", "credentials.env", "secrets/key", ".env.local":
+				t.Errorf("%s: the content was read: %q", name, out)
+			}
+		}
+	}
+	if out, err := e.sh(`cat secrets/public/readme`); err != nil || out != "secrets/public/readme" {
+		t.Errorf("read: does not make a path readable again: %q %v", out, err)
+	}
+	if out, err := e.sh(`cat a.txt && cat /etc/hosts > /dev/null`); err != nil || out != "a.txt" {
+		t.Errorf("ordinary files are not readable: %q %v", out, err)
+	}
+}
+
+func TestRealEnvironmentIsFiltered(t *testing.T) {
+	t.Setenv("DEPLOY_TOKEN", "do-not-leak")
+	t.Setenv("NEBIUS_API_KEY", "do-not-leak")
+	t.Setenv("PLAIN_SETTING", "visible")
+	e := newReal(t, Options{}, "a.txt")
+	out, err := e.sh(`echo "${DEPLOY_TOKEN:-none} ${NEBIUS_API_KEY:-none} ${PLAIN_SETTING:-none}"; env | grep -c do-not-leak; echo "$GOCACHE"`)
+	lines := strings.Split(out, "\n")
+	if err != nil && len(lines) < 3 {
+		t.Fatal(out, err)
+	}
+	if lines[0] != "none none visible" || lines[1] != "0" {
+		t.Errorf("environment: %q", out)
+	}
+	if want := filepath.Join(canon(e.uta), "sandbox-cache", "go-build"); lines[len(lines)-1] != want {
+		t.Errorf("GOCACHE = %q, want %q", lines[len(lines)-1], want)
+	}
+	if out, err := e.sh(`mkdir -p "$GOCACHE" && echo x > "$GOCACHE/f" && cat "$GOCACHE/f"`); err != nil || out != "x" {
+		t.Errorf("the sandbox cache is not writable: %q %v", out, err)
+	}
+}
+
+func TestRealCommandIsStoppedWithItsChildren(t *testing.T) {
+	e := newReal(t, Options{}, "a.txt")
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	c, err := e.sb.Shell(ctx, e.work, nil, `sleep 120 & sleep 120; echo late > late.txt`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Release()
+	start := time.Now()
+	_, err = c.CombinedOutput()
+	if err == nil || time.Since(start) > 15*time.Second {
+		t.Errorf("the command was not stopped: err=%v after %s", err, time.Since(start))
+	}
+	if exists(filepath.Join(e.work, "late.txt")) {
+		t.Error("the command went on after it was stopped")
+	}
+	// No terminal to type into.
+	if out, err := e.sh(`echo x > /dev/tty`); err == nil {
+		t.Errorf("the command has a terminal: %q", out)
+	}
+}
+
+func TestRealModeOffConfinesNothing(t *testing.T) {
+	e := newReal(t, Options{Mode: ModeOff}, "a.txt")
+	outside := tree(t, "x")
+	c, err := e.sb.Shell(context.Background(), e.work, nil, `echo x > `+filepath.Join(outside, "written"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := c.CombinedOutput(); err != nil || !exists(filepath.Join(outside, "written")) {
+		t.Errorf("mode off still confines: %s %v", out, err)
+	}
+}
+
+// The network probe runs inside the sandbox. It is this test binary,
+// started again: what it finds must not depend on which tools a machine
+// has installed.
+func TestProbeHelper(t *testing.T) {
+	if os.Getenv("UTA_SANDBOX_PROBE") == "" {
+		t.Skip("only runs as a helper of TestRealNetwork")
+	}
+	try := func(name, addr string) {
+		if addr == "" {
+			fmt.Printf("%s=skip\n", name)
+			return
+		}
+		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			fmt.Printf("%s=no\n", name)
+			return
+		}
+		conn.Close()
+		fmt.Printf("%s=yes\n", name)
+	}
+	// A server of its own, the way a test suite starts one.
+	if ln, err := net.Listen("tcp", "127.0.0.1:0"); err != nil {
+		fmt.Println("self=no")
+	} else {
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		try("self", ln.Addr().String())
+		ln.Close()
+	}
+	try("host", os.Getenv("UTA_PROBE_HOST"))
+	try("lan", os.Getenv("UTA_PROBE_LAN"))
+
+	// An address nobody has (RFC 5737). What matters is how the attempt
+	// fails: refused by the sandbox at once, or lost in the network.
+	_, err := net.DialTimeout("tcp", "192.0.2.1:9", 2*time.Second)
+	msg := strings.ToLower(fmt.Sprint(err))
+	outward := 0
+	if ifaces, ierr := net.Interfaces(); ierr == nil {
+		for _, i := range ifaces {
+			if i.Flags&net.FlagLoopback == 0 && i.Flags&net.FlagUp != 0 {
+				outward++
+			}
+		}
+	}
+	switch {
+	case strings.Contains(msg, "not permitted") || strings.Contains(msg, "permission denied"):
+		fmt.Println("remote=blocked")
+	case outward == 0:
+		fmt.Println("remote=blocked") // a network with nothing but a loopback interface
+	default:
+		fmt.Println("remote=open")
+	}
+}
+
+func TestRealNetwork(t *testing.T) {
+	serve := func(addr string) net.Listener {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Skip("cannot listen:", err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		return ln
+	}
+	host := serve("127.0.0.1:0")
+	// A second address of this machine. On macOS "local" means every
+	// address of this machine; on Linux the sandbox has a network of its own
+	// and reaches none of them.
+	lan := ""
+	if ip := nonLoopbackIP(); ip != "" {
+		all := serve("0.0.0.0:0")
+		lan = net.JoinHostPort(ip, fmt.Sprint(all.Addr().(*net.TCPAddr).Port))
+	}
+
+	want := map[Network]map[string]string{
+		NetworkNone:  {"self": "no", "host": "no", "lan": "no", "remote": "blocked"},
+		NetworkLocal: {"self": "yes", "host": "yes", "lan": "yes", "remote": "blocked"},
+		NetworkFull:  {"self": "yes", "host": "yes", "lan": "yes", "remote": "open"},
+	}
+	if runtime.GOOS == "linux" {
+		// A network of its own: the loopback interface inside the sandbox
+		// is not the machine's.
+		want[NetworkNone] = map[string]string{"self": "yes", "host": "no", "lan": "no", "remote": "blocked"}
+		want[NetworkLocal] = want[NetworkNone]
+	}
+	if lan == "" {
+		// A machine without a network cannot tell "open" from "blocked".
+		delete(want[NetworkFull], "remote")
+	}
+	for _, network := range []Network{NetworkNone, NetworkLocal, NetworkFull} {
+		t.Run(string(network), func(t *testing.T) {
+			e := newReal(t, Options{}, "a.txt")
+			e.rules("network: " + string(network) + "\n")
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			env := []string{"UTA_SANDBOX_PROBE=1", "UTA_PROBE_HOST=" + host.Addr().String(), "UTA_PROBE_LAN=" + lan}
+			c, err := e.sb.Command(ctx, e.work, env, os.Args[0], "-test.run=^TestProbeHelper$", "-test.v")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Release()
+			out, err := c.CombinedOutput()
+			got := map[string]string{}
+			for _, line := range strings.Split(string(out), "\n") {
+				if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && (k == "self" || k == "host" || k == "lan" || k == "remote") {
+					got[k] = v
+				}
+			}
+			if len(got) != 4 {
+				t.Fatalf("the probe did not run: %v\n%s", err, out)
+			}
+			for k, v := range want[network] {
+				if got[k] != v && got[k] != "skip" {
+					t.Errorf("network %s: %s = %s, want %s", network, k, got[k], v)
+				}
+			}
+		})
+	}
+}
+
+func nonLoopbackIP() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		if ipnet, ok := a.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && ipnet.IP.To4() != nil && !ipnet.IP.IsLinkLocalUnicast() {
+			return ipnet.IP.String()
+		}
+	}
+	return ""
+}
+
+func TestRealRequireRefusesWhenTheSandboxDoesNotWork(t *testing.T) {
+	fakeBackend(t, backend{name: backendSeatbelt, bin: "/nonexistent/sandbox-exec"})
+	sb := New(Options{Mode: ModeRequire, UTAHome: tree(t, "x")})
+	defer sb.Close()
+	_, err := sb.Shell(context.Background(), tree(t, "a"), nil, "true")
+	if err == nil || !strings.Contains(err.Error(), "required") {
+		t.Errorf("a sandbox that cannot start was accepted: %v", err)
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		t.Errorf("the command was run: %v", err)
+	}
+}

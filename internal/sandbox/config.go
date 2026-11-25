@@ -1,0 +1,344 @@
+package sandbox
+
+import (
+	"bytes"
+	_ "embed"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+//go:embed default.yaml
+var defaultYAML []byte
+
+// FileName is the rules file a project (.uta/sandbox.yaml) or a user
+// (~/.uta/sandbox.yaml) provides.
+const FileName = "sandbox.yaml"
+
+// Mode says whether commands are confined.
+type Mode string
+
+const (
+	// ModeOff runs everything as uta did before the sandbox existed.
+	ModeOff Mode = "off"
+	// ModeAuto confines commands where the system can, and says so once
+	// where it cannot.
+	ModeAuto Mode = "auto"
+	// ModeRequire refuses to run a command that cannot be confined.
+	ModeRequire Mode = "require"
+)
+
+// ParseMode reads a mode as written in a flag, a variable or a rules file.
+// Empty is valid and means "not set here".
+func ParseMode(s string) (Mode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "":
+		return "", nil
+	case "off", "0", "false", "no", "none":
+		return ModeOff, nil
+	case "auto", "on", "1", "true", "yes":
+		return ModeAuto, nil
+	case "require", "required", "strict":
+		return ModeRequire, nil
+	}
+	return "", fmt.Errorf("sandbox mode %q is not one of off, auto, require", s)
+}
+
+// Network says how far a command's network access reaches.
+type Network string
+
+const (
+	// NetworkNone is no network at all.
+	NetworkNone Network = "none"
+	// NetworkLocal is the loopback interface only, which is what tests that
+	// start a server on 127.0.0.1 need.
+	NetworkLocal Network = "local"
+	// NetworkFull is unrestricted.
+	NetworkFull Network = "full"
+)
+
+func parseNetwork(s string) (Network, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "":
+		return "", nil
+	case "none", "off", "false", "no":
+		return NetworkNone, nil
+	case "local", "localhost", "loopback":
+		return NetworkLocal, nil
+	case "full", "on", "true", "yes":
+		return NetworkFull, nil
+	}
+	return "", fmt.Errorf("network %q is not one of none, local, full", s)
+}
+
+// Config is a rules file.
+type Config struct {
+	Version int `yaml:"version"`
+	// Extends is "default" (this file adds to what came before it) or "none"
+	// (this file starts from nothing). Empty means "default".
+	Extends string `yaml:"extends"`
+	Mode    string `yaml:"mode"`
+	Network string `yaml:"network"`
+	// Checks: verify commands and workflow gates run in the sandbox too.
+	Checks *bool `yaml:"checks"`
+	// Write lists the paths a command may write. Everything else is
+	// read-only.
+	Write []string `yaml:"write"`
+	// DenyWrite lists paths that stay read-only inside a writable path.
+	DenyWrite []string `yaml:"deny_write"`
+	// DenyRead lists paths a command cannot see.
+	DenyRead []string `yaml:"deny_read"`
+	// Read lists paths that are readable again inside a hidden path.
+	Read []string  `yaml:"read"`
+	Env  EnvConfig `yaml:"env"`
+}
+
+// EnvConfig is the part of a rules file about environment variables.
+type EnvConfig struct {
+	// Drop lists name patterns of variables a command does not get.
+	Drop []string `yaml:"drop"`
+	// Keep lists name patterns that are passed on even when Drop matches.
+	Keep []string `yaml:"keep"`
+	// Set gives variables a value; placeholders are expanded.
+	Set map[string]string `yaml:"set"`
+}
+
+// Rules is a validated configuration: the built-in rules with the user's
+// and the project's files layered over them.
+type Rules struct {
+	Mode    Mode
+	Network Network
+	Checks  bool
+
+	Write, DenyWrite, DenyRead, Read []string
+
+	EnvDrop, EnvKeep []string
+	EnvSet           map[string]string
+
+	// Sources lists where the rules came from, for messages.
+	Sources []string
+}
+
+// DefaultRules returns the built-in rules.
+func DefaultRules() *Rules {
+	r, err := build(layer{name: "built-in rules", data: defaultYAML})
+	if err != nil {
+		panic("sandbox: built-in rules are not valid: " + err.Error())
+	}
+	return r
+}
+
+// UserFile is the rules file under uta's home.
+func UserFile(home string) string { return filepath.Join(home, FileName) }
+
+// ProjectFile is the rules file of the project in workdir.
+func ProjectFile(workdir string) string { return filepath.Join(workdir, ".uta", FileName) }
+
+// Load returns the rules for a working directory: the built-in rules, then
+// <home>/sandbox.yaml, then <workdir>/.uta/sandbox.yaml, each adding to the
+// ones before it.
+func Load(workdir, home string) (*Rules, error) {
+	if workdir == "" {
+		workdir = "."
+	}
+	layers := []layer{{name: "built-in rules", data: defaultYAML}}
+	var files []string
+	if home != "" {
+		files = append(files, UserFile(home))
+	}
+	files = append(files, ProjectFile(workdir))
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("sandbox rules: %w", err)
+		}
+		layers = append(layers, layer{name: file, data: data})
+	}
+	return build(layers...)
+}
+
+// FromYAML builds rules from the built-in rules and the given files, in
+// order.
+func FromYAML(files ...[]byte) (*Rules, error) {
+	layers := []layer{{name: "built-in rules", data: defaultYAML}}
+	for i, data := range files {
+		layers = append(layers, layer{name: fmt.Sprintf("file %d", i+1), data: data})
+	}
+	return build(layers...)
+}
+
+type layer struct {
+	name string
+	data []byte
+}
+
+func build(layers ...layer) (*Rules, error) {
+	r := &Rules{Mode: ModeAuto, Network: NetworkLocal, Checks: true, EnvSet: map[string]string{}}
+	for _, l := range layers {
+		cfg, err := parse(l.data)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", l.name, err)
+		}
+		switch strings.ToLower(strings.TrimSpace(cfg.Extends)) {
+		case "", "default":
+		case "none":
+			// Start again from nothing; the settings keep their defaults.
+			r = &Rules{Mode: ModeAuto, Network: NetworkLocal, Checks: true, EnvSet: map[string]string{}}
+		default:
+			return nil, fmt.Errorf("%s: extends: %q is not one of default, none", l.name, cfg.Extends)
+		}
+		if err := r.apply(cfg); err != nil {
+			return nil, fmt.Errorf("%s: %w", l.name, err)
+		}
+		r.Sources = append(r.Sources, l.name)
+	}
+	return r, nil
+}
+
+func parse(data []byte) (*Config, error) {
+	var cfg Config
+	if len(bytes.TrimSpace(data)) == 0 {
+		return &cfg, nil
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, err
+	}
+	if cfg.Version != 0 && cfg.Version != 1 {
+		return nil, fmt.Errorf("version %d is not supported (this uta reads version 1)", cfg.Version)
+	}
+	return &cfg, nil
+}
+
+func (r *Rules) apply(cfg *Config) error {
+	mode, err := ParseMode(cfg.Mode)
+	if err != nil {
+		return err
+	}
+	if mode != "" {
+		r.Mode = mode
+	}
+	network, err := parseNetwork(cfg.Network)
+	if err != nil {
+		return err
+	}
+	if network != "" {
+		r.Network = network
+	}
+	if cfg.Checks != nil {
+		r.Checks = *cfg.Checks
+	}
+	for _, list := range []struct {
+		name string
+		in   []string
+		out  *[]string
+	}{
+		{"write", cfg.Write, &r.Write},
+		{"deny_write", cfg.DenyWrite, &r.DenyWrite},
+		{"deny_read", cfg.DenyRead, &r.DenyRead},
+		{"read", cfg.Read, &r.Read},
+	} {
+		for _, entry := range list.in {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				return fmt.Errorf("%s: an entry is empty", list.name)
+			}
+			if _, err := filepath.Match(entry, ""); err != nil {
+				return fmt.Errorf("%s: %q: %w", list.name, entry, err)
+			}
+			*list.out = appendUnique(*list.out, entry)
+		}
+	}
+	for _, list := range []struct {
+		name string
+		in   []string
+		out  *[]string
+	}{
+		{"env.drop", cfg.Env.Drop, &r.EnvDrop},
+		{"env.keep", cfg.Env.Keep, &r.EnvKeep},
+	} {
+		for _, pat := range list.in {
+			pat = strings.TrimSpace(pat)
+			if pat == "" {
+				return fmt.Errorf("%s: a pattern is empty", list.name)
+			}
+			if _, err := path.Match(strings.ToUpper(pat), ""); err != nil {
+				return fmt.Errorf("%s: %q: %w", list.name, pat, err)
+			}
+			*list.out = appendUnique(*list.out, pat)
+		}
+	}
+	names := make([]string, 0, len(cfg.Env.Set))
+	for name := range cfg.Env.Set {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if name == "" || strings.ContainsAny(name, "= \t\n\x00") {
+			return fmt.Errorf("env.set: %q is not a variable name", name)
+		}
+		r.EnvSet[name] = cfg.Env.Set[name]
+	}
+	return nil
+}
+
+func appendUnique(list []string, s string) []string {
+	for _, have := range list {
+		if have == s {
+			return list
+		}
+	}
+	return append(list, s)
+}
+
+// Template is a commented starter file for `uta sandbox init`.
+const Template = `# Sandbox rules for this repository (docs/sandbox.md). They add to uta's
+# built-in rules; run 'uta sandbox show' to see the result.
+#
+# Paths are absolute, start with ~/ or are relative to this repository.
+# The deeper path decides; on the same path a deny decides.
+version: 1
+
+# off | auto | require. "require" refuses to run a command that cannot be confined.
+# mode: auto
+
+# none | local (this machine only) | full
+# network: local
+
+# Verify commands and workflow gates run in the sandbox too.
+# checks: true
+
+# More places a command may write. The repository, $TMPDIR and uta's
+# sandbox cache are writable already.
+# write:
+#   - "../shared-fixtures"
+
+# Places inside a writable path that stay read-only.
+# deny_write:
+#   - "migrations"
+
+# Places a command, and the file tools, cannot see.
+# deny_read:
+#   - ".env*"
+#   - "secrets"
+
+# Places that are readable again although a rule hides them.
+# read:
+#   - "~/.config/gh"
+
+# env:
+#   keep: ["MY_TEST_TOKEN"]     # passed on although its name looks like a secret
+#   drop: ["INTERNAL_*"]
+#   set:
+#     CI: "true"
+`
