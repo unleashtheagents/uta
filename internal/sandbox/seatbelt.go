@@ -61,6 +61,13 @@ func seatbeltProfile(p *Policy) string {
 	var b strings.Builder
 	b.WriteString(seatbeltBase)
 	b.WriteString("(allow file-read*)\n")
+	// What the rules add in the profile's own language comes before the
+	// path rules, so that it cannot open a path a rule protects: of two
+	// rules that match, the later one counts.
+	for _, line := range p.Seatbelt {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
 	for _, target := range p.paths() {
 		q := seatbeltQuote(target)
 		verdict := func(ok bool) string {

@@ -527,3 +527,73 @@ func TestRealALaterFileDecides(t *testing.T) {
 		t.Errorf("the deeper write rule does not hold: %q %v", out, err)
 	}
 }
+
+// A provider's CLI, here a shell script, in the real sandbox: it gets what
+// its section gives it and nothing else, and so does everything it starts.
+func TestRealProviderIsConfined(t *testing.T) {
+	e := newReal(t, Options{}, "a.txt")
+	for name, content := range map[string]string{".cli/settings.json": "settings\n", ".cli/state/log": "log\n"} {
+		full := filepath.Join(e.home, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.rules("deny_read: ['~/.cli']\nproviders:\n  cli:\n    read: ['~/.cli']\n    write: ['~/.cli/state']\n")
+	settings := filepath.Join(e.home, ".cli", "settings.json")
+	cli := func(script string) (string, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		c, err := e.sb.Provider(ctx, "cli", e.work, nil, "/bin/sh", "-c", script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Release()
+		if c.Confined == "" {
+			t.Fatal("the provider's CLI is not confined")
+		}
+		out, err := c.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+
+	// What its section gives it.
+	if out, err := cli(`cat "$HOME/.cli/settings.json"`); err != nil || out != "settings" {
+		t.Errorf("the CLI cannot read its own settings: %q %v", out, err)
+	}
+	if out, err := cli(`echo more >> "$HOME/.cli/state/log" && echo new > "$HOME/.cli/state/new" && cat "$HOME/.cli/state/new"`); err != nil || out != "new" {
+		t.Errorf("the CLI cannot write its own state: %q %v", out, err)
+	}
+	if out, err := cli(`echo x > made.txt && cat made.txt`); err != nil || out != "x" {
+		t.Errorf("the CLI cannot write the working directory: %q %v", out, err)
+	}
+
+	// What it does not give: its settings stay as they are, also for what
+	// the CLI starts, however deep.
+	for name, script := range map[string]string{
+		"its settings":               `echo x >> "$HOME/.cli/settings.json"`,
+		"a new file beside them":     `echo x > "$HOME/.cli/hooks.json"`,
+		"its settings, from a child": `sh -c 'sh -c "echo x >> \"\$HOME/.cli/settings.json\""'`,
+		"by replacing them":          `echo x > "$HOME/.cli/state/s" && mv "$HOME/.cli/state/s" "$HOME/.cli/settings.json"`,
+		"uta's own directory":        `mkdir -p .uta/x`,
+		"a key of the user":          `cat "$HOME/.ssh/id_test"`,
+		"a file elsewhere":           `echo x > "$HOME/elsewhere.txt"`,
+	} {
+		if out, err := cli(script); err == nil {
+			t.Errorf("%s: the sandbox allowed it: %q", name, out)
+		}
+	}
+	if got := read(settings); got != "settings" {
+		t.Errorf("the settings were changed: %q", got)
+	}
+	if exists(filepath.Join(e.home, ".cli", "hooks.json")) || exists(filepath.Join(e.home, "elsewhere.txt")) {
+		t.Error("a file was created outside what the section allows")
+	}
+
+	// A command is not the provider: it is not given the provider's files.
+	if out, err := e.sh(`cat "$HOME/.cli/settings.json"`); err == nil || out == "settings" {
+		t.Errorf("a command read the provider's settings: %q", out)
+	}
+}

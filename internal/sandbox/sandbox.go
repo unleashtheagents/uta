@@ -17,8 +17,10 @@
 // What counts as a credential file, which variables are secrets and where
 // build tools keep their caches is data (default.yaml), not code.
 //
-// The sandbox covers what uta runs. A provider that is a CLI of its own
-// (claude, gemini) executes its own tools and is not confined by it.
+// A provider that is a CLI of its own (claude, agy) executes its own tools.
+// There the whole CLI is run in the sandbox, where the rules have a section
+// for the provider that gives it back what it cannot work without: its
+// login, a place for its conversations, the network to its service.
 package sandbox
 
 import (
@@ -207,6 +209,8 @@ type Command struct {
 
 	policy  *Policy
 	release func()
+	// uncovered is set for the CLI of a provider the rules do not confine.
+	uncovered bool
 }
 
 // Release frees what was set up for the command. Call it once the command
@@ -232,7 +236,11 @@ func (s *Sandbox) Shell(ctx context.Context, workdir string, env []string, scrip
 // nothing to confine with, and "" when the sandbox is off.
 func (c *Command) Label() string {
 	switch {
-	case c == nil || c.policy == nil:
+	case c == nil:
+		return ""
+	case c.uncovered:
+		return "unconfined"
+	case c.policy == nil:
 		return ""
 	case c.Confined != "":
 		return c.Confined
@@ -263,10 +271,63 @@ func (s *Sandbox) Command(ctx context.Context, workdir string, env []string, arg
 	if err != nil {
 		return nil, err
 	}
-	mode := s.mode(rules)
-	if mode == ModeOff {
+	if s.mode(rules) == ModeOff {
 		return plain(), nil
 	}
+	return s.confine(ctx, rules, workdir, env, argv)
+}
+
+// Provider returns argv as the command that runs the CLI of the provider
+// called name in workdir. env is added to the environment of this process.
+//
+// A provider that is a CLI of its own runs its own tools: what its model
+// does, the CLI does. So the whole CLI runs in the sandbox, with the rules
+// for commands and what the rules add for this provider (its own login
+// files, the network to its service). The commands it starts inherit that.
+//
+// Where the rules do not confine the provider (it has no section, or the
+// section is not for this system), the CLI runs as it did before the
+// sandbox existed; in "require" mode that is an error instead.
+func (s *Sandbox) Provider(ctx context.Context, name, workdir string, env []string, argv ...string) (*Command, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("sandbox: empty command")
+	}
+	asBefore := func() *Command {
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Dir = workdir
+		if len(env) > 0 {
+			cmd.Env = append(os.Environ(), env...)
+		}
+		return &Command{Cmd: cmd}
+	}
+	if s == nil {
+		return asBefore(), nil
+	}
+	rules, err := s.rulesFor(workdir, env)
+	if err != nil {
+		return nil, err
+	}
+	mode := s.mode(rules)
+	if mode == ModeOff {
+		return asBefore(), nil
+	}
+	// A model is about to be given this directory, through the CLI's tools.
+	s.noteSecrets(rules, workdir, env)
+	own, why := rules.forProvider(name)
+	if own == nil {
+		if mode == ModeRequire {
+			return nil, fmt.Errorf("sandbox: a sandbox is required, and %s", why)
+		}
+		c := asBefore()
+		c.uncovered = true
+		return c, nil
+	}
+	return s.confine(ctx, own, workdir, env, argv)
+}
+
+// confine returns argv as a command under rules, which are on.
+func (s *Sandbox) confine(ctx context.Context, rules *Rules, workdir string, env []string, argv []string) (*Command, error) {
+	mode := s.mode(rules)
 	pol, err := s.policy(rules, workdir, env, true)
 	if err != nil {
 		return nil, err
@@ -512,12 +573,25 @@ func limits(n Network) string {
 // workdir, and which rule decides. It answers for the rules as they are,
 // also when the sandbox is off.
 func (s *Sandbox) Explain(workdir string, env []string, targets ...string) ([]Explanation, error) {
+	return s.ExplainFor("", workdir, env, targets...)
+}
+
+// ExplainFor is Explain for the CLI of a provider; an empty name means a
+// command.
+func (s *Sandbox) ExplainFor(provider, workdir string, env []string, targets ...string) ([]Explanation, error) {
 	if s == nil {
 		return nil, errors.New("sandbox: there are no rules to explain")
 	}
 	rules, err := s.rulesFor(workdir, env)
 	if err != nil {
 		return nil, err
+	}
+	if provider != "" {
+		own, why := rules.forProvider(provider)
+		if own == nil {
+			return nil, errors.New("sandbox: " + why)
+		}
+		rules = own
 	}
 	pol, err := s.policy(rules, workdir, env, true)
 	if err != nil {
@@ -652,12 +726,18 @@ func notInAPath(r rune) bool {
 
 // Status describes the sandbox for one working directory, for people.
 type Status struct {
-	Mode Mode `json:"mode"`
+	// Provider is the provider whose CLI the status is for; empty for a
+	// command.
+	Provider string `json:"provider,omitempty"`
+	Mode     Mode   `json:"mode"`
 	// Backend is what confines commands here ("seatbelt", "bwrap"), empty
 	// when nothing can; Reason then says why.
 	Backend  string `json:"backend,omitempty"`
 	Confined bool   `json:"confined"`
 	Reason   string `json:"reason,omitempty"`
+	// NoRules is set when the status is for a provider the rules do not
+	// confine; Reason says why not. Nothing else then describes its CLI.
+	NoRules bool `json:"no_rules,omitempty"`
 	// Cause and Fix are what the rules know about Reason: why this system
 	// cannot confine a command, and what to do about it.
 	Cause   string   `json:"cause,omitempty"`
@@ -682,14 +762,35 @@ type Status struct {
 // Status reports how commands in workdir are confined. It runs the
 // self-test, so "confined" means a probe command really was.
 func (s *Sandbox) Status(workdir string, env []string) (Status, error) {
+	return s.StatusFor("", workdir, env)
+}
+
+// StatusFor is Status for the CLI of a provider; an empty name means a
+// command.
+func (s *Sandbox) StatusFor(provider, workdir string, env []string) (Status, error) {
 	if s == nil {
-		return Status{Mode: ModeOff, Workdir: workdir}, nil
+		return Status{Provider: provider, Mode: ModeOff, Workdir: workdir}, nil
 	}
 	rules, err := s.rulesFor(workdir, env)
 	if err != nil {
 		return Status{}, err
 	}
-	st := Status{Mode: s.mode(rules), Network: rules.Network, Checks: rules.Checks, Sources: rules.Sources, EnvSet: map[string]string{}}
+	uncovered := ""
+	if provider != "" && s.mode(rules) != ModeOff {
+		if own, why := rules.forProvider(provider); own != nil {
+			rules = own
+		} else {
+			uncovered = why
+		}
+	}
+	st := Status{Provider: provider, Mode: s.mode(rules), Network: rules.Network, Checks: rules.Checks, Sources: rules.Sources, EnvSet: map[string]string{}}
+	if uncovered != "" {
+		// The CLI runs as it did before the sandbox existed: nothing of the
+		// rules below would describe it.
+		st.Reason, st.NoRules = uncovered, true
+		st.Workdir = canon(absolute(workdir, ""))
+		return st, nil
+	}
 	pol, err := s.policy(rules, workdir, env, true)
 	if err != nil {
 		return st, err

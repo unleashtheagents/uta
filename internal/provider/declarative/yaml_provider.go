@@ -19,6 +19,7 @@ import (
 
 	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/sandbox"
 )
 
 // Provider is a YAML-driven AgentProvider.
@@ -147,16 +148,21 @@ func (p *Provider) run(ctx context.Context, prompt, resumeID string, opts provid
 		defer cancel()
 	}
 
-	cmd := exec.CommandContext(ctx, p.desc.Binary, rendered...)
-	if opts.Workdir != "" {
-		cmd.Dir = opts.Workdir
-	}
-	env := cmd.Environ()
+	// The CLI of a provider runs its own tools, so the command comes from
+	// the sandbox: confined where the rules have a section for a provider
+	// of this name (providers: in sandbox.yaml), as before where they have
+	// none.
+	env := make([]string, 0, len(p.desc.Invocation.Env)+len(opts.Env))
 	for k, v := range p.desc.Invocation.Env {
 		env = append(env, k+"="+v)
 	}
 	env = append(env, opts.Env...)
-	cmd.Env = env
+	confined, err := sandbox.Current().Provider(ctx, p.desc.Name, opts.Workdir, env, append([]string{p.desc.Binary}, rendered...)...)
+	if err != nil {
+		return provider.RunResult{}, fmt.Errorf("%s: %w", p.desc.Name, err)
+	}
+	defer confined.Release()
+	cmd := confined.Cmd
 
 	// stdinErrCh is buffered so the writer goroutine never blocks even when
 	// no stdin pipe is wired up (the empty-prompt path below sends nil so
@@ -218,6 +224,7 @@ func (p *Provider) run(ctx context.Context, prompt, resumeID string, opts provid
 	stdinErr := <-stdinErrCh
 
 	result := provider.RunResult{
+		Sandbox:   confined.Label(),
 		SessionID: sessionID,
 		FinalText: strings.TrimSpace(finalText.String()),
 		RawOutput: rawBuf.Bytes(),

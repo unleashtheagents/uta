@@ -14,6 +14,7 @@ system. It covers what uta executes itself:
 | A verify command (`--verify`), a workflow `gate:` | the same. The operator wrote the command, but it executes what the model wrote |
 | The file tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `glob`) | follow the same path rules, after resolving symbolic links |
 | The environment of every such command | is filtered: variables whose names look like secrets are not passed on |
+| A provider that is a CLI of its own (`claude`, `agy`) | the whole CLI runs in the OS sandbox, with its own login given back: see [Providers that are a CLI of their own](#providers-that-are-a-cli-of-their-own) |
 
 It is on by default. `uta sandbox show` says what applies in the current
 directory, and tests it:
@@ -130,6 +131,91 @@ file often fails with "No such file" and nothing that looks like a refusal.
 A file that cannot be written is named only when its line reports a refusal:
 most files cannot be written, and most mentions of them are about something
 else.
+
+## Providers that are a CLI of their own
+
+`claude` and `agy` do not hand their tool calls to uta. The CLI runs its own
+shell and its own file tools: what its model does, the CLI does. So uta runs
+the whole CLI in the sandbox, and every command the CLI starts inherits it.
+The rules are the ones for commands, plus what the provider's section in the
+rules gives back, because the CLI cannot work without it:
+
+| | Claude Code (`claude`) | Antigravity (`agy`) |
+|---|---|---|
+| may read | `~/.claude`, `~/.claude.json`, the login Keychain | `~/.gemini`, `~/.antigravity`, the login Keychain |
+| may write | conversations and state under `~/.claude` (`projects`, `todos`, `shell-snapshots`, …), the login Keychain | conversations and state under `~/.gemini/antigravity-cli`, the login Keychain |
+| network | open | open |
+
+Everything else holds as for a command: the project is writable, `.uta/`
+and the git hooks are not, your keys and uta's home are hidden.
+
+```
+uta sandbox show --provider claude                      what applies to the CLI
+uta sandbox exec --provider claude -- claude -p hi      run it the way uta runs it
+uta sandbox why  --provider claude ~/.claude/settings.json
+```
+
+**Settings are not writable.** What a CLI may write is a list of names, and
+its settings are not on it. A model that could write
+`~/.claude/settings.json` could add a hook there, and the next time you
+start Claude Code yourself the hook would run with no sandbox around it. The
+same goes for `~/.claude.json`, which names MCP servers, and for plugins and
+skills. Claude Code notices that it cannot save its configuration and
+carries on; the conversation is saved, so `--resume` works.
+
+Things to know:
+
+- **macOS only, for now.** The two sections carry `systems: [darwin]`: that
+  is where they were run with a real login. On Linux both CLIs run as they
+  did before the sandbox, and `uta sandbox show --provider claude` says so.
+- **The Keychain.** Both CLIs keep their login in the macOS login Keychain,
+  so their sections open `~/Library/Keychains`, for writing too: a login that
+  was renewed has to be stored. A command the CLI starts can therefore ask
+  the Keychain for other items (macOS asks you before it hands out an item
+  another program stored) and can damage the file. If you give Claude Code a
+  token in the environment instead (`claude setup-token`, then
+  `CLAUDE_CODE_OAUTH_TOKEN`), close it:
+
+  ```yaml
+  providers:
+    claude:
+      deny_read: ["~/Library/Keychains"]
+  ```
+- **The network is open** to the CLI and to what it starts, because the
+  model's service has to be reached. What the CLI can read, it can send.
+- **A sandbox in a sandbox.** macOS does not let a sandboxed program start
+  another sandbox. If you switched on Claude Code's own sandbox, it cannot
+  start inside this one; use one of the two (`confine: false` below).
+- **`gemini` has no section** and runs as before. So does a provider you
+  defined yourself, until you write a section under its name.
+- **`require`** refuses to run a provider that has no section: it could not
+  be confined.
+
+A section of your own, for a provider uta has none for or to change one it
+has:
+
+```yaml
+# ~/.uta/sandbox.yaml or .uta/sandbox.yaml
+providers:
+  mycli:
+    systems: [darwin, linux]   # where you tried it; leave out for all
+    network: full
+    read:  ["~/.mycli"]
+    write: ["~/.mycli/sessions"]
+    env:
+      keep: ["MYCLI_API_KEY"]  # variables named like secrets are dropped otherwise
+    seatbelt:                  # macOS: a system service the CLI must reach
+      - '(allow mach-lookup (global-name "com.apple.SecurityServer"))'
+  claude:
+    confine: false             # run this one as before
+```
+
+What a section says is read after what the same file says for commands, and
+before the next file. Start from an empty section and
+`uta sandbox exec --provider mycli -- mycli …`: the note after a failure
+names the file the CLI could not reach. `seatbelt:` lines are added to the
+macOS profile as they are written, before the path rules, so they cannot
+open a path a rule protects.
 
 ## Secrets inside the project
 
@@ -375,11 +461,10 @@ Differences worth knowing:
 
 ## What it does not do
 
-- **It does not cover a provider that is a CLI of its own.** `claude`,
-  `gemini` and `agy` execute their own tools; use that CLI's own sandbox.
-  The sandbox covers the tools of the providers uta drives over an API
-  (`nebius`, any `kind: openai` provider), and verify commands and gates for
-  every provider.
+- **It does not cover every provider that is a CLI of its own.** `claude`
+  and `agy` are confined on macOS; `gemini`, a provider you defined, and
+  every CLI on Linux run as before until a section says otherwise. Verify
+  commands and gates are confined for every provider.
 - **It does not confine what the operator runs.** Permission hooks,
   `--isolate-setup` commands, workflow `tool:` steps, eval assertions, MCP
   servers and uta's own git calls run as before.
@@ -398,5 +483,7 @@ Differences worth knowing:
 Every tool result and gate result in the trajectory says how it ran:
 `"sandbox": "seatbelt"`, `"bwrap"`, or `"unconfined"` when the sandbox was
 on but the system had nothing to confine with. The field is absent when the
-sandbox was off. Because these events are part of the hash-chained ledger
+sandbox was off. A subtask a CLI provider ran carries the same field in its
+`subtask_completed` event; there `"unconfined"` also stands for a provider
+the rules do not confine. Because these events are part of the hash-chained ledger
 ([ledger.md](ledger.md)), whether a command was confined can be shown later.

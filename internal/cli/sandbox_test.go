@@ -362,3 +362,68 @@ func TestSandboxShowNamesSecretFiles(t *testing.T) {
 		t.Errorf("after deciding about both files: %v\n%s", err, out)
 	}
 }
+
+// --provider shows, explains and runs what applies to a provider's CLI.
+func TestSandboxForAProvider(t *testing.T) {
+	work := sandboxEnv(t)
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	for name, content := range map[string]string{
+		filepath.Join(work, ".uta", "sandbox.yaml"):  "deny_read: ['~/.mycli']\nproviders:\n  mycli:\n    network: full\n    read: ['~/.mycli']\n    write: ['~/.mycli/state']\n",
+		filepath.Join(home, ".mycli", "config.json"): "config\n",
+		filepath.Join(home, ".mycli", "state", "s"):  "state\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := filepath.Join(home, ".mycli", "config.json")
+
+	out, _, err := runSandbox(t, "show", "--provider", "mycli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"provider:  mycli", "network:   full", filepath.Join(home, ".mycli", "state")} {
+		if !strings.Contains(out, want) {
+			t.Errorf("show --provider lacks %q:\n%s", want, out)
+		}
+	}
+	out, _, err = runSandbox(t, "show", "--provider", "nobody")
+	if err != nil || !strings.Contains(out, "NOT CONFINED") || !strings.Contains(out, `no section for the provider "nobody"`) || strings.Contains(out, "may write") {
+		t.Errorf("show for a provider without a section: %v\n%s", err, out)
+	}
+
+	out, _, err = runSandbox(t, "why", "--provider", "mycli", config)
+	if err != nil || !strings.Contains(out, `read      yes  read "~/.mycli" (`+sandbox.ProjectFile(work)+`, providers.mycli)`) || !strings.Contains(out, "write     no") {
+		t.Errorf("why --provider: %v\n%s", err, out)
+	}
+	out, _, err = runSandbox(t, "why", config)
+	if err != nil || !strings.Contains(out, `read      no   deny_read "~/.mycli"`) {
+		t.Errorf("why for a command: %v\n%s", err, out)
+	}
+	if _, _, err := runSandbox(t, "why", "--provider", "nobody", config); err == nil {
+		t.Error("why for a provider without a section must be an error")
+	}
+
+	if st := sandboxStatus(t); !st.Confined {
+		sandboxtest.Missing(t, st.Reason)
+	}
+	out, code, err := runSandbox(t, "exec", "--provider", "mycli", "--", `cat "$HOME/.mycli/config.json" && echo more >> "$HOME/.mycli/state/s"`)
+	if err != nil || code != 0 || !strings.Contains(out, "config") {
+		t.Errorf("exec --provider: code=%d err=%v\n%s", code, err, out)
+	}
+	out, code, err = runSandbox(t, "exec", "--", `cat "$HOME/.mycli/config.json"`)
+	if err != nil || code == 0 || strings.Contains(out, "config\n") {
+		t.Errorf("exec without --provider read the provider's file: code=%d err=%v\n%s", code, err, out)
+	}
+	out, code, err = runSandbox(t, "exec", "--provider", "mycli", "--", "sh", "-c", `echo x >> "$HOME/.mycli/config.json"`)
+	if err != nil || code == 0 {
+		t.Errorf("exec --provider wrote the provider's settings: code=%d err=%v\n%s", code, err, out)
+	}
+}

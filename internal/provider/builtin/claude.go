@@ -125,13 +125,12 @@ func (c *Claude) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	if err != nil {
 		return provider.RunResult{}, fmt.Errorf("claude: %w: binary 'claude' not found on PATH", provider.ErrTransport)
 	}
-	cmd := exec.CommandContext(ctx, binPath, args...)
-	if opts.Workdir != "" {
-		cmd.Dir = opts.Workdir
+	confined, err := cliCommand(ctx, c.Name(), binPath, args, opts)
+	if err != nil {
+		return provider.RunResult{}, err
 	}
-	if len(opts.Env) > 0 {
-		cmd.Env = append(cmd.Environ(), opts.Env...)
-	}
+	defer confined.Release()
+	cmd := confined.Cmd
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -197,6 +196,7 @@ func (c *Claude) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	stdinErr := <-stdinErrCh
 
 	result := provider.RunResult{
+		Sandbox:        confined.Label(),
 		SessionID:      sessionID,
 		FinalText:      finalText,
 		RawOutput:      rawBuf.Bytes(),

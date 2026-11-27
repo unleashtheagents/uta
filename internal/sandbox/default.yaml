@@ -9,6 +9,7 @@
 # * ? and [..] match inside one path segment and are expanded against the
 # files that exist when a command starts. Placeholders:
 #
+#   {home}            the user's home directory (what ~ stands for)
 #   {workdir}         the directory the command runs in
 #   {tmp}             a private temporary directory (also $TMPDIR)
 #   {cache}           a cache directory only sandboxed commands use
@@ -136,6 +137,88 @@ env:
     npm_config_cache: "{cache}/npm"
     PIP_CACHE_DIR: "{cache}/pip"
     YARN_CACHE_FOLDER: "{cache}/yarn"
+
+# Providers that are a CLI of their own. Such a CLI runs its own tools, so
+# the whole CLI is run in the sandbox: with the rules above, and with what
+# its section adds here. A section gives a CLI back what the rules above
+# take from every command and it cannot work without: its own login, a
+# place for its conversations, the network to its service.
+#
+# What a CLI may write is listed by name, and its settings are not on the
+# list: a CLI reads them later, outside any sandbox, and they can name
+# programs to run (hooks, MCP servers). `systems` names the systems a
+# section was tried on; on any other the CLI runs as before.
+providers:
+  claude:
+    systems: [darwin]
+    network: full
+    read:
+      - "~/.claude"
+      - "~/.claude.json"
+      # Where Claude Code keeps its login on macOS when you log in in a
+      # terminal. With a token in the environment it is not needed.
+      - "~/Library/Keychains"
+    write:
+      - "~/.claude/projects" # conversations; --resume reads them
+      - "~/.claude/sessions"
+      - "~/.claude/session-env"
+      - "~/.claude/shell-snapshots"
+      - "~/.claude/file-history"
+      - "~/.claude/todos"
+      - "~/.claude/debug"
+      - "~/.claude/cache"
+      - "~/.claude/state"
+      - "~/.claude/statsig"
+      - "~/.claude/telemetry"
+      - "~/.claude/paste-cache"
+      - "~/.claude/history.jsonl"
+      - "~/.claude/.credentials.json"
+      - "~/.local/state/claude"
+      - "~/Library/Caches/claude-cli-nodejs"
+      # A login that was renewed has to be stored, or the next start finds
+      # the old one, which no longer works.
+      - "~/Library/Keychains"
+    env:
+      keep: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+      set:
+        # Claude Code keeps the files of a session under /tmp, which a
+        # confined program cannot write.
+        CLAUDE_CODE_TMPDIR: "{tmp}"
+        # It cannot replace its own program from in here, and must not.
+        DISABLE_AUTOUPDATER: "1"
+    seatbelt:
+      - '(allow mach-lookup (global-name "com.apple.SecurityServer"))'
+
+  # The Antigravity CLI. Its login is in the macOS Keychain too.
+  agy:
+    systems: [darwin]
+    network: full
+    read:
+      - "~/.gemini"
+      - "~/.antigravity"
+      - "~/Library/Keychains"
+    write:
+      - "~/.gemini/antigravity-cli/conversations"
+      - "~/.gemini/antigravity-cli/conversation_summaries.db"
+      - "~/.gemini/antigravity-cli/conversation_summaries.db-wal"
+      - "~/.gemini/antigravity-cli/conversation_summaries.db-shm"
+      - "~/.gemini/antigravity-cli/conversation_summaries.db-journal"
+      - "~/.gemini/antigravity-cli/cache"
+      - "~/.gemini/antigravity-cli/history.jsonl"
+      - "~/.gemini/antigravity-cli/log"
+      - "~/.gemini/antigravity-cli/cli.log"
+      - "~/.gemini/antigravity-cli/crashes"
+      - "~/.gemini/antigravity-cli/implicit"
+      - "~/.gemini/antigravity-cli/annotations"
+      - "~/.gemini/antigravity-cli/brain"
+      - "~/.gemini/antigravity-cli/knowledge"
+      - "~/.gemini/antigravity-cli/persistent_terminals"
+      - "~/.gemini/antigravity-cli/jetski_state.pbtxt"
+      - "~/.gemini/antigravity-cli/jetbox_summaries_proto.pb"
+      - "~/.gemini/antigravity-cli/last_check.timestamp"
+      - "~/Library/Keychains"
+    seatbelt:
+      - '(allow mach-lookup (global-name "com.apple.SecurityServer"))'
 
 # Names of files that usually hold secrets. Nothing here hides a file: a
 # model has to read the project, and a test suite may need its .env. uta

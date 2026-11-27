@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -84,19 +85,14 @@ type Config struct {
 	// (this file starts from nothing). Empty means "default".
 	Extends string `yaml:"extends"`
 	Mode    string `yaml:"mode"`
-	Network string `yaml:"network"`
 	// Checks: verify commands and workflow gates run in the sandbox too.
 	Checks *bool `yaml:"checks"`
-	// Write lists the paths a command may write. Everything else is
-	// read-only.
-	Write []string `yaml:"write"`
-	// DenyWrite lists paths that stay read-only inside a writable path.
-	DenyWrite []string `yaml:"deny_write"`
-	// DenyRead lists paths a command cannot see.
-	DenyRead []string `yaml:"deny_read"`
-	// Read lists paths that are readable again inside a hidden path.
-	Read []string  `yaml:"read"`
-	Env  EnvConfig `yaml:"env"`
+	// Access is what a command may touch.
+	Access `yaml:",inline"`
+	// Providers adds to that for a provider that is a CLI of its own, by
+	// the provider's name. The CLI of a provider that has a section here is
+	// run in the sandbox, with the rules for commands and these.
+	Providers map[string]ProviderConfig `yaml:"providers"`
 	// SecretFiles lists names of files that usually hold secrets. They are
 	// not hidden; uta names the ones in the working directory that can be
 	// read. A name that starts with "!" is taken off the list.
@@ -104,6 +100,40 @@ type Config struct {
 	// Diagnose lists known reasons why a sandbox that is installed does not
 	// work on a system, and what to do about each.
 	Diagnose []Diagnosis `yaml:"diagnose"`
+}
+
+// Access is the part of a rules file that says what a program may touch:
+// the network, paths, the environment. A rules file has one for commands,
+// and one for each provider it names.
+type Access struct {
+	Network string `yaml:"network"`
+	// Write lists the paths that may be written. Everything else is
+	// read-only.
+	Write []string `yaml:"write"`
+	// DenyWrite lists paths that stay read-only inside a writable path.
+	DenyWrite []string `yaml:"deny_write"`
+	// DenyRead lists paths that cannot be seen.
+	DenyRead []string `yaml:"deny_read"`
+	// Read lists paths that are readable again inside a hidden path.
+	Read []string  `yaml:"read"`
+	Env  EnvConfig `yaml:"env"`
+	// Seatbelt lists lines that are added to the macOS profile as they are
+	// written, for what a path cannot say: a service of the system a
+	// program has to reach. Placeholders are expanded.
+	Seatbelt []string `yaml:"seatbelt"`
+}
+
+// ProviderConfig is the section of a rules file for one provider.
+type ProviderConfig struct {
+	// Confine says whether the provider's CLI runs in the sandbox. A
+	// provider that has a section is confined unless this says no.
+	Confine *bool `yaml:"confine"`
+	// Systems lists the operating systems (as Go names them: darwin, linux)
+	// the section is for. Empty means all. On another system the provider
+	// is not confined: rules that were never tried on a system are more
+	// likely to lock a CLI out of its own login than to protect anything.
+	Systems []string `yaml:"systems"`
+	Access  `yaml:",inline"`
 }
 
 // Diagnosis is one known reason why commands cannot be confined on a
@@ -138,14 +168,15 @@ type EnvConfig struct {
 // Rules is a validated configuration: the built-in rules with the user's
 // and the project's files layered over them.
 type Rules struct {
-	Mode    Mode
-	Network Network
-	Checks  bool
+	Mode   Mode
+	Checks bool
 
-	Write, DenyWrite, DenyRead, Read []string
+	// access is what a command may touch.
+	access
 
-	EnvDrop, EnvKeep []string
-	EnvSet           map[string]string
+	// Providers holds what the rules add for each provider that is a CLI of
+	// its own.
+	Providers map[string]*ProviderRules
 
 	// SecretFiles are name patterns of files that usually hold secrets.
 	SecretFiles []string
@@ -155,9 +186,104 @@ type Rules struct {
 
 	// Sources lists where the rules came from, for messages.
 	Sources []string
+}
+
+// access is what a set of rules lets a program touch.
+type access struct {
+	Network Network
+
+	Write, DenyWrite, DenyRead, Read []string
+
+	EnvDrop, EnvKeep []string
+	EnvSet           map[string]string
+
+	// Seatbelt holds lines for the macOS profile, as they are written.
+	Seatbelt []string
 
 	// origin remembers for every path entry where it was written last.
 	origin map[string]ruleOrigin
+}
+
+// ProviderRules is what the rules add for one provider.
+type ProviderRules struct {
+	Confine bool
+	Systems []string
+	access
+}
+
+// here reports whether the section is for the system uta runs on.
+func (p *ProviderRules) here() bool {
+	if len(p.Systems) == 0 {
+		return true
+	}
+	for _, system := range p.Systems {
+		if strings.EqualFold(system, runtime.GOOS) {
+			return true
+		}
+	}
+	return false
+}
+
+// forProvider returns the rules for the CLI of a provider: the rules for
+// commands with the provider's section added. When the rules do not confine
+// the provider, rules is nil and why says why not.
+func (r *Rules) forProvider(name string) (rules *Rules, why string) {
+	p := r.Providers[name]
+	switch {
+	case p == nil:
+		return nil, fmt.Sprintf("the rules have no section for the provider %q (providers: in a rules file)", name)
+	case !p.Confine:
+		return nil, fmt.Sprintf("the rules say not to confine the provider %q (confine: false)", name)
+	case !p.here():
+		return nil, fmt.Sprintf("the rules for the provider %q are for %s, and this is %s", name, strings.Join(p.Systems, ", "), runtime.GOOS)
+	}
+	out := *r
+	out.access = r.access.with(&p.access)
+	return &out, ""
+}
+
+// with returns a with what b adds. Where both name the same entry, the one
+// that was written later counts.
+func (a *access) with(b *access) access {
+	out := access{
+		Network:   a.Network,
+		Write:     append([]string(nil), a.Write...),
+		DenyWrite: append([]string(nil), a.DenyWrite...),
+		DenyRead:  append([]string(nil), a.DenyRead...),
+		Read:      append([]string(nil), a.Read...),
+		EnvDrop:   append([]string(nil), a.EnvDrop...),
+		EnvKeep:   append([]string(nil), a.EnvKeep...),
+		Seatbelt:  append([]string(nil), a.Seatbelt...),
+		EnvSet:    map[string]string{},
+		origin:    map[string]ruleOrigin{},
+	}
+	if b.Network != "" {
+		out.Network = b.Network
+	}
+	for _, list := range []struct {
+		to   *[]string
+		from []string
+	}{
+		{&out.Write, b.Write}, {&out.DenyWrite, b.DenyWrite}, {&out.DenyRead, b.DenyRead}, {&out.Read, b.Read},
+		{&out.EnvDrop, b.EnvDrop}, {&out.EnvKeep, b.EnvKeep}, {&out.Seatbelt, b.Seatbelt},
+	} {
+		for _, entry := range list.from {
+			*list.to = appendUnique(*list.to, entry)
+		}
+	}
+	for _, m := range []map[string]string{a.EnvSet, b.EnvSet} {
+		for name, value := range m {
+			out.EnvSet[name] = value
+		}
+	}
+	for _, m := range []map[string]ruleOrigin{a.origin, b.origin} {
+		for key, origin := range m {
+			if have, ok := out.origin[key]; !ok || origin.layer > have.layer {
+				out.origin[key] = origin
+			}
+		}
+	}
+	return out
 }
 
 // ruleOrigin is where a path entry was written: the name of the source, for
@@ -236,8 +362,14 @@ type layer struct {
 	data []byte
 }
 
+// fresh returns rules that say nothing yet, with the settings at their
+// defaults.
+func fresh() *Rules {
+	return &Rules{Mode: ModeAuto, Checks: true, access: access{Network: NetworkLocal}, Providers: map[string]*ProviderRules{}}
+}
+
 func build(layers ...layer) (*Rules, error) {
-	r := &Rules{Mode: ModeAuto, Network: NetworkLocal, Checks: true, EnvSet: map[string]string{}}
+	r := fresh()
 	for i, l := range layers {
 		cfg, err := parse(l.data)
 		if err != nil {
@@ -247,7 +379,7 @@ func build(layers ...layer) (*Rules, error) {
 		case "", "default":
 		case "none":
 			// Start again from nothing; the settings keep their defaults.
-			r = &Rules{Mode: ModeAuto, Network: NetworkLocal, Checks: true, EnvSet: map[string]string{}}
+			r = fresh()
 		default:
 			return nil, fmt.Errorf("%s: extends: %q is not one of default, none", l.name, cfg.Extends)
 		}
@@ -285,61 +417,42 @@ func (r *Rules) apply(cfg *Config, source string, layer int) error {
 	if mode != "" {
 		r.Mode = mode
 	}
-	network, err := parseNetwork(cfg.Network)
-	if err != nil {
-		return err
-	}
-	if network != "" {
-		r.Network = network
-	}
 	if cfg.Checks != nil {
 		r.Checks = *cfg.Checks
 	}
-	if r.origin == nil {
-		r.origin = map[string]ruleOrigin{}
+	// What a file says for a provider is read after what it says for
+	// commands, so on the same path the provider's section decides.
+	if err := r.access.add(&cfg.Access, source, 2*layer); err != nil {
+		return err
 	}
-	for _, list := range []struct {
-		kind ruleKind
-		in   []string
-		out  *[]string
-	}{
-		{kindWrite, cfg.Write, &r.Write},
-		{kindDenyWrite, cfg.DenyWrite, &r.DenyWrite},
-		{kindDenyRead, cfg.DenyRead, &r.DenyRead},
-		{kindRead, cfg.Read, &r.Read},
-	} {
-		name := kindNames[list.kind]
-		for _, entry := range list.in {
-			entry = strings.TrimSpace(entry)
-			if entry == "" {
-				return fmt.Errorf("%s: an entry is empty", name)
-			}
-			if _, err := filepath.Match(entry, ""); err != nil {
-				return fmt.Errorf("%s: %q: %w", name, entry, err)
-			}
-			*list.out = appendUnique(*list.out, entry)
-			// A file that repeats an entry makes it its own: it then decides
-			// over what the files between said about the same path.
-			r.origin[originKey(list.kind, entry)] = ruleOrigin{source: source, layer: layer}
+	names := make([]string, 0, len(cfg.Providers))
+	for name := range cfg.Providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if strings.TrimSpace(name) == "" || name != strings.TrimSpace(name) {
+			return fmt.Errorf("providers: %q is not a provider's name", name)
 		}
-	}
-	for _, list := range []struct {
-		name string
-		in   []string
-		out  *[]string
-	}{
-		{"env.drop", cfg.Env.Drop, &r.EnvDrop},
-		{"env.keep", cfg.Env.Keep, &r.EnvKeep},
-	} {
-		for _, pat := range list.in {
-			pat = strings.TrimSpace(pat)
-			if pat == "" {
-				return fmt.Errorf("%s: a pattern is empty", list.name)
+		pc := cfg.Providers[name]
+		p := r.Providers[name]
+		if p == nil {
+			p = &ProviderRules{Confine: true}
+			r.Providers[name] = p
+		}
+		if pc.Confine != nil {
+			p.Confine = *pc.Confine
+		}
+		if pc.Systems != nil {
+			for _, system := range pc.Systems {
+				if strings.TrimSpace(system) == "" {
+					return fmt.Errorf("providers.%s: systems: a name is empty", name)
+				}
 			}
-			if _, err := path.Match(strings.ToUpper(pat), ""); err != nil {
-				return fmt.Errorf("%s: %q: %w", list.name, pat, err)
-			}
-			*list.out = appendUnique(*list.out, pat)
+			p.Systems = pc.Systems
+		}
+		if err := p.access.add(&pc.Access, source+", providers."+name, 2*layer+1); err != nil {
+			return fmt.Errorf("providers.%s: %w", name, err)
 		}
 	}
 	for _, pat := range cfg.SecretFiles {
@@ -369,6 +482,69 @@ func (r *Rules) apply(cfg *Config, source string, layer int) error {
 		}
 		r.Diagnose = append(r.Diagnose, d)
 	}
+	return nil
+}
+
+// add adds what one rules file says about access. source names where it is
+// said, and layer is the place of that in the order things are read in.
+func (a *access) add(cfg *Access, source string, layer int) error {
+	network, err := parseNetwork(cfg.Network)
+	if err != nil {
+		return err
+	}
+	if network != "" {
+		a.Network = network
+	}
+	if a.origin == nil {
+		a.origin = map[string]ruleOrigin{}
+	}
+	if a.EnvSet == nil {
+		a.EnvSet = map[string]string{}
+	}
+	for _, list := range []struct {
+		kind ruleKind
+		in   []string
+		out  *[]string
+	}{
+		{kindWrite, cfg.Write, &a.Write},
+		{kindDenyWrite, cfg.DenyWrite, &a.DenyWrite},
+		{kindDenyRead, cfg.DenyRead, &a.DenyRead},
+		{kindRead, cfg.Read, &a.Read},
+	} {
+		name := kindNames[list.kind]
+		for _, entry := range list.in {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				return fmt.Errorf("%s: an entry is empty", name)
+			}
+			if _, err := filepath.Match(entry, ""); err != nil {
+				return fmt.Errorf("%s: %q: %w", name, entry, err)
+			}
+			*list.out = appendUnique(*list.out, entry)
+			// A file that repeats an entry makes it its own: it then decides
+			// over what the files between said about the same path.
+			a.origin[originKey(list.kind, entry)] = ruleOrigin{source: source, layer: layer}
+		}
+	}
+	for _, list := range []struct {
+		name string
+		in   []string
+		out  *[]string
+	}{
+		{"env.drop", cfg.Env.Drop, &a.EnvDrop},
+		{"env.keep", cfg.Env.Keep, &a.EnvKeep},
+	} {
+		for _, pat := range list.in {
+			pat = strings.TrimSpace(pat)
+			if pat == "" {
+				return fmt.Errorf("%s: a pattern is empty", list.name)
+			}
+			if _, err := path.Match(strings.ToUpper(pat), ""); err != nil {
+				return fmt.Errorf("%s: %q: %w", list.name, pat, err)
+			}
+			*list.out = appendUnique(*list.out, pat)
+		}
+	}
 	names := make([]string, 0, len(cfg.Env.Set))
 	for name := range cfg.Env.Set {
 		names = append(names, name)
@@ -378,7 +554,50 @@ func (r *Rules) apply(cfg *Config, source string, layer int) error {
 		if name == "" || strings.ContainsAny(name, "= \t\n\x00") {
 			return fmt.Errorf("env.set: %q is not a variable name", name)
 		}
-		r.EnvSet[name] = cfg.Env.Set[name]
+		a.EnvSet[name] = cfg.Env.Set[name]
+	}
+	for _, line := range cfg.Seatbelt {
+		line = strings.TrimSpace(line)
+		if err := checkSeatbelt(line); err != nil {
+			return fmt.Errorf("seatbelt: %q: %w", line, err)
+		}
+		a.Seatbelt = appendUnique(a.Seatbelt, line)
+	}
+	return nil
+}
+
+// checkSeatbelt reports whether line can be a line of a Seatbelt profile:
+// one expression in parentheses that are closed again. A line that is not
+// would make the whole profile invalid, and then no command could start.
+func checkSeatbelt(line string) error {
+	if !strings.HasPrefix(line, "(") {
+		return errors.New("a line of a profile starts with (")
+	}
+	depth, inString := 0, false
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; {
+		case inString && c == '\\':
+			i++
+		case c == '"':
+			inString = !inString
+		case inString:
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+			if depth == 0 && i != len(line)-1 {
+				return errors.New("more than one expression; write one line for each")
+			}
+			if depth < 0 {
+				return errors.New("a ) without its (")
+			}
+		}
+	}
+	if inString {
+		return errors.New("a string is not closed")
+	}
+	if depth != 0 {
+		return errors.New("a ( is not closed")
 	}
 	return nil
 }
@@ -434,6 +653,17 @@ version: 1
 # secret_files:
 #   - "*.token"
 #   - "!*.pem"
+
+# A provider that is a CLI of its own (docs/sandbox.md). uta has sections
+# for claude and agy on macOS; a section here adds to them or starts one.
+# providers:
+#   claude:
+#     confine: false              # run this CLI as before the sandbox
+#   mycli:
+#     network: full
+#     read: ["~/.mycli"]
+#     write: ["~/.mycli/sessions"]
+#     env: {keep: ["MYCLI_API_KEY"]}
 
 # env:
 #   keep: ["MY_TEST_TOKEN"]     # passed on although its name looks like a secret

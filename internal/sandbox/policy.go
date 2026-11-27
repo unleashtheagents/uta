@@ -68,6 +68,8 @@ type Policy struct {
 	Cache   string
 	// Env is the environment of a command, as KEY=value.
 	Env []string
+	// Seatbelt holds lines the rules add to the macOS profile.
+	Seatbelt []string
 
 	rules []pathRule
 }
@@ -80,6 +82,7 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 
 	gitDir, gitCommon := gitDirs(sc.Workdir)
 	vars := map[string]string{
+		"home":           canon(sc.UserHome),
 		"workdir":        sc.Workdir,
 		"tmp":            p.Tmp,
 		"cache":          p.Cache,
@@ -120,6 +123,11 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 	}
 	add(kindDenyRead, "{uta_home}")
 
+	for _, line := range r.Seatbelt {
+		if line, ok := expandPlaceholders(line, vars); ok {
+			p.Seatbelt = append(p.Seatbelt, line)
+		}
+	}
 	p.Env = r.environ(base, vars, p.Tmp)
 	return p
 }

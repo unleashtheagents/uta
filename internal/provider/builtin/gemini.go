@@ -124,19 +124,17 @@ func (g *Gemini) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	if err != nil {
 		return provider.RunResult{}, fmt.Errorf("gemini: %w: binary 'gemini' not found on PATH", provider.ErrTransport)
 	}
-	cmd := exec.CommandContext(ctx, binPath, args...)
-	if opts.Workdir != "" {
-		cmd.Dir = opts.Workdir
-	}
 	// Gemini's workspace-trust dialog blocks indefinitely in headless mode
 	// without a TTY. Setting GEMINI_CLI_TRUST_WORKSPACE=true is the
 	// supported way to bypass it. We make it the default here so callers
 	// don't have to export it externally; opts.Env can still override
 	// because exec.Cmd honors the last occurrence of a key.
-	cmd.Env = append(cmd.Environ(), "GEMINI_CLI_TRUST_WORKSPACE=true")
-	if len(opts.Env) > 0 {
-		cmd.Env = append(cmd.Env, opts.Env...)
+	confined, err := cliCommand(ctx, g.Name(), binPath, args, opts, "GEMINI_CLI_TRUST_WORKSPACE=true")
+	if err != nil {
+		return provider.RunResult{}, err
 	}
+	defer confined.Release()
+	cmd := confined.Cmd
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -198,6 +196,7 @@ func (g *Gemini) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	tokensOut := estimateTokens(finalAnswer)
 	inRate, outRate := geminiPriceFromEnv()
 	result := provider.RunResult{
+		Sandbox:        confined.Label(),
 		SessionID:      sessionID,
 		FinalText:      finalAnswer,
 		RawOutput:      rawBuf.Bytes(),

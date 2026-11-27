@@ -854,10 +854,15 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 		}
 	}
 
-	s.emit(sessionID, subtaskID, trajectory.SubtaskCompleted, map[string]any{
+	completed := map[string]any{
 		"spec_id": spec.ID, "chars": len(result.FinalText), "provider_session_id": result.SessionID,
 		"tokens_in": result.TokensIn, "tokens_out": result.TokensOut, "usd_cents": result.ApproxUSDCents,
-	})
+	}
+	if result.Sandbox != "" {
+		// How the provider's CLI ran, for the record (docs/sandbox.md).
+		completed["sandbox"] = result.Sandbox
+	}
+	s.emit(sessionID, subtaskID, trajectory.SubtaskCompleted, completed)
 	s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
 		ID:                subtaskID,
 		ProviderSessionID: result.SessionID,

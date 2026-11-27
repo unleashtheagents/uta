@@ -113,14 +113,12 @@ func (a *Agy) runHeadless(ctx context.Context, prompt, resumeID string, opts pro
 	if err != nil {
 		return provider.RunResult{}, fmt.Errorf("agy: %w: binary 'agy' not found on PATH", provider.ErrTransport)
 	}
-	cmd := exec.CommandContext(ctx, binPath, args...)
-	if opts.Workdir != "" {
-		cmd.Dir = opts.Workdir
+	confined, err := cliCommand(ctx, a.Name(), binPath, args, opts, "AGY_TRUST_WORKSPACE=true", "GEMINI_CLI_TRUST_WORKSPACE=true")
+	if err != nil {
+		return provider.RunResult{}, err
 	}
-	cmd.Env = append(cmd.Environ(), "AGY_TRUST_WORKSPACE=true", "GEMINI_CLI_TRUST_WORKSPACE=true")
-	if len(opts.Env) > 0 {
-		cmd.Env = append(cmd.Env, opts.Env...)
-	}
+	defer confined.Release()
+	cmd := confined.Cmd
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -157,6 +155,7 @@ func (a *Agy) runHeadless(ctx context.Context, prompt, resumeID string, opts pro
 	}
 	inRate, outRate := agyPriceFromEnv()
 	result := provider.RunResult{
+		Sandbox:        confined.Label(),
 		SessionID:      res.SessionID,
 		FinalText:      finalAnswer,
 		RawOutput:      rawBuf.Bytes(),

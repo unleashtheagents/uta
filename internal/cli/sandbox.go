@@ -44,15 +44,16 @@ file read later decides, and within one file a deny.
 Turn it off for one invocation with --sandbox off (or UTA_SANDBOX=off);
 --sandbox require refuses to run a command that cannot be confined.
 
-A provider that is a CLI of its own (claude, gemini, agy) executes its own
-tools and is not covered: use that CLI's own sandbox.`,
+A provider that is a CLI of its own runs its own tools, so the whole CLI is
+run in the sandbox where the rules have a section for it (claude and agy on
+macOS). --provider shows, explains and tries what applies to one.`,
 	}
 	cmd.AddCommand(newSandboxShowCmd(), newSandboxWhyCmd(), newSandboxExecCmd(), newSandboxInitCmd())
 	return cmd
 }
 
 func newSandboxShowCmd() *cobra.Command {
-	var workdir string
+	var workdir, providerName string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "show",
@@ -64,7 +65,7 @@ func newSandboxShowCmd() *cobra.Command {
 				return err
 			}
 			defer app.Close()
-			st, err := app.Sandbox.Status(workdir, nil)
+			st, err := app.Sandbox.StatusFor(providerName, workdir, nil)
 			if err != nil {
 				return err
 			}
@@ -73,6 +74,18 @@ func newSandboxShowCmd() *cobra.Command {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
 				return enc.Encode(st)
+			}
+			if providerName != "" {
+				fmt.Fprintf(out, "provider:  %s (its CLI, and what the CLI starts)\n", providerName)
+				if st.NoRules {
+					if st.Mode == sandbox.ModeRequire {
+						fmt.Fprintf(out, "sandbox:   REQUIRED BUT NOT AVAILABLE — the provider is refused: %s\n", st.Reason)
+					} else {
+						fmt.Fprintf(out, "sandbox:   NOT CONFINED — %s\n           (the CLI runs as it did before the sandbox existed)\n", st.Reason)
+					}
+					fmt.Fprintf(out, "mode:      %s\n", st.Mode)
+					return nil
+				}
 			}
 			switch {
 			case st.Mode == sandbox.ModeOff:
@@ -129,12 +142,13 @@ func newSandboxShowCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&workdir, "workdir", "", "directory to show the rules for (default: the current directory)")
+	cmd.Flags().StringVar(&providerName, "provider", "", "show what applies to this provider's CLI instead of to a command")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print as JSON")
 	return cmd
 }
 
 func newSandboxWhyCmd() *cobra.Command {
-	var workdir string
+	var workdir, providerName string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "why <path>...",
@@ -157,7 +171,7 @@ before writing a rule, to see what already covers a path.`,
 				return err
 			}
 			defer app.Close()
-			list, err := app.Sandbox.Explain(workdir, nil, args...)
+			list, err := app.Sandbox.ExplainFor(providerName, workdir, nil, args...)
 			if err != nil {
 				return err
 			}
@@ -186,6 +200,7 @@ before writing a rule, to see what already covers a path.`,
 		},
 	}
 	cmd.Flags().StringVar(&workdir, "workdir", "", "directory whose rules apply (default: the current directory)")
+	cmd.Flags().StringVar(&providerName, "provider", "", "answer for this provider's CLI instead of for a command")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print as JSON")
 	return cmd
 }
@@ -216,7 +231,7 @@ func networkText(n sandbox.Network) string {
 }
 
 func newSandboxExecCmd() *cobra.Command {
-	var workdir string
+	var workdir, providerName string
 	cmd := &cobra.Command{
 		Use:   "exec [flags] -- <command> [args...]",
 		Short: "run a command the way an agent's command would run",
@@ -236,9 +251,14 @@ says so, with the file and the rule where the output names one.`,
 			}
 			defer app.Close()
 			var c *sandbox.Command
-			if len(args) == 1 {
+			switch {
+			case providerName != "" && len(args) == 1:
+				c, err = app.Sandbox.Provider(cmd.Context(), providerName, workdir, nil, "/bin/sh", "-c", args[0])
+			case providerName != "":
+				c, err = app.Sandbox.Provider(cmd.Context(), providerName, workdir, nil, args...)
+			case len(args) == 1:
 				c, err = app.Sandbox.Shell(cmd.Context(), workdir, nil, args[0])
-			} else {
+			default:
 				c, err = app.Sandbox.Command(cmd.Context(), workdir, nil, args...)
 			}
 			if err != nil {
@@ -265,6 +285,7 @@ says so, with the file and the rule where the output names one.`,
 		},
 	}
 	cmd.Flags().StringVar(&workdir, "workdir", "", "directory to run in (default: the current directory)")
+	cmd.Flags().StringVar(&providerName, "provider", "", "run the command the way this provider's CLI is run")
 	return cmd
 }
 

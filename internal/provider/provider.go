@@ -128,6 +128,11 @@ type RunResult struct {
 	TokensIn       int64
 	TokensOut      int64
 	ApproxUSDCents int64
+	// Sandbox says how a provider that is a CLI of its own ran: the name of
+	// what confined it ("seatbelt", "bwrap"), "unconfined" when the sandbox
+	// is on but did not confine it, and "" when the sandbox is off or the
+	// provider is not a CLI.
+	Sandbox string
 }
 
 // Event is one normalized event drained from a running provider. Providers
