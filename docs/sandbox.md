@@ -178,16 +178,87 @@ change during a run has no effect on it.
 
 ## Where it works
 
-| System | Mechanism | Notes |
+| System | Mechanism | As installed |
 |---|---|---|
-| macOS | Seatbelt (`/usr/bin/sandbox-exec`) | built in |
-| Linux | bubblewrap (`bwrap`) | install the `bubblewrap` package; needs unprivileged user namespaces |
+| macOS 15, 26 | Seatbelt (`/usr/bin/sandbox-exec`) | works |
+| Ubuntu 22.04, 26.04 | bubblewrap (`bwrap`) | works once the `bubblewrap` package is installed |
+| Ubuntu 24.04 | bubblewrap | needs one of the fixes below |
+| a container | bubblewrap | needs to be started with three options, see below |
 | Windows | none yet | commands run unconfined |
 
-Where there is no working mechanism (Windows, Linux without bubblewrap, most
-containers, uta itself started inside another sandbox), `auto` runs commands
-unconfined and says so once per run. The environment is still filtered and
-the file tools still follow the rules. `require` refuses instead.
+These rows are not from reading documentation. The workflow
+`.github/workflows/sandbox.yml` runs the sandbox on each of these systems,
+and a test that finds no working sandbox fails there instead of being
+skipped. Other Linux systems work where a normal user may create user
+namespaces; `uta sandbox show` tells you in a second.
+
+Where there is no working mechanism, `auto` runs commands unconfined and
+says so once per run. The environment is still filtered and the file tools
+still follow the rules. `require` refuses instead.
+
+### When it cannot confine
+
+`uta sandbox show` names the cause when it knows it, and prints what to do:
+
+```
+$ uta sandbox show
+sandbox:   NOT CONFINED — bwrap cannot confine a command here (bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted)
+           (file tools still follow the rules; the environment is still filtered)
+why:       AppArmor on this system keeps a program from using user namespaces unless a profile allows it (Ubuntu 23.10 and later), and bubblewrap needs them.
+to fix:    Allow it for uta, once:
+             printf '%s\n' 'abi <abi/4.0>,' … | sudo tee /etc/apparmor.d/uta
+             sudo apparmor_parser -r /etc/apparmor.d/uta
+```
+
+The causes it knows are a list in the built-in rules (`diagnose:`), and a
+rules file of your own can add to it, for a kernel setting particular to
+your machines.
+
+**Ubuntu 24.04.** AppArmor gives a program a user namespace but no rights
+inside it unless a profile says otherwise. Ubuntu 22.04 does not have the
+restriction, and on 26.04 bubblewrap is allowed as installed. On 24.04
+there are two ways:
+
+1. A profile for uta, which is what `uta sandbox show` prints, with the
+   path of your binary filled in:
+
+   ```
+   # /etc/apparmor.d/uta
+   abi <abi/4.0>,
+   include <tunables/global>
+   profile uta /usr/local/bin/uta flags=(unconfined) {
+     userns,
+     include if exists <local/uta>
+   }
+   ```
+
+   then `sudo apparmor_parser -r /etc/apparmor.d/uta`. It allows user
+   namespaces for uta and for what uta starts, and for nothing else. The
+   profile names the binary by its path: where the path contains a version
+   number, as under Homebrew, write `*` in its place, or the profile stops
+   matching after an upgrade and uta says again that it cannot confine.
+2. `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` switches
+   the restriction off for every program on the machine. It works, and it
+   gives up something Ubuntu turned on deliberately.
+
+**Containers.** Docker's defaults keep a program from creating namespaces
+(seccomp), from mounting (AppArmor) and from mounting `/proc` (its masked
+paths), and bubblewrap does all three. A container is a boundary of its
+own; to confine commands inside it as well, start it with
+
+```
+docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined …
+```
+
+These three are enough; `--privileged` is not needed. Where the machine that
+runs the container is Ubuntu 24.04, its AppArmor is what is left: load the
+profile above on that machine and start the container with
+`--security-opt apparmor=uta` in place of `apparmor=unconfined`. A profile on
+the machine does not attach by path to a program inside a container.
+
+**uta started inside another sandbox** (an editor's, another agent's): macOS
+does not let a sandboxed program start a second one. Start uta outside, or
+rely on that sandbox and pass `--sandbox off`.
 
 Differences worth knowing:
 
