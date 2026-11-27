@@ -205,7 +205,13 @@ func TestRunCommandWithTheSandboxOff(t *testing.T) {
 	work, outside := realDir(t), realDir(t)
 	useSandbox(t, sandbox.Options{Mode: sandbox.ModeOff})
 	target := filepath.Join(outside, "written")
-	o := executeNebiusTool(context.Background(), toolCall("run_command", map[string]any{"command": "echo x > " + target}), provider.RunOptions{Workdir: work})
+	// Named from the working directory, with forward slashes: sh on Windows
+	// takes the backslashes of a Windows path for its own.
+	fromWork, err := filepath.Rel(work, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := executeNebiusTool(context.Background(), toolCall("run_command", map[string]any{"command": "echo x > " + filepath.ToSlash(fromWork)}), provider.RunOptions{Workdir: work})
 	if o.IsErr || o.Sandbox != "" {
 		t.Errorf("%q (error=%v, recorded as %q)", o.Output, o.IsErr, o.Sandbox)
 	}
