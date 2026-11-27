@@ -70,8 +70,9 @@ ask another application to act for it (`open`, Apple events, `launchctl`).
 
 The model is told. The description of `run_command` says that commands are
 confined and how, and a command that fails with a permission or network
-error gets a note saying the sandbox may be the cause. Without that, a model
-spends its turns trying to get around an error it cannot explain.
+error gets a note saying the sandbox may be the cause, with the file and
+the rule where the output names one. Without that, a model spends its turns
+trying to get around an error it cannot explain.
 
 ## Try a command
 
@@ -83,7 +84,52 @@ uta sandbox exec -- 'npm ci && npm test'
 runs a command exactly the way an agent's command would run, and exits with
 its exit code. Use it when a verify command passes in your shell and fails
 under uta: you see which file it could not write or which variable it
-misses.
+misses. A failure the sandbox may have caused is followed by the note an
+agent gets, which names the file and the rule.
+
+## Why was that refused?
+
+`uta sandbox why` says for any path whether a command may read and write
+it, and names the rule that decides and the file the rule is written in:
+
+```
+$ uta sandbox why .git/hooks/pre-commit ~/.ssh/id_ed25519 /tmp/build.log
+/Users/me/project/.git/hooks/pre-commit
+  asked as  .git/hooks/pre-commit
+  read      yes  no rule hides it
+  write     no   deny_write "{git_common_dir}/hooks" (built-in rules)
+
+/Users/me/.ssh/id_ed25519
+  read      no   deny_read "~/.ssh" (built-in rules)
+  write     no   hidden by deny_read "~/.ssh" (built-in rules)
+
+/private/tmp/build.log
+  asked as  /tmp/build.log
+  read      yes  no rule hides it
+  write     no   no rule allows writing here
+```
+
+The first line of each answer is the path with its symbolic links resolved,
+which is what the rules are applied to. A rule's source is `built-in rules`,
+the rules file it is in, or `always, not from a rules file` for the three
+things no file can change.
+
+A model gets the same answer without asking. When a confined command fails
+and its output names a file the rules protect, the note uta adds to the
+output names the file and the rule:
+
+```
+sh: .git/hooks/pre-commit: Operation not permitted
+
+[uta sandbox] This command ran in a sandbox: … /Users/me/project/.git/hooks/pre-commit
+can be read but not written: deny_write "{git_common_dir}/hooks" (built-in rules). …
+```
+
+A hidden file is named wherever the output mentions it, because a hidden
+file often fails with "No such file" and nothing that looks like a refusal.
+A file that cannot be written is named only when its line reports a refusal:
+most files cannot be written, and most mentions of them are about something
+else.
 
 ## Rules
 

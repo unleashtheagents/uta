@@ -124,6 +124,7 @@ uta permissions init                                  # starter .uta/permissions
 uta permissions allow 'run_command(go test *)'        # or answer [a]lways at the prompt
 uta sandbox show                                      # what an agent's command can write, read and reach here, tested
 uta sandbox exec -- go test ./...                     # run a command the way an agent's would run
+uta sandbox why .git/hooks/pre-commit                 # may a command read or write this path, and which rule decides
 uta undo --diff                                       # what the last run changed; uta undo restores it
 uta workspaces                                        # isolated workspaces left on disk by failed subtasks; uta workspaces clean
 uta nebius see shot.png "what is broken in this UI?"  # Nemotron Super-VL reads the image

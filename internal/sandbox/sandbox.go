@@ -34,6 +34,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // MainWorkdirEnv names the variable the engine sets for a subtask that runs
@@ -460,28 +461,146 @@ func limits(n Network) string {
 	return "they can write only where the operator allows (normally the working directory and $TMPDIR), files that hold credentials are hidden, and " + net
 }
 
-// denialMarkers are what a command prints when the sandbox stopped it.
-var denialMarkers = []string{
-	"operation not permitted", "read-only file system", "permission denied",
-	"could not resolve host", "name resolution", "no such host",
-	"network is unreachable", "eperm", "eacces",
+// Explain says what the rules decide about each target for a command in
+// workdir, and which rule decides. It answers for the rules as they are,
+// also when the sandbox is off.
+func (s *Sandbox) Explain(workdir string, env []string, targets ...string) ([]Explanation, error) {
+	if s == nil {
+		return nil, errors.New("sandbox: there are no rules to explain")
+	}
+	rules, err := s.rulesFor(workdir, env)
+	if err != nil {
+		return nil, err
+	}
+	pol, err := s.policy(rules, workdir, env, true)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Explanation, 0, len(targets))
+	for _, target := range targets {
+		out = append(out, pol.Explain(target))
+	}
+	return out, nil
+}
+
+// fileDenials are what a command prints when it was kept from a file, and
+// otherDenials what it prints when it was kept from the network.
+var (
+	fileDenials = []string{
+		"operation not permitted", "read-only file system", "permission denied", "eperm", "eacces", "erofs",
+	}
+	otherDenials = []string{
+		"could not resolve host", "name resolution", "no such host", "network is unreachable",
+	}
+)
+
+func containsAny(s string, subs []string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // Hint returns a note to add to the output of a confined command that
 // failed in a way the sandbox may have caused, and "" otherwise. A model
 // that is not told will try to work around the sandbox instead of the task.
+//
+// Where the output names a file the rules protect, the note names the file
+// and the rule: "the sandbox may be the cause" leaves a model guessing
+// which of its steps to change.
 func (c *Command) Hint(output string) string {
 	if c == nil || c.Confined == "" || c.policy == nil {
 		return ""
 	}
+	blamed := c.policy.blame(output)
 	lower := strings.ToLower(output)
-	for _, m := range denialMarkers {
-		if strings.Contains(lower, m) {
-			return "[uta sandbox] This command ran in a sandbox: " + limits(c.policy.Network) +
-				" If the error above comes from that, do not try to get around it: work inside the working directory, or say which access the task needs."
+	if len(blamed) == 0 && !containsAny(lower, fileDenials) && !containsAny(lower, otherDenials) {
+		return ""
+	}
+	note := "[uta sandbox] This command ran in a sandbox: " + limits(c.policy.Network)
+	for _, b := range blamed {
+		note += " " + b
+	}
+	return note + " If the error above comes from that, do not try to get around it: work inside the working directory, or say which access the task needs."
+}
+
+// blameLimits bound the work blame does on the output of one command.
+const (
+	blameLines    = 200
+	blameWords    = 600
+	blameFindings = 3
+)
+
+// blame looks in the output of a failed command for files the rules
+// protect, and returns a sentence for each: which file and which rule. A
+// hidden file is named wherever it appears; a file that cannot be written
+// only when its line reports a refusal, because most files cannot be
+// written and most mentions of them have nothing to do with that.
+func (p *Policy) blame(output string) []string {
+	lines := strings.Split(output, "\n")
+	if len(lines) > blameLines {
+		lines = lines[len(lines)-blameLines:]
+	}
+	var found []string
+	words := map[string]bool{}
+	paths := map[string]bool{}
+	// The end of the output first: that is where the error is.
+	for i := len(lines) - 1; i >= 0 && len(found) < blameFindings; i-- {
+		lower := strings.ToLower(lines[i])
+		refused := containsAny(lower, fileDenials)
+		// bubblewrap keeps .uta from being created by holding the name, so
+		// there the refusal reads "File exists".
+		held := refused || strings.Contains(lower, "file exists")
+		for n, word := range strings.FieldsFunc(lines[i], notInAPath) {
+			// "/bin/sh: file: Operation not permitted": the line starts with
+			// the program that reports, which is not the file it reports.
+			reporter := n == 0 && strings.HasSuffix(word, ":")
+			word = strings.TrimRight(word, ":.")
+			if word == "" || len(word) > 1024 || words[word] {
+				continue
+			}
+			if reporter && isProgram(p.Resolve(word)) {
+				continue
+			}
+			if len(words) >= blameWords || len(found) >= blameFindings {
+				return found
+			}
+			words[word] = true
+			e := p.Explain(word)
+			if paths[e.Resolved] {
+				continue
+			}
+			var sentence string
+			switch {
+			case !e.Read.Allowed:
+				sentence = fmt.Sprintf("The rules hide %s: %s.", e.Resolved, e.Read.Rule)
+			case !e.Write.Allowed && held && e.Write.Rule != nil:
+				sentence = fmt.Sprintf("%s can be read but not written: %s.", e.Resolved, e.Write.Rule)
+			case !e.Write.Allowed && refused && strings.ContainsRune(word, filepath.Separator):
+				sentence = fmt.Sprintf("%s can be read but not written: no rule allows writing there.", e.Resolved)
+			default:
+				continue
+			}
+			paths[e.Resolved] = true
+			found = append(found, sentence)
 		}
 	}
-	return ""
+	return found
+}
+
+// isProgram reports whether path is a file that can be executed.
+func isProgram(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0
+}
+
+// notInAPath reports whether r separates the words of an error message: a
+// space, a quote, a bracket. A colon does not: it ends a path in
+// "sh: /etc/x: Operation not permitted" and is cut off afterwards.
+func notInAPath(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune("'\"`‘’“”()[]<>{},;=", r) || r == 0
 }
 
 // Status describes the sandbox for one working directory, for people.

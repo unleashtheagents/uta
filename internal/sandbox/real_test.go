@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/unleashtheagents/uta/internal/sandbox/sandboxtest"
 	"net"
 	"os"
 	"os/exec"
@@ -19,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/unleashtheagents/uta/internal/sandbox/sandboxtest"
 )
 
 type realEnv struct {
@@ -427,5 +428,79 @@ func TestRealRequireRefusesWhenTheSandboxDoesNotWork(t *testing.T) {
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		t.Errorf("the command was run: %v", err)
+	}
+}
+
+// hint runs script confined and returns the note the command gets when it
+// fails, with what it printed.
+func (e *realEnv) hint(script string) (hint, out string) {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c, err := e.sb.Shell(ctx, e.work, nil, script)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer c.Release()
+	data, runErr := c.CombinedOutput()
+	if runErr == nil {
+		e.t.Fatalf("%q did not fail: %s", script, data)
+	}
+	return c.Hint(string(data)), strings.TrimSpace(string(data))
+}
+
+// What a refused command prints differs between the systems (and between
+// the shells and tools on them). The hint has to find the file in the real
+// wording, not in the one a unit test made up.
+func TestRealHintNamesTheFileAndTheRule(t *testing.T) {
+	e := newReal(t, Options{}, "a.txt", ".git/hooks/pre-commit", ".git/config", ".git/HEAD", "migrations/001.sql")
+	e.rules("deny_write: [migrations]\ndeny_read: [secrets]\n")
+	if err := os.MkdirAll(filepath.Join(e.work, "secrets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.work, "secrets", "key"), []byte("k\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := tree(t, "keep.txt")
+
+	for name, c := range map[string]struct {
+		script string
+		want   []string
+	}{
+		"a git hook": {
+			`echo x > .git/hooks/pre-commit`,
+			[]string{filepath.Join(e.work, ".git", "hooks", "pre-commit") + " can be read but not written", `deny_write "{git_common_dir}/hooks" (built-in rules)`},
+		},
+		"a path the project protects": {
+			`touch migrations/002.sql`,
+			[]string{filepath.Join(e.work, "migrations", "002.sql") + " can be read but not written", `deny_write "migrations"`},
+		},
+		"uta's own directory": {
+			`echo x > .uta/permissions.yaml`,
+			[]string{filepath.Join(e.work, ".uta", "permissions.yaml") + " can be read but not written", Always},
+		},
+		"a file outside": {
+			`touch ` + filepath.Join(outside, "new.txt"),
+			[]string{filepath.Join(outside, "new.txt") + " can be read but not written: no rule allows writing there"},
+		},
+		"a hidden file in the project": {
+			`cat secrets/key`,
+			[]string{"The rules hide " + filepath.Join(e.work, "secrets", "key"), `deny_read "secrets"`},
+		},
+		"a hidden file of the user": {
+			`cat ` + filepath.Join(e.home, ".ssh", "id_test"),
+			[]string{"The rules hide " + filepath.Join(e.home, ".ssh", "id_test"), `deny_read "~/.ssh" (built-in rules)`},
+		},
+	} {
+		hint, out := e.hint(c.script)
+		for _, w := range c.want {
+			if !strings.Contains(hint, w) {
+				t.Errorf("%s: the hint lacks %q\n  the command printed: %s\n  the hint: %s", name, w, out, hint)
+			}
+		}
+		// One refusal, one file: the shell that reports it is not a finding.
+		if n := strings.Count(hint, "The rules hide") + strings.Count(hint, "can be read but not written"); n != 1 {
+			t.Errorf("%s: %d files named, want 1\n  the command printed: %s\n  the hint: %s", name, n, out, hint)
+		}
 	}
 }

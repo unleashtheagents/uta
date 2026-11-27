@@ -148,6 +148,21 @@ type Rules struct {
 
 	// Sources lists where the rules came from, for messages.
 	Sources []string
+
+	// origin remembers for every path entry which source added it first.
+	origin map[string]string
+}
+
+// kindNames are the kinds of path rules as a rules file spells them.
+var kindNames = map[ruleKind]string{
+	kindWrite: "write", kindDenyWrite: "deny_write", kindDenyRead: "deny_read", kindRead: "read",
+}
+
+func originKey(kind ruleKind, entry string) string { return kindNames[kind] + "\x00" + entry }
+
+// sourceOf returns where a path entry was written.
+func (r *Rules) sourceOf(kind ruleKind, entry string) string {
+	return r.origin[originKey(kind, entry)]
 }
 
 // DefaultRules returns the built-in rules.
@@ -221,7 +236,7 @@ func build(layers ...layer) (*Rules, error) {
 		default:
 			return nil, fmt.Errorf("%s: extends: %q is not one of default, none", l.name, cfg.Extends)
 		}
-		if err := r.apply(cfg); err != nil {
+		if err := r.apply(cfg, l.name); err != nil {
 			return nil, fmt.Errorf("%s: %w", l.name, err)
 		}
 		r.Sources = append(r.Sources, l.name)
@@ -245,7 +260,8 @@ func parse(data []byte) (*Config, error) {
 	return &cfg, nil
 }
 
-func (r *Rules) apply(cfg *Config) error {
+// apply adds one rules file to r. source names the file, for messages.
+func (r *Rules) apply(cfg *Config, source string) error {
 	mode, err := ParseMode(cfg.Mode)
 	if err != nil {
 		return err
@@ -263,25 +279,32 @@ func (r *Rules) apply(cfg *Config) error {
 	if cfg.Checks != nil {
 		r.Checks = *cfg.Checks
 	}
+	if r.origin == nil {
+		r.origin = map[string]string{}
+	}
 	for _, list := range []struct {
-		name string
+		kind ruleKind
 		in   []string
 		out  *[]string
 	}{
-		{"write", cfg.Write, &r.Write},
-		{"deny_write", cfg.DenyWrite, &r.DenyWrite},
-		{"deny_read", cfg.DenyRead, &r.DenyRead},
-		{"read", cfg.Read, &r.Read},
+		{kindWrite, cfg.Write, &r.Write},
+		{kindDenyWrite, cfg.DenyWrite, &r.DenyWrite},
+		{kindDenyRead, cfg.DenyRead, &r.DenyRead},
+		{kindRead, cfg.Read, &r.Read},
 	} {
+		name := kindNames[list.kind]
 		for _, entry := range list.in {
 			entry = strings.TrimSpace(entry)
 			if entry == "" {
-				return fmt.Errorf("%s: an entry is empty", list.name)
+				return fmt.Errorf("%s: an entry is empty", name)
 			}
 			if _, err := filepath.Match(entry, ""); err != nil {
-				return fmt.Errorf("%s: %q: %w", list.name, entry, err)
+				return fmt.Errorf("%s: %q: %w", name, entry, err)
 			}
 			*list.out = appendUnique(*list.out, entry)
+			if key := originKey(list.kind, entry); r.origin[key] == "" {
+				r.origin[key] = source
+			}
 		}
 	}
 	for _, list := range []struct {

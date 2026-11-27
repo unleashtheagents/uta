@@ -5,13 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/unleashtheagents/uta/internal/sandbox/sandboxtest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/unleashtheagents/uta/internal/sandbox"
+	"github.com/unleashtheagents/uta/internal/sandbox/sandboxtest"
 )
 
 // sandboxEnv gives a test its own uta home and working directory, and
@@ -212,5 +212,108 @@ func TestVerifyCommandRunsInTheSandbox(t *testing.T) {
 	defer app.Close()
 	if code, tail := execVerifyCommand(context.Background(), "echo x > "+target, work, 0); code != 0 {
 		t.Errorf("checks: false still confines: %q", tail)
+	}
+}
+
+func TestSandboxWhy(t *testing.T) {
+	work := sandboxEnv(t)
+	for _, dir := range []string{".uta", ".git/hooks", "secrets"} {
+		if err := os.MkdirAll(filepath.Join(work, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte("deny_read: [secrets]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outside, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runSandbox(t, "why", "src/main.go", ".git/hooks/pre-commit", "secrets/key", filepath.Join(outside, "x"), ".uta/permissions.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := strings.Split(strings.TrimSpace(out), "\n\n")
+	if len(blocks) != 5 {
+		t.Fatalf("want one block per path, got %d:\n%s", len(blocks), out)
+	}
+	for i, want := range [][]string{
+		{filepath.Join(work, "src", "main.go"), "asked as  src/main.go", "read      yes  no rule hides it", `write     yes  write "{workdir}" (built-in rules)`},
+		{`write     no   deny_write "{git_common_dir}/hooks" (built-in rules)`},
+		{`read      no   deny_read "secrets" (` + sandbox.ProjectFile(work) + `)`, `write     no   hidden by deny_read "secrets"`},
+		{filepath.Join(outside, "x") + "\n  read      yes  no rule hides it", "write     no   no rule allows writing here"},
+		{`write     no   deny_write "{workdir}/.uta" (` + sandbox.Always + `)`},
+	} {
+		for _, w := range want {
+			if !strings.Contains(blocks[i], w) {
+				t.Errorf("block %d lacks %q:\n%s", i+1, w, blocks[i])
+			}
+		}
+	}
+
+	out, _, err = runSandbox(t, "why", "--json", "secrets/key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list []sandbox.Explanation
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if len(list) != 1 || list[0].Read.Allowed || list[0].Read.Rule == nil || list[0].Read.Rule.Kind != "deny_read" || list[0].Read.Rule.Entry != "secrets" {
+		t.Errorf("json = %+v", list)
+	}
+
+	if _, _, err := runSandbox(t, "why"); err == nil {
+		t.Error("why without a path must be an error")
+	}
+
+	// With the sandbox off the rules are still explained, and the answer
+	// says that nothing enforces them.
+	t.Setenv("UTA_SANDBOX", "off")
+	out, _, err = runSandbox(t, "why", "secrets/key")
+	if err != nil || !strings.Contains(out, "The sandbox is off") || !strings.Contains(out, `deny_read "secrets"`) {
+		t.Errorf("with the sandbox off: %v\n%s", err, out)
+	}
+}
+
+// A command the sandbox stopped is followed by the note an agent would
+// get, and a command that fails for its own reasons is not.
+func TestSandboxExecExplainsARefusal(t *testing.T) {
+	work := sandboxEnv(t)
+	if st := sandboxStatus(t); !st.Confined {
+		sandboxtest.Missing(t, st.Reason)
+	}
+	if err := os.MkdirAll(filepath.Join(work, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, code, err := runSandbox(t, "exec", "--", "echo x > .git/hooks/pre-commit")
+	if err != nil || code == 0 {
+		t.Fatalf("code=%d err=%v\n%s", code, err, out)
+	}
+	for _, want := range []string{"[uta sandbox]", filepath.Join(work, ".git", "hooks", "pre-commit") + " can be read but not written", `deny_write "{git_common_dir}/hooks"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the output lacks %q:\n%s", want, out)
+		}
+	}
+	out, code, err = runSandbox(t, "exec", "--", "echo plain failure; exit 3")
+	if err != nil || code != 3 || strings.Contains(out, "[uta sandbox]") || !strings.Contains(out, "plain failure") {
+		t.Errorf("an ordinary failure: code=%d err=%v\n%s", code, err, out)
+	}
+}
+
+func TestTailBufferKeepsTheEnd(t *testing.T) {
+	tail := &tailBuffer{max: 8}
+	for _, part := range []string{"abc", "defgh", "ij", "k"} {
+		if n, err := tail.Write([]byte(part)); n != len(part) || err != nil {
+			t.Fatal(n, err)
+		}
+	}
+	if got := tail.String(); got != "defghijk" {
+		t.Errorf("tail = %q", got)
+	}
+	tail.Write([]byte("0123456789ABCDEF"))
+	if got := tail.String(); got != "89ABCDEF" {
+		t.Errorf("tail after a long write = %q", got)
 	}
 }

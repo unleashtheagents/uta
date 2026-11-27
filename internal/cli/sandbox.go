@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -35,6 +37,7 @@ Rules are layered: uta's built-in ones, then ~/.uta/sandbox.yaml, then
 deny decides.
 
   uta sandbox show                 what applies here, and whether it holds
+  uta sandbox why <path>...        which rule decides about a path
   uta sandbox exec -- go test ./...   run a command the way an agent's would run
   uta sandbox init                 write a commented .uta/sandbox.yaml
 
@@ -44,7 +47,7 @@ Turn it off for one invocation with --sandbox off (or UTA_SANDBOX=off);
 A provider that is a CLI of its own (claude, gemini, agy) executes its own
 tools and is not covered: use that CLI's own sandbox.`,
 	}
-	cmd.AddCommand(newSandboxShowCmd(), newSandboxExecCmd(), newSandboxInitCmd())
+	cmd.AddCommand(newSandboxShowCmd(), newSandboxWhyCmd(), newSandboxExecCmd(), newSandboxInitCmd())
 	return cmd
 }
 
@@ -122,6 +125,78 @@ func newSandboxShowCmd() *cobra.Command {
 	return cmd
 }
 
+func newSandboxWhyCmd() *cobra.Command {
+	var workdir string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "why <path>...",
+		Short: "say whether a command may read and write a path, and which rule decides",
+		Long: `Says for each path whether a command, and the file tools, may read it and
+write it, and names the rule that decides and the file it is written in.
+
+A path that is not absolute is taken from the working directory, as in a
+rules file. Symbolic links are resolved first, because that is the path the
+rules are applied to.
+
+  uta sandbox why .git/hooks/pre-commit ~/.ssh/id_ed25519 /tmp/build.log
+
+Use it when a command fails in the sandbox and the error names a file, or
+before writing a rule, to see what already covers a path.`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			app, err := newApp(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer app.Close()
+			list, err := app.Sandbox.Explain(workdir, nil, args...)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if asJSON {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(list)
+			}
+			if st, err := app.Sandbox.Status(workdir, nil); err == nil && st.Mode == sandbox.ModeOff {
+				fmt.Fprintln(out, "The sandbox is off, so nothing below is enforced. This is what the rules say.")
+				fmt.Fprintln(out)
+			}
+			for i, e := range list {
+				if i > 0 {
+					fmt.Fprintln(out)
+				}
+				fmt.Fprintln(out, e.Resolved)
+				if e.Path != e.Resolved {
+					fmt.Fprintf(out, "  asked as  %s\n", e.Path)
+				}
+				fmt.Fprintf(out, "  read      %s\n", verdictText(e.Read, false))
+				fmt.Fprintf(out, "  write     %s\n", verdictText(e.Write, true))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&workdir, "workdir", "", "directory whose rules apply (default: the current directory)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print as JSON")
+	return cmd
+}
+
+// verdictText says in one line what the rules decide and why.
+func verdictText(v sandbox.Verdict, write bool) string {
+	switch {
+	case v.Rule == nil && !write:
+		return "yes  no rule hides it"
+	case v.Rule == nil:
+		return "no   no rule allows writing here"
+	case v.Allowed:
+		return "yes  " + v.Rule.String()
+	case write && v.Rule.Kind == "deny_read":
+		return "no   hidden by " + v.Rule.String()
+	}
+	return "no   " + v.Rule.String()
+}
+
 func networkText(n sandbox.Network) string {
 	switch n {
 	case sandbox.NetworkNone:
@@ -141,7 +216,10 @@ func newSandboxExecCmd() *cobra.Command {
 and exits with its exit code. Use it to see what a build or a test suite
 does when an agent runs it: what it cannot write, which variable it misses.
 
-One argument is run through the shell:  uta sandbox exec -- 'go test ./... | tail'`,
+One argument is run through the shell:  uta sandbox exec -- 'go test ./... | tail'
+
+When the command fails and the sandbox may be why, a note after its output
+says so, with the file and the rule where the output names one.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			app, err := newApp(cmd.Context())
@@ -159,10 +237,18 @@ One argument is run through the shell:  uta sandbox exec -- 'go test ./... | tai
 				return err
 			}
 			defer c.Release()
+			// The end of the output is kept, so that a command the sandbox
+			// stopped gets the note an agent would get: which file, which rule.
+			tail := &tailBuffer{max: 64 << 10}
 			c.Stdin = cmd.InOrStdin()
-			c.Stdout = cmd.OutOrStdout()
-			c.Stderr = cmd.ErrOrStderr()
+			c.Stdout = io.MultiWriter(cmd.OutOrStdout(), tail)
+			c.Stderr = io.MultiWriter(cmd.ErrOrStderr(), tail)
 			runErr := c.Run()
+			if runErr != nil {
+				if hint := c.Hint(tail.String()); hint != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "\n%s\n", hint)
+				}
+			}
 			var ee *exec.ExitError
 			if errors.As(runErr, &ee) {
 				return &exitError{code: ee.ExitCode()}
@@ -172,6 +258,30 @@ One argument is run through the shell:  uta sandbox exec -- 'go test ./... | tai
 	}
 	cmd.Flags().StringVar(&workdir, "workdir", "", "directory to run in (default: the current directory)")
 	return cmd
+}
+
+// tailBuffer keeps the last max bytes written to it. The output and the
+// error output of a command are copied to it from two goroutines.
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if over := len(t.buf) - t.max; over > 0 {
+		t.buf = append(t.buf[:0], t.buf[over:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
 }
 
 func newSandboxInitCmd() *cobra.Command {

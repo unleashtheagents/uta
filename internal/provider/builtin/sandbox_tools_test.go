@@ -3,7 +3,6 @@ package builtin
 import (
 	"context"
 	"encoding/json"
-	"github.com/unleashtheagents/uta/internal/sandbox/sandboxtest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/sandbox"
+	"github.com/unleashtheagents/uta/internal/sandbox/sandboxtest"
 )
 
 // useSandbox makes a sandbox the one of this process for the test. Tests

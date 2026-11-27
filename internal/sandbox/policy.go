@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,7 +22,13 @@ const (
 type pathRule struct {
 	path string
 	kind ruleKind
+	// entry is the rule as it is written and source where it is written,
+	// for messages. Both are empty for a rule made in code.
+	entry, source string
 }
+
+// Always is the source of the rules that hold whatever the rules files say.
+const Always = "always, not from a rules file"
 
 // Scope is what the placeholders of a rules file stand for in one command.
 type Scope struct {
@@ -72,10 +79,15 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 		"runtime_dir":    sc.RuntimeDir,
 	}
 
+	fixed := false
 	add := func(kind ruleKind, entries ...string) {
 		for _, entry := range entries {
+			source := Always
+			if !fixed {
+				source = r.sourceOf(kind, entry)
+			}
 			for _, target := range expandEntry(entry, vars, sc) {
-				p.addRule(kind, target)
+				p.addRuleFrom(kind, target, entry, source)
 			}
 		}
 	}
@@ -83,6 +95,7 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 	add(kindRead, r.Read...)
 	add(kindDenyWrite, r.DenyWrite...)
 	add(kindDenyRead, r.DenyRead...)
+	fixed = true
 
 	// What follows does not depend on any rules file. A command needs
 	// somewhere to put temporary files and caches, and it must not be able
@@ -90,9 +103,9 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 	// permission rules and their hooks, these sandbox rules, the verify
 	// guard's rules, and the database the audit ledger lives in.
 	add(kindWrite, "{tmp}", "{cache}")
-	add(kindDenyWrite, filepath.Join(sc.Workdir, ".uta"))
+	p.addRuleFrom(kindDenyWrite, filepath.Join(sc.Workdir, ".uta"), "{workdir}/.uta", Always)
 	if sc.StateDir != "" {
-		add(kindDenyWrite, sc.StateDir)
+		p.addRuleFrom(kindDenyWrite, absolute(sc.StateDir, sc.Workdir), "uta's database", Always)
 	}
 	add(kindDenyRead, "{uta_home}")
 
@@ -103,7 +116,11 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 // addRule records a rule for target. A deny also covers the name itself
 // when the last element of the path is a symbolic link: otherwise the link
 // could be replaced by a real file or directory of the same name.
-func (p *Policy) addRule(kind ruleKind, target string) {
+func (p *Policy) addRule(kind ruleKind, target string) { p.addRuleFrom(kind, target, target, "") }
+
+// addRuleFrom is addRule for a rule that came from a rules file: entry is
+// what the file says and source names the file.
+func (p *Policy) addRuleFrom(kind ruleKind, target, entry, source string) {
 	if target == "" {
 		return
 	}
@@ -123,7 +140,7 @@ func (p *Policy) addRule(kind ruleKind, target string) {
 			}
 		}
 		if !dup {
-			p.rules = append(p.rules, pathRule{path: path, kind: kind})
+			p.rules = append(p.rules, pathRule{path: path, kind: kind, entry: entry, source: source})
 		}
 	}
 }
@@ -241,33 +258,118 @@ func within(p, root string) bool {
 // Readable reports whether a command may read p. p must be absolute with
 // its symbolic links resolved (see Resolve).
 func (p *Policy) Readable(target string) bool {
+	allowed, _ := p.decideRead(target)
+	return allowed
+}
+
+// decideRead is Readable with the rule that decided, which is nil when no
+// rule names the path or a directory above it.
+func (p *Policy) decideRead(target string) (allowed bool, by *pathRule) {
 	best, allowed := -1, true
-	for _, r := range p.rules {
+	for i := range p.rules {
+		r := &p.rules[i]
 		if r.kind == kindDenyWrite || !within(target, r.path) {
 			continue
 		}
 		deny := r.kind == kindDenyRead
 		if n := len(r.path); n > best || (n == best && deny) {
-			best, allowed = n, !deny
+			best, allowed, by = n, !deny, r
 		}
 	}
-	return allowed
+	return allowed, by
 }
 
 // Writable reports whether a command may write p. A hidden path is not
 // writable either.
 func (p *Policy) Writable(target string) bool {
+	allowed, _ := p.decideWrite(target)
+	return allowed
+}
+
+// decideWrite is Writable with the rule that decided.
+func (p *Policy) decideWrite(target string) (allowed bool, by *pathRule) {
 	best, allowed := -1, false
-	for _, r := range p.rules {
+	for i := range p.rules {
+		r := &p.rules[i]
 		if r.kind == kindRead || !within(target, r.path) {
 			continue
 		}
 		deny := r.kind != kindWrite
 		if n := len(r.path); n > best || (n == best && deny) {
-			best, allowed = n, !deny
+			best, allowed, by = n, !deny, r
 		}
 	}
-	return allowed
+	return allowed, by
+}
+
+// RuleRef names a rule in words a person can find in a rules file.
+type RuleRef struct {
+	// Kind is write, deny_write, read or deny_read.
+	Kind string `json:"kind"`
+	// Entry is the rule as it is written, Path the path it names here.
+	Entry string `json:"entry"`
+	Path  string `json:"path"`
+	// Source is where it is written: "built-in rules", a file, or Always.
+	Source string `json:"source"`
+}
+
+func (r *RuleRef) String() string {
+	if r.Source == "" {
+		return fmt.Sprintf("%s %q", r.Kind, r.Entry)
+	}
+	return fmt.Sprintf("%s %q (%s)", r.Kind, r.Entry, r.Source)
+}
+
+// Verdict is what the rules decide about reading or writing one path. Rule
+// is the rule that decided; it is nil when none names the path or a
+// directory above it, and then what holds without rules holds: the path
+// can be read and cannot be written.
+type Verdict struct {
+	Allowed bool     `json:"allowed"`
+	Rule    *RuleRef `json:"rule,omitempty"`
+}
+
+// Explanation is what the rules decide about one path, and why.
+type Explanation struct {
+	// Path is the path as it was asked about; Resolved is absolute, with
+	// symbolic links resolved, which is what the rules are applied to.
+	Path     string  `json:"path"`
+	Resolved string  `json:"resolved"`
+	Read     Verdict `json:"read"`
+	Write    Verdict `json:"write"`
+}
+
+// Explain says what the policy decides about target and which rules decide.
+func (p *Policy) Explain(target string) Explanation {
+	e := Explanation{Path: target, Resolved: p.Resolve(target)}
+	ref := func(r *pathRule) *RuleRef {
+		if r == nil {
+			return nil
+		}
+		return &RuleRef{Kind: kindNames[r.kind], Entry: r.entry, Path: r.path, Source: r.source}
+	}
+	var by *pathRule
+	e.Read.Allowed, by = p.decideRead(e.Resolved)
+	// A rule that makes a path writable also makes it readable, but it is
+	// only the reason the path can be read where something would hide it.
+	if by != nil && by.kind == kindWrite && !p.hides(e.Resolved) {
+		by = nil
+	}
+	e.Read.Rule = ref(by)
+	e.Write.Allowed, by = p.decideWrite(e.Resolved)
+	e.Write.Rule = ref(by)
+	return e
+}
+
+// hides reports whether some rule hides target or a directory above it,
+// whatever a deeper rule then decides.
+func (p *Policy) hides(target string) bool {
+	for _, r := range p.rules {
+		if r.kind == kindDenyRead && within(target, r.path) {
+			return true
+		}
+	}
+	return false
 }
 
 // Resolve returns target as the policy sees it: absolute, relative to the
