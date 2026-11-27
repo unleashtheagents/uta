@@ -661,9 +661,15 @@ func TestRealNetworkHosts(t *testing.T) {
 	internet(via, map[string]string{"allowed.test:80": addr, "denied.test:80": addr})
 	// The bridge is uta started again inside the sandbox; here it is this
 	// test.
+	// By its full path: started by name, the program would not be found
+	// to be shown inside the sandbox.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	old := bridgeArgv
 	bridgeArgv = func(port int, socket string) ([]string, error) {
-		return []string{os.Args[0], "-test.run=^TestBridgeHelper$", "--", fmt.Sprint(port), socket, "--"}, nil
+		return []string{self, "-test.run=^TestBridgeHelper$", "--", fmt.Sprint(port), socket, "--"}, nil
 	}
 	t.Cleanup(func() { bridgeArgv = old })
 

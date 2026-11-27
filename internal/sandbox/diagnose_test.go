@@ -67,12 +67,13 @@ func TestDiagnoseLooksAtTheRealSystem(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("UTA_TEST_DIAGNOSE", "yes")
-	r := diagnosisRules(t, `  - {file: "`+filepath.Join(dir, "flag")+`", equals: "1", env: UTA_TEST_DIAGNOSE, say: found}
+	// Single quotes: a path on Windows has backslashes.
+	r := diagnosisRules(t, `  - {file: '`+filepath.Join(dir, "flag")+`', equals: "1", env: UTA_TEST_DIAGNOSE, say: found}
 `)
 	if d := r.diagnose("anything"); d == nil || d.Say != "found" {
 		t.Errorf("got %+v", d)
 	}
-	r = diagnosisRules(t, `  - {file: "`+filepath.Join(dir, "missing")+`", say: found}
+	r = diagnosisRules(t, `  - {file: '`+filepath.Join(dir, "missing")+`', say: found}
 `)
 	if d := r.diagnose("anything"); d != nil {
 		t.Errorf("a file that is not there applied: %+v", d)

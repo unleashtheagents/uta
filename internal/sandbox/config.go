@@ -489,7 +489,7 @@ func (r *Rules) apply(cfg *Config, source string, layer int) error {
 			return fmt.Errorf("diagnose: %q names no condition (output, file or env)", d.Say)
 		}
 		if d.Equals != nil && d.File == "" {
-			return fmt.Errorf("diagnose: %q has equals: without file:", d.Say)
+			return fmt.Errorf("diagnose: %q has equals without file", d.Say)
 		}
 		r.Diagnose = append(r.Diagnose, d)
 	}

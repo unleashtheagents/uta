@@ -24,6 +24,8 @@ const (
 // guardRun runs one gated subtask whose worker follows script: script[i] is
 // what the worker does on its i-th call. It returns the run's error, the
 // prompts the worker saw, and the project directory.
+//
+//lint:ignore ST1008 the error is the result of the run; the rest is what a test may look at afterwards
 func guardRun(t *testing.T, rules *verifyguard.Rules, gate string, retries int, script ...func(dir string)) (error, []string, string, Deps, string) {
 	t.Helper()
 	if _, err := os.Stat("/bin/sh"); err != nil {

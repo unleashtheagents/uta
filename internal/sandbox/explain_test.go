@@ -30,6 +30,8 @@ func TestExplainNamesTheRuleThatDecides(t *testing.T) {
 	project := ProjectFile(work)
 	type rule struct{ kind, entry, source string }
 	none := rule{}
+	// A path no rule names: not in the project, not in the home directory.
+	elsewhere := filepath.Join(tree(t, "x"), "hosts")
 
 	for _, c := range []struct {
 		path        string
@@ -42,7 +44,7 @@ func TestExplainNamesTheRuleThatDecides(t *testing.T) {
 		{"src/a.go", true, true, none, rule{"write", "{workdir}", "built-in rules"}},
 		{"src/new.go", true, true, none, rule{"write", "{workdir}", "built-in rules"}},
 		// Outside every rule: what holds without rules.
-		{"/etc/hosts", true, false, none, none},
+		{elsewhere, true, false, none, none},
 		// A built-in rule, written with a placeholder.
 		{".git/hooks/pre-commit", true, false, none, rule{"deny_write", "{git_common_dir}/hooks", "built-in rules"}},
 		// The rules that do not come from a file.
@@ -232,6 +234,8 @@ func TestHintNamesTheFileAndTheRule(t *testing.T) {
 	sb, work, home := explained(t)
 	key := filepath.Join(home, ".ssh", "id")
 	hook := filepath.Join(work, ".git", "hooks", "pre-commit")
+	// A path no rule names: not in the project, not in the home directory.
+	elsewhere := filepath.Join(tree(t, "x"), "uta-test")
 
 	for name, c := range map[string]struct {
 		output string
@@ -261,8 +265,8 @@ func TestHintNamesTheFileAndTheRule(t *testing.T) {
 			want:   []string{filepath.Join(work, ".uta") + " can be read but not written", Always},
 		},
 		"outside every rule": {
-			output: "touch: /etc/uta-test: Read-only file system",
-			want:   []string{"/etc/uta-test can be read but not written: no rule allows writing there"},
+			output: "touch: " + elsewhere + ": Read-only file system",
+			want:   []string{elsewhere + " can be read but not written: no rule allows writing there"},
 		},
 		// The shell names itself first; it is not the file that was refused.
 		"the program that reports is not the file": {
@@ -272,8 +276,8 @@ func TestHintNamesTheFileAndTheRule(t *testing.T) {
 		},
 		// A file that is not a program keeps its place at the start.
 		"a line that starts with the file": {
-			output: "/etc/uta-test: Read-only file system",
-			want:   []string{"/etc/uta-test can be read but not written"},
+			output: elsewhere + ": Read-only file system",
+			want:   []string{elsewhere + " can be read but not written"},
 		},
 		"a refusal without a file": {
 			output: "fatal: permission denied while starting",
@@ -287,7 +291,7 @@ func TestHintNamesTheFileAndTheRule(t *testing.T) {
 		},
 		// Most files cannot be written. A mention of one is not a finding.
 		"a file that cannot be written, in an ordinary failure": {
-			output: "FAIL: expected /etc/hosts to have 3 lines\nFAIL: migrations/001.sql has a syntax error",
+			output: "FAIL: expected " + elsewhere + " to have 3 lines\nFAIL: migrations/001.sql has a syntax error",
 		},
 		"a file that exists, in an ordinary failure": {
 			output: "mkdir: src: File exists",

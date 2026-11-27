@@ -158,7 +158,7 @@ func TestRunCommandIsConfined(t *testing.T) {
 	opts := provider.RunOptions{Workdir: work, Env: []string{"WORKER_NOTE=kept", "WORKER_API_KEY=dropped"}}
 	target := filepath.Join(outside, "written")
 
-	o := executeNebiusTool(context.Background(), toolCall("run_command", map[string]any{"command": "echo x > " + target}), opts)
+	o := executeNebiusTool(context.Background(), toolCall("run_command", map[string]any{"command": "echo x > " + filepath.ToSlash(target)}), opts)
 	if !o.IsErr || !strings.Contains(o.Output, "[uta sandbox]") {
 		t.Errorf("a write outside the workspace: %q (error=%v)", o.Output, o.IsErr)
 	}

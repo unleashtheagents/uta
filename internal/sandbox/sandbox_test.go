@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -156,6 +157,7 @@ func TestLoadReadsUserThenProject(t *testing.T) {
 func TestDeepestRuleDecides(t *testing.T) {
 	work := tree(t, "src/a.go", ".uta/permissions.yaml", "secrets/key", "secrets/public/readme", "vendor/lib/x", "vendor/lib/patches/p", "both/f")
 	home := tree(t, ".ssh/id", "credentials.env", "sandbox-cache/")
+	elsewhere := tree(t, "x")
 	r := mustRules(t, "deny_read: [secrets, both]\nread: [secrets/public, both]\ndeny_write: [vendor, src/a.go]\nwrite: [vendor/lib/patches, src/a.go]\n")
 	p := r.resolve(Scope{Workdir: work, UserHome: home, UTAHome: home, Cache: filepath.Join(home, "sandbox-cache")}, nil)
 
@@ -175,7 +177,7 @@ func TestDeepestRuleDecides(t *testing.T) {
 		{filepath.Join(home, ".ssh", "id"), false, false},
 		{filepath.Join(home, "credentials.env"), false, false}, // uta's home is hidden
 		{filepath.Join(home, "sandbox-cache", "go-build", "x"), true, true},
-		{"/etc/hosts", true, false},
+		{filepath.Join(elsewhere, "hosts"), true, false}, // no rule names it
 	} {
 		target := p.Resolve(c.path)
 		if got := p.Readable(target); got != c.read {
@@ -295,7 +297,8 @@ func TestEnvironment(t *testing.T) {
 	}
 	for k, want := range map[string]string{
 		"PATH": "/bin", "HOME": "/h", "TEST_TOKEN": "keep-me", "KEYBOARD": "us",
-		"CI": "true", "WHERE": "/c/x", "TMPDIR": "/t/private", "GOCACHE": "/c/go-build",
+		// The two directories are written the way this system writes paths.
+		"CI": "true", "WHERE": canon("/c") + "/x", "TMPDIR": canon("/t/private"), "GOCACHE": canon("/c") + "/go-build",
 	} {
 		if env[k] != want {
 			t.Errorf("%s = %q, want %q", k, env[k], want)
@@ -354,6 +357,9 @@ func TestSeatbeltProfile(t *testing.T) {
 }
 
 func TestBwrapArguments(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bubblewrap builds its view out of paths with forward slashes; there is none for Windows")
+	}
 	root := tree(t, "work/.uta/", "work/.git/hooks/", "home/.uta/sandbox-cache/", "home/.ssh/keys/", "home/.ssh/known_hosts", "home/.netrc")
 	at := func(rel string) string { return filepath.Join(root, filepath.FromSlash(rel)) }
 	p := &Policy{Workdir: at("work"), Network: NetworkLocal}
@@ -428,7 +434,7 @@ func TestOffAndNilRunTheCommandAsBefore(t *testing.T) {
 		if err != nil {
 			t.Fatal(name, err)
 		}
-		if c.Env != nil || c.Dir != work || c.Confined != "" || c.Label() != "" || filepath.Base(c.Path) != "echo" {
+		if c.Env != nil || c.Dir != work || c.Confined != "" || c.Label() != "" || strings.TrimSuffix(filepath.Base(c.Path), ".exe") != "echo" {
 			t.Errorf("%s: env=%v dir=%s confined=%q path=%s", name, c.Env, c.Dir, c.Confined, c.Path)
 		}
 		if sb.Checks(work, nil) {

@@ -207,7 +207,7 @@ func TestProviderCommand(t *testing.T) {
 	asBefore := func(name string, c *Command, label string) {
 		t.Helper()
 		env := strings.Join(c.Env, "\n")
-		if filepath.Base(c.Path) != "cli" || c.Dir != work || c.Confined != "" || c.Label() != label ||
+		if strings.TrimSuffix(filepath.Base(c.Path), ".exe") != "cli" || c.Dir != work || c.Confined != "" || c.Label() != label ||
 			!strings.Contains(env, "X=1") || !strings.Contains(env, "OTHER_API_KEY=o") {
 			t.Errorf("%s: path=%s dir=%s confined=%q label=%q env has X=%v OTHER=%v", name, c.Path, c.Dir, c.Confined, c.Label(),
 				strings.Contains(env, "X=1"), strings.Contains(env, "OTHER_API_KEY=o"))
