@@ -18,8 +18,8 @@ name: sandbox
 #   macos             Seatbelt.
 #   container         a plain container cannot confine and uta must say so;
 #                     started with the options uta names, it can. Where the
-#                     machine that runs the container is Ubuntu 24.04, the
-#                     fix for that machine is needed as well.
+#                     machine that runs the container is Ubuntu 24.04, uta
+#                     must name that as what is left, and its fix must work.
 #
 # Where a job expects a sandbox, UTA_SANDBOX_TEST=require turns every skip
 # for a missing sandbox into a failure.
@@ -217,16 +217,19 @@ jobs:
           echo "OPTIONS=$options" >> "$GITHUB_ENV"
           docker run --rm $options uta-sandbox-ci uta sandbox show --json > with.json
           if jq -e .confined with.json >/dev/null; then
-            echo "confined"; echo "HOST_FIX=no" >> "$GITHUB_ENV"; exit 0
+            echo "confined"; exit 0
           fi
           # What is left is the machine that runs the container: uta must
-          # name it, and its fix, run on that machine, must be enough.
-          docker run --rm $options uta-sandbox-ci uta sandbox show | sed -n '1,8p'
-          jq -e '(.cause | test("AppArmor")) and (.fix | test("machine that runs the container"))' with.json >/dev/null
+          # name it, and its fix must be enough: the two commands, run on
+          # that machine, and the container started under the profile.
+          docker run --rm $options uta-sandbox-ci uta sandbox show | sed -n '1,9p'
+          jq -e '(.cause | test("AppArmor")) and (.fix | test("--security-opt apparmor=uta in place of apparmor=unconfined"))' with.json >/dev/null
           jq -r .fix with.json | sed -n 's/^  \+//p' > fix.sh
           echo "--- running on the machine that runs the container:"; cat fix.sh
           bash -e fix.sh
-          echo "HOST_FIX=yes" >> "$GITHUB_ENV"
+          options=${options/apparmor=unconfined/apparmor=uta}
+          echo "options: $options"
+          echo "OPTIONS=$options" >> "$GITHUB_ENV"
           docker run --rm $options uta-sandbox-ci uta sandbox show | sed -n '1,3p'
           docker run --rm $options uta-sandbox-ci uta sandbox show --json > with.json
           jq -e .confined with.json >/dev/null
@@ -243,6 +246,4 @@ jobs:
             test ! -e /home/dev/outside && test ! -e .uta && test ! -e .git/hooks/pre-commit && test ! -e /tmp/uta-sandbox-tmp
             echo "held"'
       - name: tests
-        # The profile of the fix belongs to uta, not to the test binary.
-        if: env.HOST_FIX == 'no'
         run: docker run --rm $OPTIONS -e UTA_SANDBOX_TEST=require uta-sandbox-ci sandbox.test

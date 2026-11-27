@@ -162,9 +162,11 @@ diagnose:
     equals: "1"
     say: "AppArmor on this system keeps a program from using user namespaces unless a profile allows it (Ubuntu 23.10 and later), and bubblewrap needs them."
     fix: |-
-      Allow it for uta, once (when uta runs in a container: on the machine that runs the container):
+      Allow it for uta, once:
         printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile uta {exe} flags=(unconfined) {' '  userns,' '  include if exists <local/uta>' '}' | sudo tee /etc/apparmor.d/uta
         sudo apparmor_parser -r /etc/apparmor.d/uta
+      When uta runs in a container, do this on the machine that runs the container, and start
+      the container with --security-opt apparmor=uta in place of apparmor=unconfined.
       docs/sandbox.md has the alternatives.
   - <<: *apparmor
     output: "uid map"

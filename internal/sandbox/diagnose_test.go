@@ -190,7 +190,7 @@ func TestBuiltInDiagnoses(t *testing.T) {
 		"a container with the three options on Ubuntu 24.04": {
 			files:   with(ubuntu, "/.dockerenv"),
 			message: failed + "(bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted)",
-			say:     "AppArmor", fix: "on the machine that runs the container",
+			say:     "AppArmor", fix: "--security-opt apparmor=uta in place of apparmor=unconfined",
 		},
 		"a Podman container": {
 			files:   with(nil, "/run/.containerenv"),
