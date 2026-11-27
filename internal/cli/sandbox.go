@@ -110,6 +110,14 @@ func newSandboxShowCmd() *cobra.Command {
 			if len(st.Unprotected) > 0 {
 				list("NOT protected here, because they do not exist yet and a command could create them:", st.Unprotected)
 			}
+			if len(st.Secrets.Files) > 0 {
+				title := "files here that look like secrets, and that a model can read:"
+				if st.Secrets.Partial {
+					title = "files here that look like secrets, and that a model can read (the search stopped early; there may be more):"
+				}
+				list(title, st.Secrets.Files)
+				fmt.Fprintf(out, "  what a model reads goes to its provider. Hide a file with deny_read, or accept it\n  with read, in %s\n", filepath.Join(".uta", sandbox.FileName))
+			}
 			list("variables of this shell a command does not get:", st.EnvDropped)
 			var set []string
 			for name, value := range st.EnvSet {

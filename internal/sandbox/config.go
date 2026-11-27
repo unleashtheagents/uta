@@ -97,6 +97,10 @@ type Config struct {
 	// Read lists paths that are readable again inside a hidden path.
 	Read []string  `yaml:"read"`
 	Env  EnvConfig `yaml:"env"`
+	// SecretFiles lists names of files that usually hold secrets. They are
+	// not hidden; uta names the ones in the working directory that can be
+	// read. A name that starts with "!" is taken off the list.
+	SecretFiles []string `yaml:"secret_files"`
 	// Diagnose lists known reasons why a sandbox that is installed does not
 	// work on a system, and what to do about each.
 	Diagnose []Diagnosis `yaml:"diagnose"`
@@ -142,6 +146,9 @@ type Rules struct {
 
 	EnvDrop, EnvKeep []string
 	EnvSet           map[string]string
+
+	// SecretFiles are name patterns of files that usually hold secrets.
+	SecretFiles []string
 
 	// Diagnose is tried in order when the sandbox does not work.
 	Diagnose []Diagnosis
@@ -326,6 +333,20 @@ func (r *Rules) apply(cfg *Config, source string) error {
 			*list.out = appendUnique(*list.out, pat)
 		}
 	}
+	for _, pat := range cfg.SecretFiles {
+		pat = strings.TrimSpace(pat)
+		name := strings.TrimPrefix(pat, "!")
+		switch {
+		case name == "":
+			return errors.New("secret_files: a name is empty")
+		case strings.ContainsAny(name, `/\`):
+			return fmt.Errorf("secret_files: %q is a path; the list holds file names (hide a path with deny_read)", pat)
+		}
+		if _, err := path.Match(name, ""); err != nil {
+			return fmt.Errorf("secret_files: %q: %w", pat, err)
+		}
+		r.SecretFiles = appendUnique(r.SecretFiles, pat)
+	}
 	for _, d := range cfg.Diagnose {
 		d.Say, d.Fix = strings.TrimSpace(d.Say), strings.TrimSpace(d.Fix)
 		if d.Say == "" {
@@ -396,6 +417,13 @@ version: 1
 # Places that are readable again although a rule hides them.
 # read:
 #   - "~/.config/gh"
+
+# Names of files that usually hold secrets, added to uta's own list. Such
+# files are not hidden: uta names the ones a model can read here, until you
+# hide them (deny_read) or accept them (read). "!name" takes a name off the list.
+# secret_files:
+#   - "*.token"
+#   - "!*.pem"
 
 # env:
 #   keep: ["MY_TEST_TOKEN"]     # passed on although its name looks like a secret

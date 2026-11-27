@@ -136,6 +136,50 @@ env:
     PIP_CACHE_DIR: "{cache}/pip"
     YARN_CACHE_FOLDER: "{cache}/yarn"
 
+# Names of files that usually hold secrets. Nothing here hides a file: a
+# model has to read the project, and a test suite may need its .env. uta
+# names the files in the working directory that match and that no rule
+# decides about (`uta sandbox show` lists them, a run says once that there
+# are some), so that leaving one readable is a decision. deny_read hides a
+# file, read accepts it. A name that starts with ! is taken off the list.
+secret_files:
+  - ".env"
+  - ".env.*"
+  - "!.env.example"
+  - "!.env.sample"
+  - "!.env.template"
+  - "!.env.dist"
+  - "!.env.defaults"
+  - "*.env"
+  - ".envrc"
+  - ".dev.vars"
+  - "*.pem"
+  - "*.key"
+  - "*.p12"
+  - "*.pfx"
+  - "*.jks"
+  - "*.keystore"
+  - "*.kdbx"
+  - "id_rsa"
+  - "id_dsa"
+  - "id_ecdsa"
+  - "id_ed25519"
+  - ".netrc"
+  - ".npmrc"
+  - ".pypirc"
+  - ".htpasswd"
+  - ".git-credentials"
+  - ".vault-token"
+  - "kubeconfig"
+  - "credentials.json"
+  - "credentials.env"
+  - "client_secret*.json"
+  - "service-account*.json"
+  - "*.tfvars"
+  - "*.tfstate"
+  - "secrets.json"
+  - "secrets.y*ml"
+
 # Known reasons why a sandbox that is installed does not work on a system.
 # They are tried in order when the test command fails, and the first that
 # applies is shown, so the more specific ones come first. An entry applies

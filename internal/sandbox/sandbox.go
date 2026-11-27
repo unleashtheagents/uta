@@ -444,10 +444,57 @@ func (s *Sandbox) Describe(workdir string, env []string) string {
 	if err != nil || s.mode(rules) == ModeOff {
 		return ""
 	}
+	// This is where a model is given the tools of this working directory,
+	// so it is the moment to say what it will be able to read.
+	s.noteSecrets(rules, workdir, env)
 	if _, missing := working(rules); missing != nil {
 		return ""
 	}
 	return "Commands run in a sandbox: " + limits(rules.Network) + " Use $TMPDIR for scratch files."
+}
+
+// noteSecrets says, once per project and run, that the working directory
+// holds files that look like secrets and that nothing keeps a model from
+// reading them. The files are those of workdir; the project is the one the
+// rules belong to, so the copies a run works in do not each say it again.
+func (s *Sandbox) noteSecrets(rules *Rules, workdir string, env []string) {
+	if s.opts.Warn == nil || len(rules.SecretFiles) == 0 {
+		return
+	}
+	s.mu.Lock()
+	key := "secrets"
+	for i, r := range s.rules {
+		if r.rules == rules {
+			key += ":" + i
+		}
+	}
+	seen := s.warned[key]
+	s.warned[key] = true
+	s.mu.Unlock()
+	if seen {
+		return
+	}
+	pol, err := s.policy(rules, workdir, env, false)
+	if err != nil {
+		return
+	}
+	found := pol.secretFiles(rules.SecretFiles)
+	if len(found.Files) == 0 {
+		return
+	}
+	const shown = 3
+	names := found.Files
+	more := ""
+	if len(names) > shown {
+		more = fmt.Sprintf(" and %d more", len(names)-shown)
+		names = names[:shown]
+	}
+	count := fmt.Sprintf("%d files here look like secrets and a model can read them", len(found.Files))
+	if len(found.Files) == 1 {
+		count = "1 file here looks like a secret and a model can read it"
+	}
+	s.opts.Warn(fmt.Sprintf("sandbox: %s: %s%s. What a model reads goes to its provider. Hide a file with deny_read or accept it with read in %s; `uta sandbox show` lists them.",
+		count, strings.Join(names, ", "), more, filepath.Join(".uta", FileName)))
 }
 
 func limits(n Network) string {
@@ -623,6 +670,9 @@ type Status struct {
 	// Unprotected lists paths the rules protect but this system's sandbox
 	// cannot, because they do not exist yet: a command could create them.
 	Unprotected []string `json:"unprotected,omitempty"`
+	// Secrets are the files in the working directory that look like secrets
+	// and that no rule decides about.
+	Secrets SecretFiles `json:"secret_files"`
 	// EnvDropped names the variables of the current environment a command
 	// does not get; EnvSet lists the ones it gets a value for.
 	EnvDropped []string          `json:"env_dropped"`
@@ -669,6 +719,7 @@ func (s *Sandbox) Status(workdir string, env []string) (Status, error) {
 		st.Reason = "the sandbox is off"
 		return st, nil
 	}
+	st.Secrets = pol.secretFiles(rules.SecretFiles)
 	be, missing := working(rules)
 	if missing != nil {
 		st.Reason, st.Cause, st.Fix = missing.reason, missing.cause, missing.fix

@@ -131,6 +131,53 @@ A file that cannot be written is named only when its line reports a refusal:
 most files cannot be written, and most mentions of them are about something
 else.
 
+## Secrets inside the project
+
+The built-in rules hide the places where credentials usually live in your
+home directory. They do not hide anything in the working directory: a model
+has to read the project to work on it, and a test suite may need its `.env`.
+That leaves the files nobody decided about, because nobody thought of them:
+a `.env`, a `.envrc`, a private key next to a deploy script.
+
+uta finds them by name and says so. `uta sandbox show` lists them:
+
+```
+files here that look like secrets, and that a model can read:
+  .envrc
+  deploy/prod.pem
+  what a model reads goes to its provider. Hide a file with deny_read, or accept it
+  with read, in .uta/sandbox.yaml
+```
+
+and a run that gives a model the tools of the directory says once that
+there are some. Both stop when you have decided, either way:
+
+```yaml
+# .uta/sandbox.yaml
+deny_read:
+  - ".envrc"        # no command and no file tool can read it
+read:
+  - "deploy"        # these are test keys; a model may read them
+```
+
+A file that is hidden is hidden from verify commands and gates too, so hide
+a file your tests load only if they can do without it.
+
+The names are a list in the built-in rules (`secret_files:`): `.env`,
+`.env.*`, `*.env`, `.envrc`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`,
+`credentials.json`, `*.tfstate` and others, without the usual examples
+(`.env.example`). A rules file adds names, and takes a name off with `!`:
+
+```yaml
+secret_files:
+  - "*.token"
+  - "!*.pem"        # this repository is full of test certificates
+```
+
+Only the name is looked at, never the content, and an empty file is not
+listed. The search takes the nearest files first and stops after 50,000
+directory entries; the list then says that there may be more.
+
 ## Rules
 
 Rules are layered: uta's built-in rules, then `~/.uta/sandbox.yaml`, then
@@ -331,8 +378,9 @@ Differences worth knowing:
   `--isolate-setup` commands, workflow `tool:` steps, eval assertions, MCP
   servers and uta's own git calls run as before.
 - **It does not hide the project.** A command can read every file in the
-  working directory, `.env` included, and what a model reads goes to the
-  model's provider. Hide files with `deny_read`.
+  working directory, and what a model reads goes to the model's provider.
+  uta names the files that look like secrets and leaves the decision to you:
+  see [Secrets inside the project](#secrets-inside-the-project).
 - **It does not filter the network by site.** `full` is the whole internet.
 - **It does not limit CPU, memory or disk.** A command can fill the working
   directory.

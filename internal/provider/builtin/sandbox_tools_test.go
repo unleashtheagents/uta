@@ -213,3 +213,30 @@ func TestRunCommandWithTheSandboxOff(t *testing.T) {
 		t.Error("with the sandbox off the command must run as before")
 	}
 }
+
+// Giving a model the tools of a working directory is the moment it becomes
+// able to read the directory, so that is when uta says which files in it
+// look like secrets.
+func TestToolsForAModelNameSecretFiles(t *testing.T) {
+	work := realDir(t)
+	put(t, work, ".envrc", "export DEPLOY=1\n")
+	put(t, work, "main.go", "package main\n")
+	var warnings []string
+	useSandbox(t, sandbox.Options{Warn: func(m string) { warnings = append(warnings, m) }})
+
+	opts := provider.RunOptions{Workdir: work, Env: []string{OptAgentic + "=1"}}
+	for range 3 {
+		if len(withSandboxNote(DefaultNebiusTools(), opts)) == 0 {
+			t.Fatal("no tools")
+		}
+	}
+	var said []string
+	for _, w := range warnings {
+		if strings.Contains(w, "looks like a secret") {
+			said = append(said, w)
+		}
+	}
+	if len(said) != 1 || !strings.Contains(said[0], ".envrc") {
+		t.Errorf("want one warning that names .envrc, got %q", warnings)
+	}
+}

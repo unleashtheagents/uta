@@ -317,3 +317,48 @@ func TestTailBufferKeepsTheEnd(t *testing.T) {
 		t.Errorf("tail after a long write = %q", got)
 	}
 }
+
+func TestSandboxShowNamesSecretFiles(t *testing.T) {
+	work := sandboxEnv(t)
+	for name, content := range map[string]string{".envrc": "export X=1\n", "deploy/prod.pem": "key\n", ".env.example": "X=\n", "main.go": "package main\n"} {
+		full := filepath.Join(work, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, _, err := runSandbox(t, "show")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, found := strings.Cut(out, "files here that look like secrets")
+	if !found {
+		t.Fatalf("no section about secrets:\n%s", out)
+	}
+	section, _, _ = strings.Cut(section, "\n\n")
+	for _, want := range []string{"  .envrc\n", "  deploy/prod.pem\n", "deny_read"} {
+		if !strings.Contains(section, want) {
+			t.Errorf("the section lacks %q:\n%s", want, section)
+		}
+	}
+	if strings.Contains(section, ".env.example") || strings.Contains(section, "main.go") {
+		t.Errorf("the section names a file that is not a secret:\n%s", section)
+	}
+	if st := sandboxStatus(t); len(st.Secrets.Files) != 2 {
+		t.Errorf("json: %+v", st.Secrets)
+	}
+
+	// Once the operator has decided, there is nothing left to say.
+	if err := os.MkdirAll(filepath.Join(work, ".uta"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte("deny_read: ['.envrc']\nread: [deploy]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err = runSandbox(t, "show")
+	if err != nil || strings.Contains(out, "look like secrets") {
+		t.Errorf("after deciding about both files: %v\n%s", err, out)
+	}
+}
