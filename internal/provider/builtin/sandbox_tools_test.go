@@ -210,7 +210,8 @@ func TestRunCommandWithTheSandboxOff(t *testing.T) {
 		t.Errorf("%q (error=%v, recorded as %q)", o.Output, o.IsErr, o.Sandbox)
 	}
 	if _, err := os.Stat(target); err != nil {
-		t.Error("with the sandbox off the command must run as before")
+		entries, _ := os.ReadDir(outside)
+		t.Errorf("with the sandbox off the command must run as before: %v\n  the command printed: %q\n  the directory holds %d entries", err, o.Output, len(entries))
 	}
 }
 

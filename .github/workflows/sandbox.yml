@@ -68,7 +68,9 @@ jobs:
       - name: install bubblewrap and uta
         run: |
           echo "UTA_HOME=$RUNNER_TEMP/uta-home" >> "$GITHUB_ENV"
-          sudo apt-get update -q
+          # One source of the runner that does not answer must not fail the
+          # job: what is installed here comes from Ubuntu's own.
+          sudo apt-get update -q || echo "apt-get update reported an error; going on"
           sudo apt-get install -y -q bubblewrap jq
           bwrap --version
           go build -o uta-ci ./cmd/uta
