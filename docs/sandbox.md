@@ -60,7 +60,8 @@ that is installed but does not work is reported as not working.
   `~/.aws`, `~/.config/gh`, `~/.npmrc`, browser profiles, the login files of
   other agents, …) and uta's own home with its API keys.
 - **Reach** this machine over the network and nothing else. That is what a
-  test suite that starts a server on `127.0.0.1` needs.
+  test suite that starts a server on `127.0.0.1` needs. The rules can
+  [name hosts](#dependencies-and-the-network) a command may reach as well.
 - **See** the environment without variables named like secrets (`*_KEY`,
   `*_TOKEN`, `*SECRET*`, `*PASSWORD*`, `SSH_AUTH_SOCK`, …). The keys uta
   itself runs with do not reach a command.
@@ -183,6 +184,19 @@ Things to know:
   ```
 - **The network is open** to the CLI and to what it starts, because the
   model's service has to be reached. What the CLI can read, it can send.
+  You can narrow it to the hosts the CLI needs:
+
+  ```yaml
+  providers:
+    claude:
+      network: hosts
+      hosts: ["api.anthropic.com"]
+  ```
+
+  With this Claude Code answered here, and a `curl` its model ran to another
+  host was refused. Renewing a login, fetching a web page and an MCP server
+  each reach other hosts; when a run fails for that, its error names what
+  the proxy refused, and you add it.
 - **A sandbox in a sandbox.** macOS does not let a sandboxed program start
   another sandbox. If you switched on Claude Code's own sandbox, it cannot
   start inside this one; use one of the two (`confine: false` below).
@@ -273,7 +287,7 @@ Rules are layered: uta's built-in rules, then `~/.uta/sandbox.yaml`, then
 ```yaml
 version: 1
 mode: auto        # off | auto | require
-network: local    # none | local | full
+network: local    # none | local | hosts | full
 checks: true      # verify commands and gates run in the sandbox too
 
 write:            # more places a command may write
@@ -342,16 +356,49 @@ one; later builds are fast again. Downloaded modules
 
 ### Dependencies and the network
 
-With `network: local` a command cannot download anything. Install
-dependencies yourself before the run, or allow the network for the project:
+With `network: local` a command cannot download anything. You can install
+dependencies yourself before the run, open the network for the project
+(`network: full`), or name the hosts a command may reach:
 
 ```yaml
 # .uta/sandbox.yaml
-network: full
+network: hosts
+hosts:
+  - proxy.golang.org
+  - sum.golang.org
+  - "*.npmjs.org"            # every name below npmjs.org, not npmjs.org itself
+  - "git.example.com:8443"   # a port other than 80 and 443; ":*" is any port
 ```
 
-Even then sockets in the file system stay closed (the Docker socket, an SSH
-agent): they lead to services that run unconfined.
+A command then reaches this machine and these hosts, and nothing else.
+
+The sandbox of the operating system cannot do this by itself: it knows
+addresses, and a name has many that change. So the command gets the network
+of `local`, and uta runs a proxy on this machine that is the only way out.
+Programs find it in `HTTPS_PROXY` and `HTTP_PROXY`, which uta sets. The
+proxy sees the name a program asks for and connects when the name is on the
+list. An encrypted connection stays encrypted from the program to the host:
+the proxy sees its name and passes the rest on unread.
+
+- **A program that does not look at these variables** has no network beyond
+  this machine. `curl`, `git`, `go`, `npm`, `pip` and `cargo` look. For a
+  tool that wants to be told in its own way, `{proxy}` is the address in
+  `env.set`.
+- **A refusal** is the proxy answering 403, and the note after a failed
+  command names the host: `The proxy refused example.org:443: not on the
+  list of hosts.`
+- **A name, not what is sent to it.** A listed host that takes uploads from
+  anyone is a way out for whatever a command can read. List the hosts you
+  would trust with the project.
+- **Each list has a key.** The address a command gets carries a key for its
+  list of hosts, so a command with a shorter list cannot use the proxy with
+  a longer one.
+- **On Linux** the sandbox has a network of its own and cannot reach a proxy
+  on the machine. uta starts the command through a bridge, which is uta
+  itself started again inside the sandbox; nothing has to be installed.
+
+With `network: full` sockets in the file system still stay closed (the
+Docker socket, an SSH agent): they lead to services that run unconfined.
 
 ## Who is trusted
 
@@ -472,7 +519,8 @@ Differences worth knowing:
   working directory, and what a model reads goes to the model's provider.
   uta names the files that look like secrets and leaves the decision to you:
   see [Secrets inside the project](#secrets-inside-the-project).
-- **It does not filter the network by site.** `full` is the whole internet.
+- **It does not look at what is sent.** `network: hosts` limits where a
+  command can connect, by name; `full` is the whole internet.
 - **It does not limit CPU, memory or disk.** A command can fill the working
   directory.
 - **It does not protect the working directory from the model.** That is

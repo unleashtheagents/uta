@@ -242,6 +242,9 @@ func TestProviderCommand(t *testing.T) {
 	if c, err = sb.Provider(ctx, "another", work, []string{"X=1"}, "cli", "-p"); err != nil {
 		t.Fatal(err)
 	}
+	if note := c.ProviderNote("another", "Error: authentication required"); note != "" {
+		t.Errorf("a CLI that was not confined got a note about the sandbox: %s", note)
+	}
 	asBefore("no section", c, "unconfined")
 
 	if c, err = sb.Provider(ctx, "cli", work, []string{"X=1"}, "cli", "-p"); err != nil {
@@ -259,6 +262,18 @@ func TestProviderCommand(t *testing.T) {
 	}
 	if !strings.Contains(args, "com.example.login") || !strings.Contains(args, "(allow network*)") {
 		t.Error("the profile lacks what the section adds")
+	}
+	// A confined CLI that fails says that it was confined, whatever the
+	// failure looks like: one that is kept from its login talks of logging
+	// in.
+	note := c.ProviderNote("cli", "Error: authentication required. Run 'cli login'.")
+	for _, want := range []string{`The CLI of the provider "cli" ran in the sandbox (seatbelt)`, "uta sandbox exec --provider cli", "confine: false"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("the note lacks %q: %s", want, note)
+		}
+	}
+	if got := c.ProviderNote("cli", "open "+filepath.Join(home, ".ssh", "id")+": operation not permitted"); !strings.Contains(got, "The rules hide "+filepath.Join(home, ".ssh", "id")) {
+		t.Errorf("the note does not name the file the rules hide: %s", got)
 	}
 
 	// Required: a provider that cannot be confined is refused, with the

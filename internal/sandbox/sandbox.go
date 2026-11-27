@@ -69,6 +69,9 @@ type Sandbox struct {
 	rules  map[string]*loadedRules
 	warned map[string]bool
 	tmp    string
+	// proxy is the way out for commands with "network: hosts"; it is
+	// started when the first one needs it.
+	proxy *proxy
 }
 
 type loadedRules struct {
@@ -98,12 +101,28 @@ func (s *Sandbox) Close() {
 		return
 	}
 	s.mu.Lock()
-	tmp := s.tmp
-	s.tmp = ""
+	tmp, proxy := s.tmp, s.proxy
+	s.tmp, s.proxy = "", nil
 	s.mu.Unlock()
 	if tmp != "" {
 		_ = os.RemoveAll(tmp)
 	}
+	proxy.close()
+}
+
+// wayOut returns the proxy for commands with "network: hosts", starting it
+// when this is the first.
+func (s *Sandbox) wayOut() (*proxy, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.proxy == nil {
+		p, err := startProxy()
+		if err != nil {
+			return nil, err
+		}
+		s.proxy = p
+	}
+	return s.proxy, nil
 }
 
 // rulesFor loads the rules of the project a command belongs to. They are
@@ -189,7 +208,7 @@ func (s *Sandbox) policy(rules *Rules, workdir string, env []string, commands bo
 	if commands {
 		base = append(os.Environ(), env...)
 	}
-	return rules.resolve(Scope{
+	scope := Scope{
 		Workdir:    workdir,
 		Tmp:        tmp,
 		Cache:      cache,
@@ -197,7 +216,20 @@ func (s *Sandbox) policy(rules *Rules, workdir string, env []string, commands bo
 		StateDir:   s.opts.StateDir,
 		UserHome:   userHome,
 		RuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
-	}, base), nil
+	}
+	var via *proxy
+	var right *grant
+	if commands && rules.Network == NetworkHosts {
+		if via, err = s.wayOut(); err != nil {
+			return nil, err
+		}
+		if right, scope.Proxy, err = via.grantFor(rules.Hosts); err != nil {
+			return nil, fmt.Errorf("sandbox: hosts: %w", err)
+		}
+	}
+	pol := rules.resolve(scope, base)
+	pol.via, pol.grant = via, right
+	return pol, nil
 }
 
 // Command is a command ready to run.
@@ -209,6 +241,9 @@ type Command struct {
 
 	policy  *Policy
 	release func()
+	// made is when the command was made: what the proxy refused since is
+	// what it refused this command, or one that ran beside it.
+	made time.Time
 	// uncovered is set for the CLI of a provider the rules do not confine.
 	uncovered bool
 }
@@ -341,10 +376,10 @@ func (s *Sandbox) confine(ctx context.Context, rules *Rules, workdir string, env
 		s.warnOnce("unconfined", "sandbox: commands run unconfined: "+missing.sentence()+
 			" Their environment is still filtered and the file tools still follow the rules. --sandbox off silences this.")
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		return finish(&Command{Cmd: cmd, policy: pol}), nil
+		return finish(&Command{Cmd: cmd, policy: pol, made: time.Now()}), nil
 	}
 
-	c := &Command{Confined: be.name, policy: pol}
+	c := &Command{Confined: be.name, policy: pol, made: time.Now()}
 	switch be.name {
 	case backendSeatbelt:
 		args := append([]string{"-p", seatbeltProfile(pol), "--"}, argv...)
@@ -358,6 +393,21 @@ func (s *Sandbox) confine(ctx context.Context, rules *Rules, workdir string, env
 		// Protected paths that do not exist cannot be mounted over; `uta
 		// sandbox show` lists them.
 		args, _ := bwrapArgs(pol, lookupPath)
+		if pol.via != nil {
+			// The sandbox has a network of its own. The command is started
+			// through a bridge from that network to the proxy's socket; the
+			// bridge is this program, which the rules may hide, and so is
+			// shown again, like the socket.
+			start, err := bridgeArgv(pol.via.port(), pol.via.socket())
+			if err != nil {
+				release()
+				return nil, err
+			}
+			self := canon(start[0])
+			args = append(args, "--ro-bind", self, self, "--ro-bind", pol.via.dir, pol.via.dir)
+			start[0] = self
+			argv = append(start, argv...)
+		}
 		c.Cmd = exec.CommandContext(ctx, be.bin, append(append(args, "--"), argv...)...)
 	}
 	return finish(c), nil
@@ -511,7 +561,7 @@ func (s *Sandbox) Describe(workdir string, env []string) string {
 	if _, missing := working(rules); missing != nil {
 		return ""
 	}
-	return "Commands run in a sandbox: " + limits(rules.Network) + " Use $TMPDIR for scratch files."
+	return "Commands run in a sandbox: " + limits(rules.Network, rules.Hosts) + " Use $TMPDIR for scratch files."
 }
 
 // noteSecrets says, once per project and run, that the working directory
@@ -558,13 +608,23 @@ func (s *Sandbox) noteSecrets(rules *Rules, workdir string, env []string) {
 		count, strings.Join(names, ", "), more, filepath.Join(".uta", FileName)))
 }
 
-func limits(n Network) string {
+func limits(n Network, hosts []string) string {
 	net := "the network is limited to this machine."
 	switch n {
 	case NetworkNone:
 		net = "there is no network."
 	case NetworkFull:
 		net = "the network is open."
+	case NetworkHosts:
+		if len(hosts) == 0 {
+			break
+		}
+		const shown = 8
+		names, more := hosts, ""
+		if len(names) > shown {
+			names, more = names[:shown], fmt.Sprintf(" and %d more", len(hosts)-shown)
+		}
+		net = "the network is limited to this machine and, through the proxy in $HTTPS_PROXY, these hosts: " + strings.Join(names, ", ") + more + "."
 	}
 	return "they can write only where the operator allows (normally the working directory and $TMPDIR), files that hold credentials are hidden, and " + net
 }
@@ -636,15 +696,49 @@ func (c *Command) Hint(output string) string {
 		return ""
 	}
 	blamed := c.policy.blame(output)
+	// What the proxy refused while the command ran is known, not guessed.
+	refused := c.policy.grant.refusedSince(c.made)
 	lower := strings.ToLower(output)
-	if len(blamed) == 0 && !containsAny(lower, fileDenials) && !containsAny(lower, otherDenials) {
+	if len(blamed) == 0 && len(refused) == 0 && !containsAny(lower, fileDenials) && !containsAny(lower, otherDenials) {
 		return ""
 	}
-	note := "[uta sandbox] This command ran in a sandbox: " + limits(c.policy.Network)
+	note := "[uta sandbox] This command ran in a sandbox: " + limits(c.policy.Network, c.policy.Hosts)
 	for _, b := range blamed {
 		note += " " + b
 	}
+	if len(refused) > 0 {
+		const shown = 5
+		more := ""
+		if len(refused) > shown {
+			refused, more = refused[:shown], fmt.Sprintf(" and %d more", len(refused)-shown)
+		}
+		note += " The proxy refused " + strings.Join(refused, ", ") + more + ": not on the list of hosts."
+	}
 	return note + " If the error above comes from that, do not try to get around it: work inside the working directory, or say which access the task needs."
+}
+
+// ProviderNote returns what to add to the error of a provider's CLI that
+// failed while it was confined, and "" when it was not confined. A CLI that
+// is kept from its login fails with words about logging in, and nothing in
+// them points at the sandbox; so whoever reads the failure is told that
+// there was one, what it refused if that is known, and how to find out.
+func (c *Command) ProviderNote(name, output string) string {
+	if c == nil || c.Confined == "" || c.policy == nil {
+		return ""
+	}
+	note := fmt.Sprintf("\n[uta sandbox] The CLI of the provider %q ran in the sandbox (%s).", name, c.Confined)
+	for _, b := range c.policy.blame(output) {
+		note += " " + b
+	}
+	if refused := c.policy.grant.refusedSince(c.made); len(refused) > 0 {
+		const shown = 5
+		more := ""
+		if len(refused) > shown {
+			refused, more = refused[:shown], fmt.Sprintf(" and %d more", len(refused)-shown)
+		}
+		note += " The proxy refused " + strings.Join(refused, ", ") + more + ": not on the list of hosts."
+	}
+	return note + fmt.Sprintf(" If the CLI works outside uta, `uta sandbox exec --provider %s -- <its command>` shows what the sandbox keeps from it, and `confine: false` in its section of the sandbox rules runs it as before.", name)
 }
 
 // blameLimits bound the work blame does on the output of one command.
@@ -740,9 +834,11 @@ type Status struct {
 	NoRules bool `json:"no_rules,omitempty"`
 	// Cause and Fix are what the rules know about Reason: why this system
 	// cannot confine a command, and what to do about it.
-	Cause   string   `json:"cause,omitempty"`
-	Fix     string   `json:"fix,omitempty"`
-	Network Network  `json:"network"`
+	Cause   string  `json:"cause,omitempty"`
+	Fix     string  `json:"fix,omitempty"`
+	Network Network `json:"network"`
+	// Hosts are what "network: hosts" reaches.
+	Hosts   []string `json:"hosts,omitempty"`
 	Checks  bool     `json:"checks"`
 	Workdir string   `json:"workdir"`
 	Sources []string `json:"sources"`
@@ -797,6 +893,9 @@ func (s *Sandbox) StatusFor(provider, workdir string, env []string) (Status, err
 	}
 	st.Workdir = pol.Workdir
 	st.View = pol.View()
+	if rules.Network == NetworkHosts {
+		st.Hosts = pol.Hosts
+	}
 	kept := map[string]string{}
 	for _, kv := range pol.Env {
 		name, value, _ := strings.Cut(kv, "=")

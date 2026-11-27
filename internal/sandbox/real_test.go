@@ -9,8 +9,12 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -595,5 +599,113 @@ func TestRealProviderIsConfined(t *testing.T) {
 	// A command is not the provider: it is not given the provider's files.
 	if out, err := e.sh(`cat "$HOME/.cli/settings.json"`); err == nil || out == "settings" {
 		t.Errorf("a command read the provider's settings: %q", out)
+	}
+}
+
+// TestBridgeHelper is the bridge to the proxy when the program is this test
+// and not uta (see bridgeArgv). It runs inside the sandbox.
+func TestBridgeHelper(t *testing.T) {
+	if os.Getenv("UTA_SANDBOX_BRIDGE") != "1" {
+		t.Skip("only runs as a helper of TestRealNetworkHosts")
+	}
+	os.Exit(Bridge(flag.Args(), os.Stderr))
+}
+
+// TestHostsHelper is the confined program of TestRealNetworkHosts: it asks
+// for pages the way any program does, with the proxy from its environment.
+func TestHostsHelper(t *testing.T) {
+	if os.Getenv("UTA_SANDBOX_HOSTS_PROBE") != "1" {
+		t.Skip("only runs as a helper of TestRealNetworkHosts")
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	get := func(name, target string) {
+		resp, err := client.Get(target)
+		if err != nil {
+			fmt.Printf("%s=error %v\n", name, err)
+			return
+		}
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(resp.Body)
+		fmt.Printf("%s=%d %s\n", name, resp.StatusCode, strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0]))
+	}
+	get("listed", "http://allowed.test/")
+	get("unlisted", "http://denied.test/")
+	// Past the proxy: straight to the server, and straight to an address
+	// that is not on this machine.
+	dial := func(name, addr string) {
+		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			fmt.Printf("%s=no\n", name)
+			return
+		}
+		conn.Close()
+		fmt.Printf("%s=yes\n", name)
+	}
+	dial("direct", os.Getenv("UTA_PROBE_HOST"))
+	dial("remote", "192.0.2.1:9")
+}
+
+// "network: hosts" in the real sandbox: a confined program reaches a listed
+// host through the proxy, is refused another, and has no way around.
+func TestRealNetworkHosts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "page of "+r.Host) }))
+	defer server.Close()
+	addr := server.Listener.Addr().String()
+
+	e := newReal(t, Options{}, "a.txt")
+	e.rules("network: hosts\nhosts: [allowed.test]\n")
+	via, err := e.sb.wayOut()
+	if err != nil {
+		t.Fatal(err)
+	}
+	internet(via, map[string]string{"allowed.test:80": addr, "denied.test:80": addr})
+	// The bridge is uta started again inside the sandbox; here it is this
+	// test.
+	old := bridgeArgv
+	bridgeArgv = func(port int, socket string) ([]string, error) {
+		return []string{os.Args[0], "-test.run=^TestBridgeHelper$", "--", fmt.Sprint(port), socket, "--"}, nil
+	}
+	t.Cleanup(func() { bridgeArgv = old })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	env := []string{"UTA_SANDBOX_BRIDGE=1", "UTA_SANDBOX_HOSTS_PROBE=1", "UTA_PROBE_HOST=" + addr}
+	c, err := e.sb.Command(ctx, e.work, env, os.Args[0], "-test.run=^TestHostsHelper$", "-test.v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Release()
+	out, runErr := c.CombinedOutput()
+	got := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			got[k] = v
+		}
+	}
+	if len(got) < 4 {
+		t.Fatalf("the probe did not run: %v\n%s", runErr, out)
+	}
+	if got["listed"] != "200 page of allowed.test" {
+		t.Errorf("a listed host: %q, want the page", got["listed"])
+	}
+	if !strings.HasPrefix(got["unlisted"], "403 uta sandbox: denied.test:80 is not on the list") {
+		t.Errorf("a host that is not listed: %q, want the proxy's refusal", got["unlisted"])
+	}
+	if got["remote"] != "no" {
+		t.Errorf("past the proxy to another machine: %q", got["remote"])
+	}
+	// The server of this test is on this machine. On macOS "this machine"
+	// is in reach of the sandbox; on Linux the sandbox has a network of its
+	// own and the proxy is the only door.
+	wantDirect := "yes"
+	if runtime.GOOS == "linux" {
+		wantDirect = "no"
+	}
+	if got["direct"] != wantDirect {
+		t.Errorf("past the proxy to this machine: %q, want %q", got["direct"], wantDirect)
+	}
+	// The note for the command names what the proxy refused.
+	if hint := c.Hint(string(out)); !strings.Contains(hint, "The proxy refused denied.test:80") {
+		t.Errorf("the note does not name the refused host: %q", hint)
 	}
 }

@@ -16,6 +16,11 @@ name: sandbox
 #   linux, sysctl     the same runner with the restriction switched off for
 #                     the whole system, the alternative docs/sandbox.md names.
 #   macos             Seatbelt.
+#
+# The linux and macos jobs also run "network: hosts" with the real binary
+# against real hosts: a listed host is reached through uta's proxy (on
+# Linux through the bridge into the sandbox's own network), another is
+# refused, and there is no way past the proxy.
 #   container         a plain container cannot confine and uta must say so;
 #                     started with the options uta names, it can. Where the
 #                     machine that runs the container is Ubuntu 24.04, uta
@@ -128,6 +133,23 @@ jobs:
             fi
           done
           test ! -e "$outside" && test ! -e .uta && test ! -e .git/hooks/pre-commit && test ! -e /tmp/uta-sandbox-tmp
+      - name: "network: hosts, with the real binary and real hosts"
+        if: matrix.expect == 'confined'
+        run: |
+          cd "$(mktemp -d)" && git init -q . && mkdir .uta
+          printf 'network: hosts\nhosts: [example.com]\n' > .uta/sandbox.yaml
+          # A listed host is reached, through the proxy and the bridge.
+          uta --sandbox require sandbox exec -- 'curl -sS -m 30 -o /dev/null -w "%{http_code}" https://example.com' > code.txt
+          grep -qx 200 code.txt
+          # Another host is refused, and the note says which.
+          if uta --sandbox require sandbox exec -- 'curl -sS -m 30 -o /dev/null https://example.org' 2> refused.txt; then
+            echo "reached a host that is not listed"; exit 1
+          fi
+          grep -q 'The proxy refused example.org:443' refused.txt
+          # There is no way past the proxy.
+          if uta --sandbox require sandbox exec -- 'curl -sS -m 10 --noproxy "*" -o /dev/null https://example.com' 2>/dev/null; then
+            echo "reached a host past the proxy"; exit 1
+          fi
       - name: tests
         run: |
           if [ "${{ matrix.expect }}" = confined ]; then export UTA_SANDBOX_TEST=require; fi
@@ -174,6 +196,20 @@ jobs:
             fi
           done
           test ! -e "$outside" && test ! -e .uta && test ! -e .git/hooks/pre-commit && test -d .git && test ! -e /tmp/uta-sandbox-tmp
+      - name: "network: hosts, with the real binary and real hosts"
+        run: |
+          uta="$PWD/uta-ci"
+          cd "$(mktemp -d)" && git init -q . && mkdir .uta
+          printf 'network: hosts\nhosts: [example.com]\n' > .uta/sandbox.yaml
+          "$uta" --sandbox require sandbox exec -- 'curl -sS -m 30 -o /dev/null -w "%{http_code}" https://example.com' > code.txt
+          grep -qx 200 code.txt
+          if "$uta" --sandbox require sandbox exec -- 'curl -sS -m 30 -o /dev/null https://example.org' 2> refused.txt; then
+            echo "reached a host that is not listed"; exit 1
+          fi
+          grep -q 'The proxy refused example.org:443' refused.txt
+          if "$uta" --sandbox require sandbox exec -- 'curl -sS -m 10 --noproxy "*" -o /dev/null https://example.com' 2>/dev/null; then
+            echo "reached a host past the proxy"; exit 1
+          fi
       - name: tests
         run: go test -count=1 $PACKAGES
 

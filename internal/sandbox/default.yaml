@@ -17,6 +17,7 @@
 #   {git_dir}         the repository's git directory, when there is one
 #   {git_common_dir}  the same, shared by all worktrees of the repository
 #   {runtime_dir}     $XDG_RUNTIME_DIR
+#   {proxy}           the address of uta's proxy, with network: hosts
 #
 # An entry whose placeholder has no value on this machine is skipped.
 #
@@ -26,7 +27,7 @@
 version: 1
 
 mode: auto # off | auto (confine where the system can) | require (refuse to run unconfined)
-network: local # none | local (this machine only) | full
+network: local # none | local (this machine only) | hosts (and the hosts under hosts:) | full
 checks: true # verify commands and workflow gates run in the sandbox too: they execute what the model wrote
 
 write:

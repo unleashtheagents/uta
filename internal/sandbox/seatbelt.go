@@ -34,22 +34,28 @@ const seatbeltLocalNetwork = `(allow network-bind (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
 `
 
-// seatbeltFullNetwork opens the network, with what name lookup and
-// certificate checks need. Sockets in the file system stay closed except
-// the name resolver's: they lead to services that run unconfined (an SSH
-// agent, a container daemon).
+// seatbeltTrust lets a program ask the system whether a server's
+// certificate can be trusted. Without it an encrypted connection to a
+// server whose certificate the program's own list does not cover fails.
+const seatbeltTrust = `(allow mach-lookup
+  (global-name "com.apple.trustd")
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.TrustEvaluationAgent")
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.ocspd"))
+`
+
+// seatbeltFullNetwork opens the network, with what looking up a name
+// needs. Sockets in the file system stay closed except the name
+// resolver's: they lead to services that run unconfined (an SSH agent, a
+// container daemon).
 const seatbeltFullNetwork = `(allow network*)
 (allow system-socket)
 (allow mach-lookup
   (global-name "com.apple.dnssd.service")
   (global-name "com.apple.SystemConfiguration.configd")
   (global-name "com.apple.SystemConfiguration.DNSConfiguration")
-  (global-name "com.apple.networkd")
-  (global-name "com.apple.trustd")
-  (global-name "com.apple.trustd.agent")
-  (global-name "com.apple.TrustEvaluationAgent")
-  (global-name "com.apple.SecurityServer")
-  (global-name "com.apple.ocspd"))
+  (global-name "com.apple.networkd"))
 (deny network* (regex #"^/"))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
 `
@@ -90,8 +96,14 @@ func seatbeltProfile(p *Policy) string {
 	switch p.Network {
 	case NetworkLocal:
 		b.WriteString(seatbeltLocalNetwork)
+	case NetworkHosts:
+		// The way out is the proxy on this machine. The connection through
+		// it is the program's own, and so is checking the certificate.
+		b.WriteString(seatbeltLocalNetwork)
+		b.WriteString(seatbeltTrust)
 	case NetworkFull:
 		b.WriteString(seatbeltFullNetwork)
+		b.WriteString(seatbeltTrust)
 	}
 	return b.String()
 }

@@ -174,6 +174,9 @@ func (a *Agy) runHeadless(ctx context.Context, prompt, resumeID string, opts pro
 		}
 		stderr := strings.TrimSpace(stderrBuf.String())
 		low := strings.ToLower(stderr)
+		// The kind of failure is read from what the CLI said; what the
+		// sandbox has to add comes after.
+		stderr += confined.ProviderNote(a.Name(), stderr)
 		switch {
 		case strings.Contains(low, "quota") ||
 			strings.Contains(low, "rate limit") ||

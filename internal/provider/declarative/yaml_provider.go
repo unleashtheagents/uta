@@ -240,6 +240,9 @@ func (p *Provider) run(ctx context.Context, prompt, resumeID string, opts provid
 		}
 		stderr := strings.TrimSpace(stderrBuf.String())
 		low := strings.ToLower(stderr)
+		// The kind of failure is read from what the CLI said; what the
+		// sandbox has to add comes after.
+		stderr += confined.ProviderNote(p.desc.Name, stderr)
 		switch {
 		case strings.Contains(low, "auth") || strings.Contains(low, "unauthorized") || strings.Contains(low, "api key"):
 			return result, fmt.Errorf("%s: %w: %s", p.desc.Name, provider.ErrAuth, stderr)

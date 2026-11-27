@@ -51,6 +51,9 @@ type Scope struct {
 	UserHome string
 	// RuntimeDir is $XDG_RUNTIME_DIR.
 	RuntimeDir string
+	// Proxy is the address of the proxy for "network: hosts", empty with
+	// any other network.
+	Proxy string
 }
 
 // Policy is a set of rules resolved for one working directory: every path
@@ -70,6 +73,12 @@ type Policy struct {
 	Env []string
 	// Seatbelt holds lines the rules add to the macOS profile.
 	Seatbelt []string
+	// Hosts are what "network: hosts" reaches.
+	Hosts []string
+	// grant is the right to reach them through the proxy, and via says
+	// where the proxy is; both are nil with any other network.
+	grant *grant
+	via   *proxy
 
 	rules []pathRule
 }
@@ -90,6 +99,7 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 		"git_dir":        gitDir,
 		"git_common_dir": gitCommon,
 		"runtime_dir":    sc.RuntimeDir,
+		"proxy":          sc.Proxy,
 	}
 
 	fixed := false
@@ -128,8 +138,34 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 			p.Seatbelt = append(p.Seatbelt, line)
 		}
 	}
+	p.Hosts = append([]string(nil), r.Hosts...)
 	p.Env = r.environ(base, vars, p.Tmp)
+	if sc.Proxy != "" {
+		// Programs take the way out from these variables. The ones that do
+		// not have no other: the sandbox lets nothing else through. What is
+		// on this machine is reached directly.
+		direct := "localhost,127.0.0.1,::1"
+		p.Env = setEnv(p.Env, "HTTPS_PROXY", sc.Proxy, "HTTP_PROXY", sc.Proxy, "https_proxy", sc.Proxy, "http_proxy", sc.Proxy,
+			"NO_PROXY", direct, "no_proxy", direct)
+	}
 	return p
+}
+
+// setEnv returns env with the given names set to the given values.
+func setEnv(env []string, pairs ...string) []string {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		name, value := pairs[i], pairs[i+1]
+		found := false
+		for j, kv := range env {
+			if strings.HasPrefix(kv, name+"=") {
+				env[j], found = name+"="+value, true
+			}
+		}
+		if !found {
+			env = append(env, name+"="+value)
+		}
+	}
+	return env
 }
 
 // addRule records a rule for target. A deny also covers the name itself

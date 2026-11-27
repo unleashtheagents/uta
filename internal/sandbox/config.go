@@ -60,6 +60,9 @@ const (
 	// NetworkLocal is the loopback interface only, which is what tests that
 	// start a server on 127.0.0.1 need.
 	NetworkLocal Network = "local"
+	// NetworkHosts is the loopback interface and the hosts the rules list
+	// by name, through a proxy uta runs.
+	NetworkHosts Network = "hosts"
 	// NetworkFull is unrestricted.
 	NetworkFull Network = "full"
 )
@@ -72,10 +75,12 @@ func parseNetwork(s string) (Network, error) {
 		return NetworkNone, nil
 	case "local", "localhost", "loopback":
 		return NetworkLocal, nil
+	case "hosts", "listed", "allowlist":
+		return NetworkHosts, nil
 	case "full", "on", "true", "yes":
 		return NetworkFull, nil
 	}
-	return "", fmt.Errorf("network %q is not one of none, local, full", s)
+	return "", fmt.Errorf("network %q is not one of none, local, hosts, full", s)
 }
 
 // Config is a rules file.
@@ -107,6 +112,9 @@ type Config struct {
 // and one for each provider it names.
 type Access struct {
 	Network string `yaml:"network"`
+	// Hosts lists the hosts "network: hosts" reaches, by name: example.com,
+	// *.example.com, each with :port or :* if it is not a port of the web.
+	Hosts []string `yaml:"hosts"`
 	// Write lists the paths that may be written. Everything else is
 	// read-only.
 	Write []string `yaml:"write"`
@@ -191,6 +199,8 @@ type Rules struct {
 // access is what a set of rules lets a program touch.
 type access struct {
 	Network Network
+	// Hosts are what "network: hosts" reaches.
+	Hosts []string
 
 	Write, DenyWrite, DenyRead, Read []string
 
@@ -247,6 +257,7 @@ func (r *Rules) forProvider(name string) (rules *Rules, why string) {
 func (a *access) with(b *access) access {
 	out := access{
 		Network:   a.Network,
+		Hosts:     append([]string(nil), a.Hosts...),
 		Write:     append([]string(nil), a.Write...),
 		DenyWrite: append([]string(nil), a.DenyWrite...),
 		DenyRead:  append([]string(nil), a.DenyRead...),
@@ -265,7 +276,7 @@ func (a *access) with(b *access) access {
 		from []string
 	}{
 		{&out.Write, b.Write}, {&out.DenyWrite, b.DenyWrite}, {&out.DenyRead, b.DenyRead}, {&out.Read, b.Read},
-		{&out.EnvDrop, b.EnvDrop}, {&out.EnvKeep, b.EnvKeep}, {&out.Seatbelt, b.Seatbelt},
+		{&out.EnvDrop, b.EnvDrop}, {&out.EnvKeep, b.EnvKeep}, {&out.Seatbelt, b.Seatbelt}, {&out.Hosts, b.Hosts},
 	} {
 		for _, entry := range list.from {
 			*list.to = appendUnique(*list.to, entry)
@@ -495,6 +506,13 @@ func (a *access) add(cfg *Access, source string, layer int) error {
 	if network != "" {
 		a.Network = network
 	}
+	for _, entry := range cfg.Hosts {
+		entry = strings.TrimSpace(entry)
+		if _, err := parseHost(entry); err != nil {
+			return fmt.Errorf("hosts: %q: %w", entry, err)
+		}
+		a.Hosts = appendUnique(a.Hosts, strings.ToLower(entry))
+	}
 	if a.origin == nil {
 		a.origin = map[string]ruleOrigin{}
 	}
@@ -623,8 +641,12 @@ version: 1
 # off | auto | require. "require" refuses to run a command that cannot be confined.
 # mode: auto
 
-# none | local (this machine only) | full
+# none | local (this machine only) | hosts (this machine and the hosts
+# listed under hosts:) | full
 # network: local
+# hosts:
+#   - "proxy.golang.org"
+#   - "*.npmjs.org"
 
 # Verify commands and workflow gates run in the sandbox too.
 # checks: true

@@ -215,6 +215,9 @@ func (g *Gemini) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 		}
 		stderr := strings.TrimSpace(stderrBuf.String())
 		low := strings.ToLower(stderr)
+		// The kind of failure is read from what the CLI said; what the
+		// sandbox has to add comes after.
+		stderr += confined.ProviderNote(g.Name(), stderr)
 		// Order matters: quota signals are checked BEFORE auth signals
 		// because Gemini's 429 responses include the raw "Authorization:"
 		// header in their stderr dumps, and a naive contains("auth") match

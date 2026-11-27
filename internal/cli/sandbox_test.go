@@ -427,3 +427,38 @@ func TestSandboxForAProvider(t *testing.T) {
 		t.Errorf("exec --provider wrote the provider's settings: code=%d err=%v\n%s", code, err, out)
 	}
 }
+
+func TestSandboxShowsTheHosts(t *testing.T) {
+	work := sandboxEnv(t)
+	if err := os.MkdirAll(filepath.Join(work, ".uta"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte("network: hosts\nhosts: [proxy.golang.org, '*.npmjs.org']\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runSandbox(t, "show")
+	if err != nil || !strings.Contains(out, "network:   hosts (this machine, and through uta's proxy: proxy.golang.org, *.npmjs.org)") {
+		t.Errorf("show: %v\n%s", err, out)
+	}
+	if st := sandboxStatus(t); st.Network != sandbox.NetworkHosts || len(st.Hosts) != 2 {
+		t.Errorf("json: network=%s hosts=%v", st.Network, st.Hosts)
+	}
+	// The variables a command gets a value for include the way out.
+	if !strings.Contains(out, "HTTPS_PROXY=http://uta:") {
+		t.Errorf("show does not list the proxy among the variables:\n%s", out)
+	}
+}
+
+// The bridge is started by uta inside the sandbox, where uta's home cannot
+// be seen: it must work without opening anything of uta's.
+func TestSandboxBridgeCommand(t *testing.T) {
+	t.Setenv("UTA_HOME", filepath.Join(t.TempDir(), "does", "not", "exist"))
+	root := newSandboxCmd()
+	bridge, _, err := root.Find([]string{"bridge"})
+	if err != nil || bridge.Name() != "bridge" || !bridge.Hidden {
+		t.Fatalf("no hidden bridge command: %v", err)
+	}
+	if out, code, err := runSandbox(t, "bridge"); err != nil || code != 2 || !strings.Contains(out, "started by uta") {
+		t.Errorf("bridge without arguments: code=%d err=%v\n%s", code, err, out)
+	}
+}

@@ -215,6 +215,9 @@ func (c *Claude) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 		}
 		stderr := strings.TrimSpace(stderrBuf.String())
 		low := strings.ToLower(stderr)
+		// The kind of failure is read from what the CLI said; what the
+		// sandbox has to add comes after.
+		stderr += confined.ProviderNote(c.Name(), stderr)
 		// Order matters: quota / rate-limit signals come BEFORE auth signals
 		// so a 429 response that happens to contain "Authorization:" header
 		// text isn't misclassified as an auth failure.

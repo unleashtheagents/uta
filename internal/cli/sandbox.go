@@ -48,7 +48,7 @@ A provider that is a CLI of its own runs its own tools, so the whole CLI is
 run in the sandbox where the rules have a section for it (claude and agy on
 macOS). --provider shows, explains and tries what applies to one.`,
 	}
-	cmd.AddCommand(newSandboxShowCmd(), newSandboxWhyCmd(), newSandboxExecCmd(), newSandboxInitCmd())
+	cmd.AddCommand(newSandboxShowCmd(), newSandboxWhyCmd(), newSandboxExecCmd(), newSandboxInitCmd(), newSandboxBridgeCmd())
 	return cmd
 }
 
@@ -104,7 +104,7 @@ func newSandboxShowCmd() *cobra.Command {
 				fmt.Fprintf(out, "to fix:    %s\n", strings.ReplaceAll(st.Fix, "\n", "\n           "))
 			}
 			fmt.Fprintf(out, "mode:      %s\n", st.Mode)
-			fmt.Fprintf(out, "network:   %s\n", networkText(st.Network))
+			fmt.Fprintf(out, "network:   %s\n", networkText(st.Network, st.Hosts))
 			fmt.Fprintf(out, "checks:    %s\n", map[bool]string{true: "verify commands and workflow gates run in the sandbox", false: "verify commands and workflow gates run unconfined"}[st.Checks])
 			fmt.Fprintf(out, "workdir:   %s\n", st.Workdir)
 			fmt.Fprintf(out, "rules:     %s\n", strings.Join(st.Sources, ", "))
@@ -220,14 +220,38 @@ func verdictText(v sandbox.Verdict, write bool) string {
 	return "no   " + v.Rule.String()
 }
 
-func networkText(n sandbox.Network) string {
+func networkText(n sandbox.Network, hosts []string) string {
 	switch n {
 	case sandbox.NetworkNone:
 		return "none"
 	case sandbox.NetworkFull:
 		return "full"
+	case sandbox.NetworkHosts:
+		if len(hosts) == 0 {
+			return "hosts (this machine only: no host is listed under hosts:)"
+		}
+		return "hosts (this machine, and through uta's proxy: " + strings.Join(hosts, ", ") + ")"
 	}
 	return "local (this machine only)"
+}
+
+// newSandboxBridgeCmd is what uta starts a command through, inside the
+// sandbox, when the command has "network: hosts" and the sandbox a network
+// of its own. It is not for people, and it must not open uta's database:
+// inside the sandbox uta's home cannot be seen.
+func newSandboxBridgeCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:                "bridge <port> <socket> -- <command> [args...]",
+		Short:              "run a command behind a bridge to uta's proxy (started by uta, inside the sandbox)",
+		Hidden:             true,
+		DisableFlagParsing: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if code := sandbox.Bridge(args, cmd.ErrOrStderr()); code != 0 {
+				return &exitError{code: code}
+			}
+			return nil
+		},
+	}
 }
 
 func newSandboxExecCmd() *cobra.Command {
