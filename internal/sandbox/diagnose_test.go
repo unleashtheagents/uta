@@ -9,47 +9,73 @@ import (
 	"testing"
 )
 
-// diagnosisRules are rules that know nothing but the given entries, so a
-// test does not depend on which of the built-in ones apply to the machine
-// it runs on.
+// fakeSystem replaces what a diagnosis looks at: files maps a path to its
+// content and env a variable to its value. Without it a test would depend
+// on the machine it runs on: on Ubuntu the built-in reason for AppArmor
+// applies to any failure of bubblewrap.
+func fakeSystem(t *testing.T, files, env map[string]string) {
+	t.Helper()
+	old := system
+	system.readFile = func(p string) ([]byte, error) {
+		if content, ok := files[p]; ok {
+			return []byte(content), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	system.exists = func(p string) bool { _, ok := files[p]; return ok }
+	system.getenv = func(name string) string { return env[name] }
+	t.Cleanup(func() { system = old })
+}
+
+// diagnosisRules are rules that know nothing but the given entries.
 func diagnosisRules(t *testing.T, entries string) *Rules {
 	t.Helper()
 	return mustRules(t, "extends: none\ndiagnose:\n"+entries)
 }
 
 func TestDiagnoseConditions(t *testing.T) {
-	dir := tree(t, "one", "zero", "sub/")
-	for name, content := range map[string]string{"one": "1\n", "zero": "0\n"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("UTA_TEST_DIAGNOSE_SET", "yes")
-	t.Setenv("UTA_TEST_DIAGNOSE_EMPTY", "")
-	p := func(name string) string { return filepath.Join(dir, name) }
-
+	fakeSystem(t, map[string]string{"/sys/one": "1\n", "/sys/zero": "0\n", "/sys/dir": ""}, map[string]string{"SET": "yes", "EMPTY": ""})
 	for name, tc := range map[string]struct {
 		entry string
 		want  bool
 	}{
 		"output, other case":      {`{output: "UID MAP", say: x}`, true},
 		"output, absent":          {`{output: "seccomp", say: x}`, false},
-		"file exists":             {`{file: "` + p("one") + `", say: x}`, true},
-		"directory exists":        {`{file: "` + p("sub") + `", say: x}`, true},
-		"file missing":            {`{file: "` + p("none") + `", say: x}`, false},
-		"content equal":           {`{file: "` + p("one") + `", equals: "1", say: x}`, true},
-		"content differs":         {`{file: "` + p("zero") + `", equals: "1", say: x}`, false},
-		"content of nothing":      {`{file: "` + p("none") + `", equals: "", say: x}`, false},
-		"variable set":            {`{env: UTA_TEST_DIAGNOSE_SET, say: x}`, true},
-		"variable empty":          {`{env: UTA_TEST_DIAGNOSE_EMPTY, say: x}`, false},
-		"variable unset":          {`{env: UTA_TEST_DIAGNOSE_UNSET, say: x}`, false},
-		"all hold":                {`{output: "uid map", file: "` + p("one") + `", equals: "1", env: UTA_TEST_DIAGNOSE_SET, say: x}`, true},
-		"one of several does not": {`{output: "uid map", file: "` + p("zero") + `", equals: "1", say: x}`, false},
+		"file exists":             {`{file: /sys/one, say: x}`, true},
+		"file missing":            {`{file: /sys/none, say: x}`, false},
+		"content equal":           {`{file: /sys/one, equals: "1", say: x}`, true},
+		"content differs":         {`{file: /sys/zero, equals: "1", say: x}`, false},
+		"content of nothing":      {`{file: /sys/none, equals: "", say: x}`, false},
+		"empty content":           {`{file: /sys/dir, equals: "", say: x}`, true},
+		"variable set":            {`{env: SET, say: x}`, true},
+		"variable empty":          {`{env: EMPTY, say: x}`, false},
+		"variable unset":          {`{env: UNSET, say: x}`, false},
+		"all hold":                {`{output: "uid map", file: /sys/one, equals: "1", env: SET, say: x}`, true},
+		"one of several does not": {`{output: "uid map", file: /sys/zero, equals: "1", env: SET, say: x}`, false},
 	} {
 		got := diagnosisRules(t, "  - "+tc.entry+"\n").diagnose("bwrap: setting up uid map: Permission denied")
 		if (got != nil) != tc.want {
 			t.Errorf("%s: applies = %v, want %v", name, got != nil, tc.want)
 		}
+	}
+}
+
+// The real lookups, once: a file, its content, a variable.
+func TestDiagnoseLooksAtTheRealSystem(t *testing.T) {
+	dir := tree(t, "flag")
+	if err := os.WriteFile(filepath.Join(dir, "flag"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("UTA_TEST_DIAGNOSE", "yes")
+	r := diagnosisRules(t, `  - {file: "`+filepath.Join(dir, "flag")+`", equals: "1", env: UTA_TEST_DIAGNOSE, say: found}
+`)
+	if d := r.diagnose("anything"); d == nil || d.Say != "found" {
+		t.Errorf("got %+v", d)
+	}
+	r = diagnosisRules(t, `  - {file: "`+filepath.Join(dir, "missing")+`", say: found}
+`)
+	if d := r.diagnose("anything"); d != nil {
+		t.Errorf("a file that is not there applied: %+v", d)
 	}
 }
 
@@ -81,6 +107,7 @@ func TestDiagnoseEntriesAreChecked(t *testing.T) {
 }
 
 func TestDiagnoseLayers(t *testing.T) {
+	fakeSystem(t, nil, nil)
 	builtIn := len(DefaultRules().Diagnose)
 	if builtIn == 0 {
 		t.Fatal("the built-in rules know no reason")
@@ -97,22 +124,117 @@ func TestDiagnoseLayers(t *testing.T) {
 	}
 }
 
-// The built-in reasons that depend only on the message can be checked on
-// any machine.
+// The built-in reasons, on the systems they are written for. The messages
+// and the files are the ones the sandbox workflow printed on those systems.
 func TestBuiltInDiagnoses(t *testing.T) {
-	r := DefaultRules()
-	for message, want := range map[string]string{
-		"bubblewrap (bwrap) is not installed": "bubblewrap",
-		"seatbelt cannot confine a command here (sandbox-exec: sandbox_apply: Operation not permitted)": "inside a sandbox",
+	const (
+		appArmor  = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+		clone     = "/proc/sys/kernel/unprivileged_userns_clone"
+		maxUserNS = "/proc/sys/user/max_user_namespaces"
+		failed    = "bwrap cannot confine a command here "
+	)
+	ubuntu := map[string]string{appArmor: "1\n", clone: "1\n", maxUserNS: "55554\n"}
+	with := func(base map[string]string, extra ...string) map[string]string {
+		out := map[string]string{}
+		for k, v := range base {
+			out[k] = v
+		}
+		for _, name := range extra {
+			out[name] = ""
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		files   map[string]string
+		env     map[string]string
+		message string
+		// say is text of the cause, fix text of the fix; an empty say means
+		// that no reason may apply.
+		say, fix string
+	}{
+		"bubblewrap missing": {
+			message: "bubblewrap (bwrap) is not installed",
+			say:     "bubblewrap is the program", fix: "bubblewrap",
+		},
+		"uta inside a sandbox on macOS": {
+			message: "seatbelt cannot confine a command here (sandbox-exec: sandbox_apply: Operation not permitted)",
+			say:     "inside a sandbox", fix: "--sandbox off",
+		},
+		"Ubuntu 24.04": {
+			files:   ubuntu,
+			message: failed + "(bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted)",
+			say:     "AppArmor", fix: "apparmor_parser -r /etc/apparmor.d/uta",
+		},
+		"Ubuntu, another bubblewrap": {
+			files:   ubuntu,
+			message: failed + "(bwrap: setting up uid map: Permission denied)",
+			say:     "AppArmor", fix: "apparmor_parser",
+		},
+		"Ubuntu, a failure not seen before": {
+			files:   ubuntu,
+			message: failed + "(bwrap: Can't mount proc on /newroot/proc: Operation not permitted)",
+			say:     "AppArmor", fix: "apparmor_parser",
+		},
+		"a plain container": {
+			files:   with(ubuntu, "/.dockerenv"),
+			message: failed + "(bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.)",
+			say:     "in a container", fix: "--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined",
+		},
+		"a container that may not mount": {
+			files:   with(nil, "/.dockerenv"),
+			message: failed + "(bwrap: Failed to make / slave: Permission denied)",
+			say:     "in a container", fix: "systempaths=unconfined",
+		},
+		// With the three options the container is out of the way, and what
+		// is left is the machine that runs it.
+		"a container with the three options on Ubuntu 24.04": {
+			files:   with(ubuntu, "/.dockerenv"),
+			message: failed + "(bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted)",
+			say:     "AppArmor", fix: "on the machine that runs the container",
+		},
+		"a Podman container": {
+			files:   with(nil, "/run/.containerenv"),
+			message: failed + "(bwrap: No permissions to create a new namespace)",
+			say:     "in a container", fix: "seccomp=unconfined",
+		},
+		"a pod": {
+			env:     map[string]string{"KUBERNETES_SERVICE_HOST": "10.0.0.1"},
+			message: failed + "(bwrap: No permissions to create a new namespace)",
+			say:     "in a container", fix: "seccomp=unconfined",
+		},
+		"user namespaces switched off for normal users": {
+			files:   map[string]string{clone: "0\n", maxUserNS: "100\n"},
+			message: failed + "(bwrap: No permissions to create a new namespace)",
+			say:     "normal user", fix: "kernel.unprivileged_userns_clone=1",
+		},
+		"user namespaces switched off": {
+			files:   map[string]string{maxUserNS: "0\n"},
+			message: failed + "(bwrap: No permissions to create a new namespace)",
+			say:     "not to allow user namespaces", fix: "user.max_user_namespaces",
+		},
+		"nothing known": {
+			files:   map[string]string{clone: "1\n", maxUserNS: "100\n"},
+			message: failed + "(bwrap: something new)",
+		},
+		// A sandbox that ran the command without confining it is not a
+		// question of permissions; no cause may be claimed for it.
+		"Ubuntu, but the failure is not one of permissions": {
+			files:   ubuntu,
+			message: "bwrap ran a command but did not confine it",
+		},
 	} {
-		d := r.diagnose(message)
-		if d == nil || !strings.Contains(d.Say, want) || d.Fix == "" {
-			t.Errorf("%q: got %+v, want a cause that names %q and a fix", message, d, want)
+		fakeSystem(t, tc.files, tc.env)
+		d := DefaultRules().diagnose(tc.message)
+		switch {
+		case tc.say == "" && d != nil:
+			t.Errorf("%s: got the cause %q, want none", name, d.Say)
+		case tc.say != "" && (d == nil || !strings.Contains(d.Say, tc.say) || !strings.Contains(d.Fix, tc.fix)):
+			t.Errorf("%s: got %+v, want a cause with %q and a fix with %q", name, d, tc.say, tc.fix)
 		}
 	}
-	for _, d := range r.Diagnose {
-		if d.Fix == "" {
-			t.Errorf("the built-in reason %q has no fix", d.Say)
+	for _, d := range DefaultRules().Diagnose {
+		if d.Fix == "" || d.Say == "" {
+			t.Errorf("a built-in reason is incomplete: %+v", d)
 		}
 	}
 }
@@ -120,6 +242,7 @@ func TestBuiltInDiagnoses(t *testing.T) {
 // A system that cannot confine says why and what to do, wherever it says
 // that it cannot.
 func TestUnavailableNamesTheCauseAndTheFix(t *testing.T) {
+	fakeSystem(t, nil, nil)
 	fakeBackend(t, backend{err: errors.New("bwrap cannot confine a command here (bwrap: setting up uid map: Permission denied)")})
 	work := tree(t, ".uta/sandbox.yaml")
 	rules := "diagnose:\n  - {output: \"uid map\", say: \"The kernel says no.\", fix: \"allow {exe}\\nthen try again\"}\n"
@@ -167,6 +290,7 @@ func TestUnavailableNamesTheCauseAndTheFix(t *testing.T) {
 // A failure the rules do not know is reported as it is, without a pointer
 // to a fix that does not exist.
 func TestUnavailableWithoutAKnownCause(t *testing.T) {
+	fakeSystem(t, nil, nil)
 	fakeBackend(t, backend{err: errors.New("something nobody has seen")})
 	sb := New(Options{UTAHome: tree(t, "x")})
 	defer sb.Close()

@@ -138,10 +138,13 @@ env:
 
 # Known reasons why a sandbox that is installed does not work on a system.
 # They are tried in order when the test command fails, and the first that
-# applies is shown. An entry applies when all it names holds: `output` is
-# text in the failure, `file` a file that must exist (with `equals`, that
-# is its content), `env` a variable that must be set. `{exe}` in `fix` is
-# the path of the running uta.
+# applies is shown, so the more specific ones come first. An entry applies
+# when all it names holds: `output` is text in the failure, `file` a file
+# that must exist (with `equals`, that is its content), `env` a variable
+# that must be set. `{exe}` in `fix` is the path of the running uta.
+#
+# What is said about Ubuntu and about containers is what the sandbox
+# workflow (.github/workflows/sandbox.yml) sees on those systems.
 diagnose:
   - output: "is not installed"
     say: "bubblewrap is the program that confines commands on Linux."
@@ -149,31 +152,50 @@ diagnose:
   - output: "sandbox_apply"
     say: "uta itself runs inside a sandbox, and macOS does not let a sandboxed program start another one."
     fix: "Start uta outside that sandbox, or rely on that one and pass --sandbox off."
-  - file: "/.dockerenv"
-    say: "uta runs in a container, and this one does not let a program create the namespaces bubblewrap needs."
+
+  # Ubuntu 23.10 to 25.04: a program gets a user namespace, but no rights
+  # inside it, unless an AppArmor profile says otherwise. The first thing
+  # bubblewrap then fails at is the network of the sandbox.
+  - &apparmor
+    output: "RTM_NEWADDR"
+    file: "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+    equals: "1"
+    say: "AppArmor on this system keeps a program from using user namespaces unless a profile allows it (Ubuntu 23.10 and later), and bubblewrap needs them."
+    fix: |-
+      Allow it for uta, once (when uta runs in a container: on the machine that runs the container):
+        printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile uta {exe} flags=(unconfined) {' '  userns,' '  include if exists <local/uta>' '}' | sudo tee /etc/apparmor.d/uta
+        sudo apparmor_parser -r /etc/apparmor.d/uta
+      docs/sandbox.md has the alternatives.
+  - <<: *apparmor
+    output: "uid map"
+
+  # A container: Docker's defaults keep a program from creating namespaces,
+  # from mounting, and from mounting /proc. Each of the three options lifts
+  # one of them.
+  - &container
+    file: "/.dockerenv"
+    say: "uta runs in a container, and the container does not let a program do what bubblewrap needs."
     fix: |-
       The container is a boundary of its own. To confine commands inside it too, start it with
         docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined ...
-      or with --privileged.
-  - file: "/run/.containerenv"
-    say: "uta runs in a container, and this one does not let a program create the namespaces bubblewrap needs."
-    fix: "The container is a boundary of its own. To confine commands inside it too, start it with the privileges bubblewrap needs (--privileged gives them)."
-  - env: "KUBERNETES_SERVICE_HOST"
-    say: "uta runs in a container, and this one does not let a program create the namespaces bubblewrap needs."
-    fix: "The container is a boundary of its own. To confine commands inside it too, the pod needs a security context that allows user namespaces (privileged: true gives it)."
-  - file: "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
-    equals: "1"
-    say: "AppArmor on this system lets a program create user namespaces only when a profile allows it (Ubuntu 23.10 and later), and bubblewrap needs them."
-    fix: |-
-      Allow it for uta, once:
-        printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile uta {exe} flags=(unconfined) {' '  userns,' '  include if exists <local/uta>' '}' | sudo tee /etc/apparmor.d/uta
-        sudo apparmor_parser -r /etc/apparmor.d/uta
-      (docs/sandbox.md has the alternatives.)
-  - file: "/proc/sys/kernel/unprivileged_userns_clone"
+  - &other_container
+    file: "/run/.containerenv"
+    say: "uta runs in a container, and the container does not let a program do what bubblewrap needs."
+    fix: "The container is a boundary of its own. To confine commands inside it too, start it with what Docker calls --security-opt seccomp=unconfined, apparmor=unconfined and systempaths=unconfined."
+  - <<: *other_container
+    file: ""
+    env: "KUBERNETES_SERVICE_HOST"
+
+  # Other systems that switch user namespaces off for normal users.
+  - <<: *apparmor
+    output: "bwrap cannot confine"
+  - output: "bwrap cannot confine"
+    file: "/proc/sys/kernel/unprivileged_userns_clone"
     equals: "0"
     say: "This kernel is set not to let a normal user create user namespaces, and bubblewrap needs them."
     fix: "sudo sysctl -w kernel.unprivileged_userns_clone=1   (a file in /etc/sysctl.d keeps it after a restart)"
-  - file: "/proc/sys/user/max_user_namespaces"
+  - output: "bwrap cannot confine"
+    file: "/proc/sys/user/max_user_namespaces"
     equals: "0"
     say: "This kernel is set not to allow user namespaces, and bubblewrap needs them."
     fix: "sudo sysctl -w user.max_user_namespaces=15000   (a file in /etc/sysctl.d keeps it after a restart)"

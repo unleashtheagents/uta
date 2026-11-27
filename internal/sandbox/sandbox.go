@@ -632,6 +632,18 @@ func working(rules *Rules) (backend, *unavailable) {
 	return be, missing
 }
 
+// system is what a diagnosis may look at. It is a variable so that tests
+// can describe a system they do not run on.
+var system = struct {
+	readFile func(string) ([]byte, error)
+	exists   func(string) bool
+	getenv   func(string) string
+}{
+	readFile: os.ReadFile,
+	exists:   func(p string) bool { _, err := os.Lstat(p); return err == nil },
+	getenv:   os.Getenv,
+}
+
 // diagnose returns the first known reason that applies to a sandbox that
 // failed with message, or nil.
 func (r *Rules) diagnose(message string) *Diagnosis {
@@ -641,18 +653,16 @@ func (r *Rules) diagnose(message string) *Diagnosis {
 		if d.Output != "" && !strings.Contains(message, strings.ToLower(d.Output)) {
 			continue
 		}
-		if d.Env != "" && os.Getenv(d.Env) == "" {
+		if d.Env != "" && system.getenv(d.Env) == "" {
 			continue
 		}
-		if d.File != "" && d.Equals == nil {
+		if d.File != "" && d.Equals == nil && !system.exists(d.File) {
 			// Only its presence counts; a directory or a file that cannot be
 			// read is present too.
-			if _, err := os.Lstat(d.File); err != nil {
-				continue
-			}
+			continue
 		}
 		if d.File != "" && d.Equals != nil {
-			data, err := os.ReadFile(d.File)
+			data, err := system.readFile(d.File)
 			if err != nil || strings.TrimSpace(string(data)) != strings.TrimSpace(*d.Equals) {
 				continue
 			}

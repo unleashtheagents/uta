@@ -5,16 +5,21 @@ name: sandbox
 # that finds no working sandbox is skipped there. These jobs run on the
 # systems we make a claim about, and fail where ci.yml would skip:
 #
-#   linux, as it is   a stock runner. Where it cannot confine (Ubuntu 24.04
-#                     keeps bubblewrap from creating user namespaces), uta
-#                     must name the cause and the fix, "auto" must run the
-#                     command with a warning and "require" must refuse.
+#   linux, as it is   a stock runner. Ubuntu 22.04 and 26.04 confine as they
+#                     are. Ubuntu 24.04 does not (AppArmor keeps bubblewrap
+#                     from using user namespaces): there uta must name the
+#                     cause and the fix, "auto" must run the command with a
+#                     warning and "require" must refuse.
 #   linux, fixed      the same runner after doing what `uta sandbox show`
 #                     says. The fix is taken from uta's own output, so what
 #                     is tested is what a user is told.
 #   linux, sysctl     the same runner with the restriction switched off for
 #                     the whole system, the alternative docs/sandbox.md names.
 #   macos             Seatbelt.
+#   container         a plain container cannot confine and uta must say so;
+#                     started with the options uta names, it can. Where the
+#                     machine that runs the container is Ubuntu 24.04, the
+#                     fix for that machine is needed as well.
 #
 # Where a job expects a sandbox, UTA_SANDBOX_TEST=require turns every skip
 # for a missing sandbox into a failure.
@@ -46,7 +51,7 @@ jobs:
           - { os: ubuntu-24.04, setup: as-it-is, expect: either }
           - { os: ubuntu-24.04, setup: fixed, expect: confined }
           - { os: ubuntu-24.04, setup: sysctl, expect: confined }
-          - { os: ubuntu-26.04, setup: as-it-is, expect: either }
+          - { os: ubuntu-26.04, setup: as-it-is, expect: confined }
     name: ${{ matrix.os }}, ${{ matrix.setup }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -173,9 +178,6 @@ jobs:
         run: go test -count=1 $PACKAGES
 
   container:
-    # uta inside a container. Docker keeps a program from creating the
-    # namespaces bubblewrap needs unless the container is started with more
-    # privileges, so a plain container cannot confine: uta must say so.
     strategy:
       fail-fast: false
       matrix:
@@ -198,20 +200,49 @@ jobs:
           RUN apt-get update -q && apt-get install -y -q --no-install-recommends bubblewrap git ca-certificates && useradd -m dev
           COPY uta sandbox.test /usr/local/bin/
           USER dev
+          RUN mkdir /home/dev/project && git init -q /home/dev/project
           WORKDIR /home/dev/project
           DOCKERFILE
           docker build -q -t uta-sandbox-ci ctx
-      - name: what each way of starting the container gives
+      - name: a plain container cannot confine, and uta says why
         run: |
-          try() {
-            echo "== docker run $*"
-            docker run --rm "$@" uta-sandbox-ci sh -c 'uta sandbox show 2>&1 | sed -n 1,4p' || echo "(exit $?)"
-          }
-          try
-          try --security-opt seccomp=unconfined
-          try --security-opt seccomp=unconfined --security-opt systempaths=unconfined
-          try --security-opt seccomp=unconfined --security-opt apparmor=unconfined
-          try --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined
-          try --cap-add SYS_ADMIN
-          try --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined
-          try --privileged
+          docker run --rm uta-sandbox-ci uta sandbox show | sed -n '1,8p'
+          docker run --rm uta-sandbox-ci uta sandbox show --json > plain.json
+          jq -e '.confined == false and (.cause | test("container")) and (.fix | test("docker run"))' plain.json >/dev/null
+      - name: started with the options uta names, it can
+        run: |
+          options=$(jq -r .fix plain.json | sed -n 's/^ *docker run \(.*\) \.\.\.$/\1/p')
+          echo "options: $options"
+          test -n "$options"
+          echo "OPTIONS=$options" >> "$GITHUB_ENV"
+          docker run --rm $options uta-sandbox-ci uta sandbox show --json > with.json
+          if jq -e .confined with.json >/dev/null; then
+            echo "confined"; echo "HOST_FIX=no" >> "$GITHUB_ENV"; exit 0
+          fi
+          # What is left is the machine that runs the container: uta must
+          # name it, and its fix, run on that machine, must be enough.
+          docker run --rm $options uta-sandbox-ci uta sandbox show | sed -n '1,8p'
+          jq -e '(.cause | test("AppArmor")) and (.fix | test("machine that runs the container"))' with.json >/dev/null
+          jq -r .fix with.json | sed -n 's/^  \+//p' > fix.sh
+          echo "--- running on the machine that runs the container:"; cat fix.sh
+          bash -e fix.sh
+          echo "HOST_FIX=yes" >> "$GITHUB_ENV"
+          docker run --rm $options uta-sandbox-ci uta sandbox show | sed -n '1,3p'
+          docker run --rm $options uta-sandbox-ci uta sandbox show --json > with.json
+          jq -e .confined with.json >/dev/null
+      - name: a confined command, with the real binary
+        run: |
+          docker run --rm $OPTIONS uta-sandbox-ci sh -ec '
+            uta --sandbox require sandbox exec -- "echo ok > inside.txt"
+            test -f inside.txt
+            for attempt in "echo no > /home/dev/outside" "mkdir .uta" "echo no > .git/hooks/pre-commit" "echo no > /tmp/uta-sandbox-tmp"; do
+              if uta --sandbox require sandbox exec -- "$attempt" 2>/dev/null; then
+                echo "the sandbox allowed: $attempt"; exit 1
+              fi
+            done
+            test ! -e /home/dev/outside && test ! -e .uta && test ! -e .git/hooks/pre-commit && test ! -e /tmp/uta-sandbox-tmp
+            echo "held"'
+      - name: tests
+        # The profile of the fix belongs to uta, not to the test binary.
+        if: env.HOST_FIX == 'no'
+        run: docker run --rm $OPTIONS -e UTA_SANDBOX_TEST=require uta-sandbox-ci sandbox.test
