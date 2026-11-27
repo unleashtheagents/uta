@@ -215,10 +215,16 @@ against the files that exist when a command starts. Placeholders:
 on this machine is skipped.
 
 **How the rules decide.** Everything can be read and nothing can be written,
-except as listed. For any file, the deepest path that contains it decides;
-when a deny and an allow name the same path, the deny decides. So
-`deny_read: [secrets]` with `read: [secrets/public]` hides `secrets/` and
+except as listed. For any file, the deepest path that contains it decides.
+So `deny_read: [secrets]` with `read: [secrets/public]` hides `secrets/` and
 shows `secrets/public/`.
+
+When two rules name the same path, the file that is read later decides: the
+built-in rules are read first, then `~/.uta/sandbox.yaml`, then the
+project's file. That is how `read: ["~/.config/gh"]` in your file gives back
+a path the built-in rules hide, and how a project can take back what your
+file gave. Within one file a deny decides. `uta sandbox why <path>` shows
+which rule decided and where it is written.
 
 **Modes.** `auto` confines commands where the system can and says once where
 it cannot. `require` refuses to run a command that cannot be confined; use

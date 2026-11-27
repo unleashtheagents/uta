@@ -120,11 +120,11 @@ func TestExplainResolvesLinksAndNamesTheRuleByItsPath(t *testing.T) {
 	}
 }
 
-// A rule two files name is credited to the first: the later file adds
-// nothing.
-func TestRuleSourceIsWhereItWasFirstWritten(t *testing.T) {
+// A rule two files name belongs to the later one: that is the file whose
+// word counts for the path.
+func TestRuleSourceIsWhereItWasLastWritten(t *testing.T) {
 	r := mustRules(t, "deny_read: ['~/.ssh', mine]\n", "deny_read: [mine, theirs]\n")
-	for entry, want := range map[string]string{"~/.ssh": "built-in rules", "mine": "file 1", "theirs": "file 2"} {
+	for entry, want := range map[string]string{"~/.gnupg": "built-in rules", "~/.ssh": "file 1", "mine": "file 2", "theirs": "file 2"} {
 		if got := r.sourceOf(kindDenyRead, entry); got != want {
 			t.Errorf("source of %q = %q, want %q", entry, got, want)
 		}
@@ -138,6 +138,57 @@ func TestRuleSourceIsWhereItWasFirstWritten(t *testing.T) {
 	}
 	if got := fresh.sourceOf(kindWrite, "out"); got != "file 1" {
 		t.Errorf("source after extends: none = %q", got)
+	}
+}
+
+// When two rules name the same path, the one written later decides. Without
+// that a rules file could not give back what the built-in rules hide, and
+// a project could not take back what the user's file gave.
+func TestALaterFileDecidesAboutTheSamePath(t *testing.T) {
+	work := tree(t, "a.txt", "vendor/x", "open/x", "both/x")
+	home := tree(t, ".ssh/id", ".config/gh/hosts.yml", ".gnupg/key", "uta/credentials.env")
+	scope := Scope{Workdir: work, UserHome: home, UTAHome: filepath.Join(home, "uta")}
+	type access struct{ read, write bool }
+
+	for name, c := range map[string]struct {
+		files []string
+		path  string
+		want  access
+		by    string // the source of the rule that decides about reading
+	}{
+		"the built-in rules alone":           {nil, "~/.ssh/id", access{false, false}, "built-in rules"},
+		"a file gives back what they hide":   {[]string{"read: ['~/.ssh']\n"}, "~/.ssh/id", access{true, false}, "file 1"},
+		"and gives it back for writing":      {[]string{"write: ['~/.ssh']\n"}, "~/.ssh/id", access{true, true}, "file 1"},
+		"what it does not name stays hidden": {[]string{"read: ['~/.ssh']\n"}, "~/.gnupg/key", access{false, false}, "built-in rules"},
+		"the next file takes it back":        {[]string{"read: ['~/.ssh']\n", "deny_read: ['~/.ssh']\n"}, "~/.ssh/id", access{false, false}, "file 2"},
+		"and the other way round":            {[]string{"deny_read: [open]\n", "read: [open]\n"}, "open/x", access{true, false}, "file 2"},
+		"a later allow over an earlier deny": {[]string{"deny_write: [vendor]\n", "write: [vendor]\n"}, "vendor/x", access{true, true}, ""},
+		// The second file takes writing back, not reading: making a path
+		// writable also made it readable, and nothing later hides it again.
+		"a later deny over an earlier allow":   {[]string{"write: ['~/.config/gh']\n", "deny_write: ['~/.config/gh']\n"}, "~/.config/gh/hosts.yml", access{true, false}, "file 1"},
+		"in one file the deny decides":         {[]string{"deny_read: [both]\nread: [both]\n"}, "both/x", access{false, false}, "file 1"},
+		"the deeper path before the later one": {[]string{"read: ['~/.config/gh/hosts.yml']\n", "deny_read: ['~/.config']\n"}, "~/.config/gh/hosts.yml", access{true, false}, "file 1"},
+		// What holds always is read after every file.
+		"no file opens .uta":       {[]string{"write: ['.uta']\n"}, ".uta/permissions.yaml", access{true, false}, ""},
+		"no file shows uta's home": {[]string{"read: ['{uta_home}']\n"}, filepath.Join(home, "uta", "credentials.env"), access{false, false}, Always},
+	} {
+		p := mustRules(t, c.files...).resolve(scope, nil)
+		target := c.path
+		if rest, ok := strings.CutPrefix(target, "~/"); ok {
+			target = filepath.Join(home, filepath.FromSlash(rest))
+		}
+		e := p.Explain(target)
+		if got := (access{e.Read.Allowed, e.Write.Allowed}); got != c.want {
+			t.Errorf("%s: read=%v write=%v, want read=%v write=%v", name, got.read, got.write, c.want.read, c.want.write)
+		}
+		if c.by != "" && (e.Read.Rule == nil || e.Read.Rule.Source != c.by) {
+			t.Errorf("%s: reading is decided by %v, want a rule from %q", name, e.Read.Rule, c.by)
+		}
+		// Both enforcers are built from Readable and Writable; they must say
+		// what the explanation says.
+		if p.Readable(e.Resolved) != e.Read.Allowed || p.Writable(e.Resolved) != e.Write.Allowed {
+			t.Errorf("%s: the enforcers and the explanation disagree", name)
+		}
 	}
 }
 

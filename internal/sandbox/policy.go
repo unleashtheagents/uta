@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -25,7 +26,14 @@ type pathRule struct {
 	// entry is the rule as it is written and source where it is written,
 	// for messages. Both are empty for a rule made in code.
 	entry, source string
+	// layer is the place of the source in the order the sources are read
+	// in: the built-in rules, the user's file, the project's file.
+	layer int
 }
+
+// alwaysLayer is the layer of the rules that hold whatever the rules files
+// say: no file is read after them.
+const alwaysLayer = math.MaxInt
 
 // Always is the source of the rules that hold whatever the rules files say.
 const Always = "always, not from a rules file"
@@ -49,8 +57,10 @@ type Scope struct {
 // is absolute and has its symbolic links resolved.
 //
 // Everything is readable and nothing is writable, except as the rules say.
-// For any path the deepest rule that contains it decides; when a deny and an
-// allow name the same path, the deny decides.
+// For any path the deepest rule that contains it decides. When two rules
+// name the same path, the one that was written later decides (the built-in
+// rules are read first, then the user's file, then the project's), and when
+// both are written in the same place, the deny decides.
 type Policy struct {
 	Workdir string
 	Network Network
@@ -82,12 +92,12 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 	fixed := false
 	add := func(kind ruleKind, entries ...string) {
 		for _, entry := range entries {
-			source := Always
+			origin := ruleOrigin{source: Always, layer: alwaysLayer}
 			if !fixed {
-				source = r.sourceOf(kind, entry)
+				origin = r.origin[originKey(kind, entry)]
 			}
 			for _, target := range expandEntry(entry, vars, sc) {
-				p.addRuleFrom(kind, target, entry, source)
+				p.addRuleFrom(kind, target, entry, origin)
 			}
 		}
 	}
@@ -103,9 +113,10 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 	// permission rules and their hooks, these sandbox rules, the verify
 	// guard's rules, and the database the audit ledger lives in.
 	add(kindWrite, "{tmp}", "{cache}")
-	p.addRuleFrom(kindDenyWrite, filepath.Join(sc.Workdir, ".uta"), "{workdir}/.uta", Always)
+	always := ruleOrigin{source: Always, layer: alwaysLayer}
+	p.addRuleFrom(kindDenyWrite, filepath.Join(sc.Workdir, ".uta"), "{workdir}/.uta", always)
 	if sc.StateDir != "" {
-		p.addRuleFrom(kindDenyWrite, absolute(sc.StateDir, sc.Workdir), "uta's database", Always)
+		p.addRuleFrom(kindDenyWrite, absolute(sc.StateDir, sc.Workdir), "uta's database", always)
 	}
 	add(kindDenyRead, "{uta_home}")
 
@@ -116,11 +127,13 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 // addRule records a rule for target. A deny also covers the name itself
 // when the last element of the path is a symbolic link: otherwise the link
 // could be replaced by a real file or directory of the same name.
-func (p *Policy) addRule(kind ruleKind, target string) { p.addRuleFrom(kind, target, target, "") }
+func (p *Policy) addRule(kind ruleKind, target string) {
+	p.addRuleFrom(kind, target, target, ruleOrigin{})
+}
 
 // addRuleFrom is addRule for a rule that came from a rules file: entry is
-// what the file says and source names the file.
-func (p *Policy) addRuleFrom(kind ruleKind, target, entry, source string) {
+// what the file says and origin where it says it.
+func (p *Policy) addRuleFrom(kind ruleKind, target, entry string, origin ruleOrigin) {
 	if target == "" {
 		return
 	}
@@ -132,15 +145,20 @@ func (p *Policy) addRuleFrom(kind ruleKind, target, entry, source string) {
 		}
 	}
 	for _, path := range paths {
+		rule := pathRule{path: path, kind: kind, entry: entry, source: origin.source, layer: origin.layer}
 		dup := false
-		for _, have := range p.rules {
+		for i, have := range p.rules {
 			if have.kind == kind && have.path == path {
+				// Two entries that come to the same path: the later one counts.
+				if rule.layer > have.layer {
+					p.rules[i] = rule
+				}
 				dup = true
 				break
 			}
 		}
 		if !dup {
-			p.rules = append(p.rules, pathRule{path: path, kind: kind, entry: entry, source: source})
+			p.rules = append(p.rules, rule)
 		}
 	}
 }
@@ -265,18 +283,32 @@ func (p *Policy) Readable(target string) bool {
 // decideRead is Readable with the rule that decided, which is nil when no
 // rule names the path or a directory above it.
 func (p *Policy) decideRead(target string) (allowed bool, by *pathRule) {
-	best, allowed := -1, true
+	allowed = true
 	for i := range p.rules {
 		r := &p.rules[i]
 		if r.kind == kindDenyWrite || !within(target, r.path) {
 			continue
 		}
-		deny := r.kind == kindDenyRead
-		if n := len(r.path); n > best || (n == best && deny) {
-			best, allowed, by = n, !deny, r
+		if deny := r.kind == kindDenyRead; outranks(r, deny, by, !allowed) {
+			allowed, by = !deny, r
 		}
 	}
 	return allowed, by
+}
+
+// outranks reports whether rule r, which denies or allows, decides over
+// the rule that decided so far: the deeper path first, then the rule that
+// was written later, then the deny.
+func outranks(r *pathRule, deny bool, best *pathRule, bestDenies bool) bool {
+	switch {
+	case best == nil:
+		return true
+	case len(r.path) != len(best.path):
+		return len(r.path) > len(best.path)
+	case r.layer != best.layer:
+		return r.layer > best.layer
+	}
+	return deny && !bestDenies
 }
 
 // Writable reports whether a command may write p. A hidden path is not
@@ -288,15 +320,13 @@ func (p *Policy) Writable(target string) bool {
 
 // decideWrite is Writable with the rule that decided.
 func (p *Policy) decideWrite(target string) (allowed bool, by *pathRule) {
-	best, allowed := -1, false
 	for i := range p.rules {
 		r := &p.rules[i]
 		if r.kind == kindRead || !within(target, r.path) {
 			continue
 		}
-		deny := r.kind != kindWrite
-		if n := len(r.path); n > best || (n == best && deny) {
-			best, allowed, by = n, !deny, r
+		if deny := r.kind != kindWrite; outranks(r, deny, by, by != nil && !allowed) {
+			allowed, by = !deny, r
 		}
 	}
 	return allowed, by

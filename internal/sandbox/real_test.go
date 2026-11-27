@@ -504,3 +504,26 @@ func TestRealHintNamesTheFileAndTheRule(t *testing.T) {
 		}
 	}
 }
+
+// A rules file gives back a path the built-in rules hide, and takes away
+// one they would allow: on the same path the file read later decides.
+func TestRealALaterFileDecides(t *testing.T) {
+	e := newReal(t, Options{}, "a.txt", "locked/x")
+	e.rules("read: ['~/.ssh']\ndeny_write: ['{workdir}']\nwrite: [locked]\n")
+	key := filepath.Join(e.home, ".ssh", "id_test")
+
+	if out, err := e.sh(`cat ` + key); err != nil || out != ".ssh/id_test" {
+		t.Errorf("read: on the path the built-in rules hide does not give it back: %q %v", out, err)
+	}
+	if _, err := e.sh(`echo x > ` + key); err == nil || read(key) != ".ssh/id_test" {
+		t.Error("a path made readable again became writable")
+	}
+	// The project's file takes the working directory away from the
+	// built-in rules, and keeps one directory in it.
+	if _, err := e.sh(`echo x > new.txt`); err == nil || exists(filepath.Join(e.work, "new.txt")) {
+		t.Error("deny_write on the working directory does not decide over the built-in write rule")
+	}
+	if out, err := e.sh(`echo x > locked/new.txt && cat locked/new.txt`); err != nil || out != "x" {
+		t.Errorf("the deeper write rule does not hold: %q %v", out, err)
+	}
+}

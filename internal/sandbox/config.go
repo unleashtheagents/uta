@@ -156,8 +156,16 @@ type Rules struct {
 	// Sources lists where the rules came from, for messages.
 	Sources []string
 
-	// origin remembers for every path entry which source added it first.
-	origin map[string]string
+	// origin remembers for every path entry where it was written last.
+	origin map[string]ruleOrigin
+}
+
+// ruleOrigin is where a path entry was written: the name of the source, for
+// messages, and its place in the order the sources are read in. When two
+// entries name the same path, the one written later decides.
+type ruleOrigin struct {
+	source string
+	layer  int
 }
 
 // kindNames are the kinds of path rules as a rules file spells them.
@@ -167,9 +175,9 @@ var kindNames = map[ruleKind]string{
 
 func originKey(kind ruleKind, entry string) string { return kindNames[kind] + "\x00" + entry }
 
-// sourceOf returns where a path entry was written.
+// sourceOf returns the name of the source a path entry was written in last.
 func (r *Rules) sourceOf(kind ruleKind, entry string) string {
-	return r.origin[originKey(kind, entry)]
+	return r.origin[originKey(kind, entry)].source
 }
 
 // DefaultRules returns the built-in rules.
@@ -230,7 +238,7 @@ type layer struct {
 
 func build(layers ...layer) (*Rules, error) {
 	r := &Rules{Mode: ModeAuto, Network: NetworkLocal, Checks: true, EnvSet: map[string]string{}}
-	for _, l := range layers {
+	for i, l := range layers {
 		cfg, err := parse(l.data)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", l.name, err)
@@ -243,7 +251,7 @@ func build(layers ...layer) (*Rules, error) {
 		default:
 			return nil, fmt.Errorf("%s: extends: %q is not one of default, none", l.name, cfg.Extends)
 		}
-		if err := r.apply(cfg, l.name); err != nil {
+		if err := r.apply(cfg, l.name, i); err != nil {
 			return nil, fmt.Errorf("%s: %w", l.name, err)
 		}
 		r.Sources = append(r.Sources, l.name)
@@ -267,8 +275,9 @@ func parse(data []byte) (*Config, error) {
 	return &cfg, nil
 }
 
-// apply adds one rules file to r. source names the file, for messages.
-func (r *Rules) apply(cfg *Config, source string) error {
+// apply adds one rules file to r. source names the file, for messages, and
+// layer is its place in the order the files are read in.
+func (r *Rules) apply(cfg *Config, source string, layer int) error {
 	mode, err := ParseMode(cfg.Mode)
 	if err != nil {
 		return err
@@ -287,7 +296,7 @@ func (r *Rules) apply(cfg *Config, source string) error {
 		r.Checks = *cfg.Checks
 	}
 	if r.origin == nil {
-		r.origin = map[string]string{}
+		r.origin = map[string]ruleOrigin{}
 	}
 	for _, list := range []struct {
 		kind ruleKind
@@ -309,9 +318,9 @@ func (r *Rules) apply(cfg *Config, source string) error {
 				return fmt.Errorf("%s: %q: %w", name, entry, err)
 			}
 			*list.out = appendUnique(*list.out, entry)
-			if key := originKey(list.kind, entry); r.origin[key] == "" {
-				r.origin[key] = source
-			}
+			// A file that repeats an entry makes it its own: it then decides
+			// over what the files between said about the same path.
+			r.origin[originKey(list.kind, entry)] = ruleOrigin{source: source, layer: layer}
 		}
 	}
 	for _, list := range []struct {
@@ -388,7 +397,8 @@ const Template = `# Sandbox rules for this repository (docs/sandbox.md). They ad
 # built-in rules; run 'uta sandbox show' to see the result.
 #
 # Paths are absolute, start with ~/ or are relative to this repository.
-# The deeper path decides; on the same path a deny decides.
+# The deeper path decides. On the same path this file decides over the
+# built-in rules and over ~/.uta/sandbox.yaml; within one file a deny decides.
 version: 1
 
 # off | auto | require. "require" refuses to run a command that cannot be confined.

@@ -33,8 +33,8 @@ itself.
   - Variables whose names look like secrets are not passed on.
 
 Rules are layered: uta's built-in ones, then ~/.uta/sandbox.yaml, then
-<workdir>/.uta/sandbox.yaml. The deeper path decides; on the same path a
-deny decides.
+<workdir>/.uta/sandbox.yaml. The deeper path decides; on the same path the
+file read later decides, and within one file a deny.
 
   uta sandbox show                 what applies here, and whether it holds
   uta sandbox why <path>...        which rule decides about a path

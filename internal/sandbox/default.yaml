@@ -20,7 +20,8 @@
 # An entry whose placeholder has no value on this machine is skipped.
 #
 # Everything can be read and nothing can be written, except as listed. The
-# deeper path decides; on the same path a deny decides.
+# deeper path decides. On the same path the file read later decides (this
+# one is read first), and within one file a deny decides.
 version: 1
 
 mode: auto # off | auto (confine where the system can) | require (refuse to run unconfined)
