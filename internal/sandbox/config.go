@@ -97,6 +97,28 @@ type Config struct {
 	// Read lists paths that are readable again inside a hidden path.
 	Read []string  `yaml:"read"`
 	Env  EnvConfig `yaml:"env"`
+	// Diagnose lists known reasons why a sandbox that is installed does not
+	// work on a system, and what to do about each.
+	Diagnose []Diagnosis `yaml:"diagnose"`
+}
+
+// Diagnosis is one known reason why commands cannot be confined on a
+// system. It applies when every condition it names holds; it must name at
+// least one.
+type Diagnosis struct {
+	// Output is text in the message of the failed test command, matched
+	// without regard to case.
+	Output string `yaml:"output"`
+	// File is a file that must exist. With Equals set, its content, without
+	// surrounding white space, must be that value.
+	File   string  `yaml:"file"`
+	Equals *string `yaml:"equals"`
+	// Env is a variable that must be set.
+	Env string `yaml:"env"`
+	// Say names the cause in one sentence; Fix says what to do about it and
+	// may have several lines.
+	Say string `yaml:"say"`
+	Fix string `yaml:"fix"`
 }
 
 // EnvConfig is the part of a rules file about environment variables.
@@ -120,6 +142,9 @@ type Rules struct {
 
 	EnvDrop, EnvKeep []string
 	EnvSet           map[string]string
+
+	// Diagnose is tried in order when the sandbox does not work.
+	Diagnose []Diagnosis
 
 	// Sources lists where the rules came from, for messages.
 	Sources []string
@@ -277,6 +302,19 @@ func (r *Rules) apply(cfg *Config) error {
 			}
 			*list.out = appendUnique(*list.out, pat)
 		}
+	}
+	for _, d := range cfg.Diagnose {
+		d.Say, d.Fix = strings.TrimSpace(d.Say), strings.TrimSpace(d.Fix)
+		if d.Say == "" {
+			return errors.New("diagnose: an entry says nothing (say:)")
+		}
+		if d.Output == "" && d.File == "" && d.Env == "" {
+			return fmt.Errorf("diagnose: %q names no condition (output, file or env)", d.Say)
+		}
+		if d.Equals != nil && d.File == "" {
+			return fmt.Errorf("diagnose: %q has equals: without file:", d.Say)
+		}
+		r.Diagnose = append(r.Diagnose, d)
 	}
 	names := make([]string, 0, len(cfg.Env.Set))
 	for name := range cfg.Env.Set {

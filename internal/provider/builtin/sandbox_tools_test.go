@@ -3,6 +3,7 @@ package builtin
 import (
 	"context"
 	"encoding/json"
+	"github.com/unleashtheagents/uta/internal/sandbox/sandboxtest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -152,7 +153,7 @@ func TestRunCommandIsConfined(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !st.Confined {
-		t.Skip("no working sandbox on this system:", st.Reason)
+		sandboxtest.Missing(t, st.Reason)
 	}
 	opts := provider.RunOptions{Workdir: work, Env: []string{"WORKER_NOTE=kept", "WORKER_API_KEY=dropped"}}
 	target := filepath.Join(outside, "written")

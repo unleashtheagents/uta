@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/unleashtheagents/uta/internal/sandbox/sandboxtest"
 	"net"
 	"os"
 	"os/exec"
@@ -35,7 +36,7 @@ func newReal(t *testing.T, opts Options, files ...string) *realEnv {
 		be.err = be.selfTest()
 	}
 	if be.err != nil {
-		t.Skip("no working sandbox on this system:", be.err)
+		sandboxtest.Missing(t, be.err.Error())
 	}
 	e := &realEnv{t: t, work: tree(t, files...), home: tree(t, ".ssh/id_test"), uta: tree(t, "credentials.env")}
 	t.Setenv("HOME", e.home)

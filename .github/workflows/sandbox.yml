@@ -1,0 +1,217 @@
+name: sandbox
+
+# Whether the sandbox (docs/sandbox.md) works depends on the system: on what
+# its kernel lets a normal user do. ci.yml cannot show that, because a test
+# that finds no working sandbox is skipped there. These jobs run on the
+# systems we make a claim about, and fail where ci.yml would skip:
+#
+#   linux, as it is   a stock runner. Where it cannot confine (Ubuntu 24.04
+#                     keeps bubblewrap from creating user namespaces), uta
+#                     must name the cause and the fix, "auto" must run the
+#                     command with a warning and "require" must refuse.
+#   linux, fixed      the same runner after doing what `uta sandbox show`
+#                     says. The fix is taken from uta's own output, so what
+#                     is tested is what a user is told.
+#   linux, sysctl     the same runner with the restriction switched off for
+#                     the whole system, the alternative docs/sandbox.md names.
+#   macos             Seatbelt.
+#
+# Where a job expects a sandbox, UTA_SANDBOX_TEST=require turns every skip
+# for a missing sandbox into a failure.
+
+on:
+  push:
+    branches: [main, next]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: "0"
+  PACKAGES: ./internal/sandbox/... ./internal/provider/builtin/ ./internal/engine/ ./internal/cli/
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, setup: as-it-is, expect: confined }
+          - { os: ubuntu-24.04, setup: as-it-is, expect: either }
+          - { os: ubuntu-24.04, setup: fixed, expect: confined }
+          - { os: ubuntu-24.04, setup: sysctl, expect: confined }
+          - { os: ubuntu-26.04, setup: as-it-is, expect: either }
+    name: ${{ matrix.os }}, ${{ matrix.setup }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - name: install bubblewrap and uta
+        run: |
+          echo "UTA_HOME=$RUNNER_TEMP/uta-home" >> "$GITHUB_ENV"
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap jq
+          bwrap --version
+          go build -o uta-ci ./cmd/uta
+          sudo install -m 0755 uta-ci /usr/local/bin/uta
+      - name: what this system allows
+        run: |
+          grep -E '^(PRETTY_NAME)=' /etc/os-release; uname -r
+          for f in kernel/apparmor_restrict_unprivileged_userns kernel/unprivileged_userns_clone user/max_user_namespaces; do
+            printf '%s = %s\n' "$f" "$(cat "/proc/sys/$f" 2>/dev/null || echo '(not there)')"
+          done
+      - name: what uta says before any change
+        run: |
+          uta sandbox show | sed -n '1,12p'
+          uta sandbox show --json > before.json
+      - name: "setup: do what uta says"
+        if: matrix.setup == 'fixed'
+        run: |
+          jq -e '.confined == false and (.fix | length > 0)' before.json >/dev/null \
+            || { echo "this runner confines without a fix; nothing to test here"; exit 1; }
+          # The indented lines of the fix are the commands.
+          jq -r .fix before.json | sed -n 's/^  \+//p' > fix.sh
+          echo "--- running:"; cat fix.sh
+          bash -e fix.sh
+      - name: "setup: switch the restriction off"
+        if: matrix.setup == 'sysctl'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: what uta says now
+        run: |
+          uta sandbox show | sed -n '1,12p'
+          uta sandbox show --json > status.json
+          echo "### ${{ matrix.os }}, ${{ matrix.setup }}: $(jq -r 'if .confined then "confined (" + .backend + ")" else "not confined: " + .reason end' status.json)" >> "$GITHUB_STEP_SUMMARY"
+      - name: a system that cannot confine says why and what to do
+        if: matrix.expect == 'either'
+        run: |
+          if jq -e .confined status.json >/dev/null; then
+            echo "this runner confines commands as it is"; exit 0
+          fi
+          jq -e '(.cause | length > 0) and (.fix | length > 0)' status.json >/dev/null \
+            || { echo "no cause or no fix for: $(jq -r .reason status.json)"; exit 1; }
+          cd "$(mktemp -d)"
+          # auto: the command runs, and a warning says it is not confined.
+          uta sandbox exec -- 'echo ran > ran.txt' 2> warning.txt
+          test -f ran.txt
+          grep -q 'run unconfined' warning.txt
+          # require: the command is refused.
+          if uta --sandbox require sandbox exec -- 'echo ran > refused.txt' 2> refusal.txt; then
+            echo "require ran a command that is not confined"; exit 1
+          fi
+          test ! -e refused.txt
+          grep -q 'a sandbox is required' refusal.txt
+      - name: a confined command, with the real binary
+        if: matrix.expect == 'confined'
+        run: |
+          jq -e .confined status.json >/dev/null || { echo "not confined: $(jq -r .reason status.json)"; exit 1; }
+          outside="$HOME/uta-sandbox-outside"
+          cd "$(mktemp -d)" && git init -q .
+          uta --sandbox require sandbox exec -- 'echo ok > inside.txt && echo ok > "$TMPDIR/scratch"'
+          test -f inside.txt
+          for attempt in "echo no > '$outside'" "mkdir .uta" "echo no > .git/hooks/pre-commit" "echo no > /tmp/uta-sandbox-tmp"; do
+            if uta --sandbox require sandbox exec -- "$attempt" 2>/dev/null; then
+              echo "the sandbox allowed: $attempt"; exit 1
+            fi
+          done
+          test ! -e "$outside" && test ! -e .uta && test ! -e .git/hooks/pre-commit && test ! -e /tmp/uta-sandbox-tmp
+      - name: tests
+        run: |
+          if [ "${{ matrix.expect }}" = confined ]; then export UTA_SANDBOX_TEST=require; fi
+          run=""
+          # The profile of the fix belongs to /usr/local/bin/uta. Test
+          # binaries live elsewhere, so they are started under it by name.
+          if [ "${{ matrix.setup }}" = fixed ]; then run="aa-exec -p uta --"; fi
+          $run go test -count=1 $PACKAGES
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    env:
+      UTA_SANDBOX_TEST: require
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - name: what uta says
+        run: |
+          echo "UTA_HOME=$RUNNER_TEMP/uta-home" >> "$GITHUB_ENV"
+          export UTA_HOME="$RUNNER_TEMP/uta-home"
+          sw_vers
+          go build -o uta-ci ./cmd/uta
+          ./uta-ci sandbox show | sed -n '1,12p'
+          ./uta-ci sandbox show --json > status.json
+          echo "### ${{ matrix.os }}: $(jq -r 'if .confined then "confined (" + .backend + ")" else "not confined: " + .reason end' status.json)" >> "$GITHUB_STEP_SUMMARY"
+          jq -e .confined status.json >/dev/null
+      - name: a confined command, with the real binary
+        run: |
+          uta="$PWD/uta-ci"
+          outside="$HOME/uta-sandbox-outside"
+          cd "$(mktemp -d)" && git init -q .
+          "$uta" --sandbox require sandbox exec -- 'echo ok > inside.txt && echo ok > "$TMPDIR/scratch"'
+          test -f inside.txt
+          for attempt in "echo no > '$outside'" "mkdir .uta" "echo no > .git/hooks/pre-commit" "mv .git .git-moved" "echo no > /tmp/uta-sandbox-tmp"; do
+            if "$uta" --sandbox require sandbox exec -- "$attempt" 2>/dev/null; then
+              echo "the sandbox allowed: $attempt"; exit 1
+            fi
+          done
+          test ! -e "$outside" && test ! -e .uta && test ! -e .git/hooks/pre-commit && test -d .git && test ! -e /tmp/uta-sandbox-tmp
+      - name: tests
+        run: go test -count=1 $PACKAGES
+
+  container:
+    # uta inside a container. Docker keeps a program from creating the
+    # namespaces bubblewrap needs unless the container is started with more
+    # privileges, so a plain container cannot confine: uta must say so.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+    name: container on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - name: build the image
+        run: |
+          mkdir ctx
+          go build -o ctx/uta ./cmd/uta
+          go test -c -o ctx/sandbox.test ./internal/sandbox/
+          cat > ctx/Dockerfile <<'DOCKERFILE'
+          FROM debian:stable-slim
+          RUN apt-get update -q && apt-get install -y -q --no-install-recommends bubblewrap git ca-certificates && useradd -m dev
+          COPY uta sandbox.test /usr/local/bin/
+          USER dev
+          WORKDIR /home/dev/project
+          DOCKERFILE
+          docker build -q -t uta-sandbox-ci ctx
+      - name: what each way of starting the container gives
+        run: |
+          try() {
+            echo "== docker run $*"
+            docker run --rm "$@" uta-sandbox-ci sh -c 'uta sandbox show 2>&1 | sed -n 1,4p' || echo "(exit $?)"
+          }
+          try
+          try --security-opt seccomp=unconfined
+          try --security-opt seccomp=unconfined --security-opt systempaths=unconfined
+          try --security-opt seccomp=unconfined --security-opt apparmor=unconfined
+          try --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined
+          try --cap-add SYS_ADMIN
+          try --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined
+          try --privileged

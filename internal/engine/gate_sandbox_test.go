@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"github.com/unleashtheagents/uta/internal/sandbox/sandboxtest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,7 +34,7 @@ func TestGateRunsInTheSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !st.Confined {
-		t.Skip("no working sandbox on this system:", st.Reason)
+		sandboxtest.Missing(t, st.Reason)
 	}
 	target := filepath.Join(outside, "written")
 

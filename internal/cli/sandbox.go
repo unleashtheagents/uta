@@ -81,6 +81,12 @@ func newSandboxShowCmd() *cobra.Command {
 			default:
 				fmt.Fprintf(out, "sandbox:   NOT CONFINED — %s\n           (file tools still follow the rules; the environment is still filtered)\n", st.Reason)
 			}
+			if st.Cause != "" {
+				fmt.Fprintf(out, "why:       %s\n", st.Cause)
+			}
+			if st.Fix != "" {
+				fmt.Fprintf(out, "to fix:    %s\n", strings.ReplaceAll(st.Fix, "\n", "\n           "))
+			}
 			fmt.Fprintf(out, "mode:      %s\n", st.Mode)
 			fmt.Fprintf(out, "network:   %s\n", networkText(st.Network))
 			fmt.Fprintf(out, "checks:    %s\n", map[bool]string{true: "verify commands and workflow gates run in the sandbox", false: "verify commands and workflow gates run unconfined"}[st.Checks])

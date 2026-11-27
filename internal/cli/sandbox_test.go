@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/unleashtheagents/uta/internal/sandbox/sandboxtest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,8 +147,8 @@ func TestSandboxInit(t *testing.T) {
 
 func TestSandboxExec(t *testing.T) {
 	work := sandboxEnv(t)
-	if !sandboxStatus(t).Confined {
-		t.Skip("no working sandbox on this system")
+	if st := sandboxStatus(t); !st.Confined {
+		sandboxtest.Missing(t, st.Reason)
 	}
 	outside, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -173,8 +174,8 @@ func TestSandboxExec(t *testing.T) {
 // A verify command executes what the worker wrote, so it is confined.
 func TestVerifyCommandRunsInTheSandbox(t *testing.T) {
 	work := sandboxEnv(t)
-	if !sandboxStatus(t).Confined {
-		t.Skip("no working sandbox on this system")
+	if st := sandboxStatus(t); !st.Confined {
+		sandboxtest.Missing(t, st.Reason)
 	}
 	outside, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

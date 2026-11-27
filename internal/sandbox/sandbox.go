@@ -271,16 +271,13 @@ func (s *Sandbox) Command(ctx context.Context, workdir string, env []string, arg
 		return nil, err
 	}
 
-	be := detect()
-	if be.err == nil {
-		be.err = be.selfTest()
-	}
-	if be.err != nil {
+	be, missing := working(rules)
+	if missing != nil {
 		if mode == ModeRequire {
-			return nil, fmt.Errorf("sandbox: a sandbox is required, and %v", be.err)
+			return nil, fmt.Errorf("sandbox: a sandbox is required, and %s", missing.sentence())
 		}
-		s.warnOnce("unconfined", fmt.Sprintf(
-			"sandbox: commands run unconfined: %v. Their environment is still filtered and the file tools still follow the rules. --sandbox off silences this.", be.err))
+		s.warnOnce("unconfined", "sandbox: commands run unconfined: "+missing.sentence()+
+			" Their environment is still filtered and the file tools still follow the rules. --sandbox off silences this.")
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		return finish(&Command{Cmd: cmd, policy: pol}), nil
 	}
@@ -446,7 +443,7 @@ func (s *Sandbox) Describe(workdir string, env []string) string {
 	if err != nil || s.mode(rules) == ModeOff {
 		return ""
 	}
-	if be := detect(); be.err != nil || be.selfTest() != nil {
+	if _, missing := working(rules); missing != nil {
 		return ""
 	}
 	return "Commands run in a sandbox: " + limits(rules.Network) + " Use $TMPDIR for scratch files."
@@ -492,13 +489,17 @@ type Status struct {
 	Mode Mode `json:"mode"`
 	// Backend is what confines commands here ("seatbelt", "bwrap"), empty
 	// when nothing can; Reason then says why.
-	Backend  string   `json:"backend,omitempty"`
-	Confined bool     `json:"confined"`
-	Reason   string   `json:"reason,omitempty"`
-	Network  Network  `json:"network"`
-	Checks   bool     `json:"checks"`
-	Workdir  string   `json:"workdir"`
-	Sources  []string `json:"sources"`
+	Backend  string `json:"backend,omitempty"`
+	Confined bool   `json:"confined"`
+	Reason   string `json:"reason,omitempty"`
+	// Cause and Fix are what the rules know about Reason: why this system
+	// cannot confine a command, and what to do about it.
+	Cause   string   `json:"cause,omitempty"`
+	Fix     string   `json:"fix,omitempty"`
+	Network Network  `json:"network"`
+	Checks  bool     `json:"checks"`
+	Workdir string   `json:"workdir"`
+	Sources []string `json:"sources"`
 	View
 	// Unprotected lists paths the rules protect but this system's sandbox
 	// cannot, because they do not exist yet: a command could create them.
@@ -549,12 +550,9 @@ func (s *Sandbox) Status(workdir string, env []string) (Status, error) {
 		st.Reason = "the sandbox is off"
 		return st, nil
 	}
-	be := detect()
-	if be.err == nil {
-		be.err = be.selfTest()
-	}
-	if be.err != nil {
-		st.Reason = be.err.Error()
+	be, missing := working(rules)
+	if missing != nil {
+		st.Reason, st.Cause, st.Fix = missing.reason, missing.cause, missing.fix
 		return st, nil
 	}
 	st.Backend, st.Confined = be.name, true
@@ -592,6 +590,76 @@ var detect = func() backend {
 		return backend{name: backendBwrap, bin: bin}
 	}
 	return backend{err: fmt.Errorf("there is no sandbox for %s yet", runtime.GOOS)}
+}
+
+// unavailable says why commands cannot be confined on this system.
+type unavailable struct {
+	// reason is what failed; cause and fix are what the rules know about
+	// it, and are empty when they know nothing.
+	reason, cause, fix string
+}
+
+// sentence is the reason, the cause and where to find the fix, as one line.
+func (u *unavailable) sentence() string {
+	msg := u.reason + "."
+	if u.cause != "" {
+		msg += " " + u.cause
+	}
+	if u.fix != "" {
+		msg += " `uta sandbox show` says what to do."
+	}
+	return msg
+}
+
+// working returns the backend that confines commands on this system, or
+// why there is none: nothing installed, or what is installed failed its
+// self-test.
+func working(rules *Rules) (backend, *unavailable) {
+	be := detect()
+	if be.err == nil {
+		be.err = be.selfTest()
+	}
+	if be.err == nil {
+		return be, nil
+	}
+	missing := &unavailable{reason: be.err.Error()}
+	if d := rules.diagnose(missing.reason); d != nil {
+		missing.cause, missing.fix = d.Say, d.Fix
+		if exe, err := os.Executable(); err == nil {
+			missing.fix = strings.ReplaceAll(missing.fix, "{exe}", canon(exe))
+		}
+	}
+	return be, missing
+}
+
+// diagnose returns the first known reason that applies to a sandbox that
+// failed with message, or nil.
+func (r *Rules) diagnose(message string) *Diagnosis {
+	message = strings.ToLower(message)
+	for i := range r.Diagnose {
+		d := &r.Diagnose[i]
+		if d.Output != "" && !strings.Contains(message, strings.ToLower(d.Output)) {
+			continue
+		}
+		if d.Env != "" && os.Getenv(d.Env) == "" {
+			continue
+		}
+		if d.File != "" && d.Equals == nil {
+			// Only its presence counts; a directory or a file that cannot be
+			// read is present too.
+			if _, err := os.Lstat(d.File); err != nil {
+				continue
+			}
+		}
+		if d.File != "" && d.Equals != nil {
+			data, err := os.ReadFile(d.File)
+			if err != nil || strings.TrimSpace(string(data)) != strings.TrimSpace(*d.Equals) {
+				continue
+			}
+		}
+		return d
+	}
+	return nil
 }
 
 var (
