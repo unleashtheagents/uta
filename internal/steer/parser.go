@@ -1136,8 +1136,8 @@ func (p *parser) parseTypeDecl() (*RecordType, *Diag) {
 	return t, nil
 }
 
-// parseParFor parses `par for x in [item, ...] { body }`. The item list is
-// syntactic — list values do not exist elsewhere in the v0 value model.
+// parseParFor parses `par for x in [item, ...] { body }` or dynamic
+// `par for x in <expr> { body }`.
 func (p *parser) parseParFor() (Expr, *Diag) {
 	pos := p.tok.pos
 	if d := p.advance(); d != nil { // consume 'par'
@@ -1153,28 +1153,36 @@ func (p *parser) parseParFor() (Expr, *Diag) {
 	if d := p.expectKeyword("in", "after the loop variable"); d != nil {
 		return nil, d
 	}
-	if _, d := p.expect(tokLBracket, "to open the item list"); d != nil {
-		return nil, d
-	}
 	pf := &ParForExpr{Pos: pos, Var: v.text}
-	for p.tok.kind != tokRBracket {
-		item, d := p.parseExpr()
+	if p.tok.kind == tokLBracket {
+		if d := p.advance(); d != nil { // consume '['
+			return nil, d
+		}
+		for p.tok.kind != tokRBracket {
+			item, d := p.parseExpr()
+			if d != nil {
+				return nil, d
+			}
+			pf.Items = append(pf.Items, item)
+			if p.tok.kind == tokComma {
+				if d := p.advance(); d != nil {
+					return nil, d
+				}
+			}
+		}
+		if d := p.advance(); d != nil { // consume ']'
+			return nil, d
+		}
+		if len(pf.Items) == 0 {
+			dd := p.lx.errAt(pos, "par for needs at least one item")
+			return nil, &dd
+		}
+	} else {
+		src, d := p.parseExpr()
 		if d != nil {
 			return nil, d
 		}
-		pf.Items = append(pf.Items, item)
-		if p.tok.kind == tokComma {
-			if d := p.advance(); d != nil {
-				return nil, d
-			}
-		}
-	}
-	if d := p.advance(); d != nil { // consume ']'
-		return nil, d
-	}
-	if len(pf.Items) == 0 {
-		dd := p.lx.errAt(pos, "par for needs at least one item")
-		return nil, &dd
+		pf.Source = src
 	}
 	if _, d := p.expect(tokLBrace, "to open the par body"); d != nil {
 		return nil, d

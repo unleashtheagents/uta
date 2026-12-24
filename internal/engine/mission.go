@@ -17,6 +17,7 @@ import (
 
 	"github.com/unleashtheagents/uta/internal/budget"
 	"github.com/unleashtheagents/uta/internal/hitl"
+	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/steer"
@@ -753,6 +754,10 @@ func (w *missionWalk) eval(ctx context.Context, e steer.Expr) (string, error) {
 }
 
 func (w *missionWalk) evalCall(ctx context.Context, call *steer.CallExpr) (string, error) {
+	switch call.Name {
+	case "dedupe", "split_lines", "recall_memory":
+		return w.evalBuiltinCall(ctx, call)
+	}
 	fn := w.req.Program.Agent(call.Name)
 	if fn == nil {
 		return "", fmt.Errorf("unknown function %q (checker should have caught this)", call.Name)
@@ -1036,15 +1041,32 @@ func (w *missionWalk) callOnce(ctx context.Context, fn *steer.AgentFn, call *ste
 // walk's semaphore). Each branch gets its own single-goroutine walk scope
 // with a structural spec-id prefix, so journaling and resume stay
 // deterministic no matter how the scheduler interleaves branches. The
-// expression's value is the branch results joined in item order.
+// expression's value is the branch results joined in item order (preserving
+// valid JSON array structure when branches return structured JSON records).
 func (w *missionWalk) evalParFor(ctx context.Context, pf *steer.ParForExpr) (string, error) {
-	items := make([]string, len(pf.Items))
-	for i, it := range pf.Items {
-		v, err := w.eval(ctx, it)
+	var items []string
+	var sourceWasJSONArray bool
+	if pf.Source != nil {
+		rawSource, err := w.eval(ctx, pf.Source)
 		if err != nil {
 			return "", err
 		}
-		items[i] = v
+		items, sourceWasJSONArray = unpackSteerItems(rawSource)
+		if len(items) == 0 {
+			if sourceWasJSONArray {
+				return "[]", nil
+			}
+			return "", nil
+		}
+	} else {
+		items = make([]string, len(pf.Items))
+		for i, it := range pf.Items {
+			v, err := w.eval(ctx, it)
+			if err != nil {
+				return "", err
+			}
+			items[i] = v
+		}
 	}
 
 	w.parSeq++
@@ -1096,7 +1118,158 @@ func (w *missionWalk) evalParFor(ctx context.Context, pf *steer.ParForExpr) (str
 			return "", fmt.Errorf("par branch %d (%s=%q): %w", i+1, pf.Var, truncateArg(items[i]), err)
 		}
 	}
-	return strings.Join(results, "\n\n---\n\n"), nil
+	return joinSteerParResults(results), nil
+}
+
+func (w *missionWalk) evalBuiltinCall(ctx context.Context, call *steer.CallExpr) (string, error) {
+	if len(call.Args) != 1 {
+		return "", fmt.Errorf("%s expects 1 argument", call.Name)
+	}
+	arg, err := w.eval(ctx, call.Args[0])
+	if err != nil {
+		return "", err
+	}
+	switch call.Name {
+	case "split_lines":
+		var out []string
+		for _, ln := range strings.Split(arg, "\n") {
+			ln = strings.TrimSpace(ln)
+			ln = strings.TrimPrefix(strings.TrimPrefix(ln, "- "), "* ")
+			if ln != "" {
+				out = append(out, ln)
+			}
+		}
+		b, _ := json.Marshal(out)
+		return string(b), nil
+	case "dedupe":
+		items, wasJSON := unpackSteerItems(arg)
+		seen := map[string]bool{}
+		var kept []string
+		for _, it := range items {
+			key := strings.TrimSpace(it)
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			kept = append(kept, it)
+		}
+		if wasJSON {
+			rawElems := make([]json.RawMessage, 0, len(kept))
+			for _, k := range kept {
+				if json.Valid([]byte(k)) && (strings.HasPrefix(strings.TrimSpace(k), "{") || strings.HasPrefix(strings.TrimSpace(k), "[")) {
+					rawElems = append(rawElems, json.RawMessage(k))
+				} else {
+					b, _ := json.Marshal(k)
+					rawElems = append(rawElems, b)
+				}
+			}
+			b, _ := json.Marshal(rawElems)
+			return string(b), nil
+		}
+		return strings.Join(kept, "\n\n---\n\n"), nil
+	case "recall_memory":
+		if w.sup == nil || w.sup.deps.Memory == nil {
+			return "", nil
+		}
+		hits, merr := w.sup.deps.Memory.SearchHybrid(ctx, arg, 5)
+		if merr == nil && len(hits) > 0 {
+			var parts []string
+			for _, h := range hits {
+				parts = append(parts, fmt.Sprintf("[%s] %s", h.Kind, strings.TrimSpace(h.Body)))
+			}
+			return strings.Join(parts, "\n"), nil
+		}
+		facts, ferr := w.sup.deps.Memory.TopRelevant(memory.TokenizeGoal(arg), 5)
+		if ferr != nil || len(facts) == 0 {
+			return "", nil
+		}
+		var parts []string
+		for _, f := range facts {
+			parts = append(parts, fmt.Sprintf("[%s] %s", f.Kind, strings.TrimSpace(f.Body)))
+		}
+		return strings.Join(parts, "\n"), nil
+	default:
+		return "", fmt.Errorf("unknown builtin %q", call.Name)
+	}
+}
+
+// unpackSteerItems turns a dynamic `par for x in src` value into individual
+// branch items: JSON arrays unpack element-by-element (strings unquoted,
+// objects/arrays preserved as compact JSON), "---"-joined blocks split on
+// separator, and plain text splits on non-empty lines.
+func unpackSteerItems(raw string) (items []string, wasJSONArray bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		var elems []json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &elems); err == nil {
+			out := make([]string, 0, len(elems))
+			for _, el := range elems {
+				var s string
+				if json.Unmarshal(el, &s) == nil {
+					out = append(out, s)
+				} else {
+					out = append(out, strings.TrimSpace(string(el)))
+				}
+			}
+			return out, true
+		}
+	}
+	if strings.Contains(trimmed, "\n\n---\n\n") {
+		for _, part := range strings.Split(trimmed, "\n\n---\n\n") {
+			if p := strings.TrimSpace(part); p != "" {
+				items = append(items, p)
+			}
+		}
+		return items, false
+	}
+	for _, ln := range strings.Split(trimmed, "\n") {
+		ln = strings.TrimSpace(ln)
+		ln = strings.TrimPrefix(strings.TrimPrefix(ln, "- "), "* ")
+		if ln != "" {
+			items = append(items, ln)
+		}
+	}
+	return items, false
+}
+
+// joinSteerParResults preserves valid JSON array structure when every non-empty
+// branch returned a JSON object or JSON array (e.g. `Finding` or `[Finding]`),
+// falling back to the legacy "\n\n---\n\n" text separator for plain Text calls.
+func joinSteerParResults(results []string) string {
+	if len(results) == 0 {
+		return ""
+	}
+	allStructuredJSON := true
+	nonEmpty := 0
+	var combined []json.RawMessage
+	for _, r := range results {
+		t := strings.TrimSpace(r)
+		if t == "" {
+			continue
+		}
+		nonEmpty++
+		if !json.Valid([]byte(t)) || (!strings.HasPrefix(t, "{") && !strings.HasPrefix(t, "[")) {
+			allStructuredJSON = false
+			break
+		}
+		if strings.HasPrefix(t, "[") {
+			var sub []json.RawMessage
+			if json.Unmarshal([]byte(t), &sub) == nil {
+				combined = append(combined, sub...)
+				continue
+			}
+		}
+		combined = append(combined, json.RawMessage(t))
+	}
+	if allStructuredJSON && nonEmpty > 0 {
+		if b, err := json.Marshal(combined); err == nil {
+			return string(b)
+		}
+	}
+	return strings.Join(results, "\n\n---\n\n")
 }
 
 // openMissionIsolation prepares the workspace manager for a mission.

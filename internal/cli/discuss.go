@@ -21,6 +21,7 @@ func newDiscussCmd() *cobra.Command {
 	var (
 		topic       string
 		agentsFlag  []string
+		councilMode bool
 		rounds      int
 		personas    []string
 		synthName   string
@@ -60,9 +61,6 @@ The debate is recorded as a normal session: each turn is a subtask, so
 			if strings.TrimSpace(topic) == "" {
 				return errors.New("--topic/-t is required")
 			}
-			if len(personas) > 2 {
-				return errors.New("--personas takes at most 2 values (agent A, agent B)")
-			}
 			if rounds <= 0 {
 				rounds = 3
 			}
@@ -73,28 +71,49 @@ The debate is recorded as a normal session: each turn is a subtask, so
 			}
 			defer app.Close()
 
-			// Resolve the two participants: explicit --agents wins; otherwise
-			// pick the first two distinct available providers.
 			detections := app.Registry.DetectAll(cmd.Context())
 			available := availableProviders(app.Registry.Names(), detections)
-			agents, err := resolveDiscussionAgents(agentsFlag, available)
-			if err != nil {
-				if len(available) == 0 {
-					fmt.Fprintln(cmd.ErrOrStderr(), errNoProviders)
-					return exitWith(3)
-				}
-				return err
-			}
-			if agents[0] == agents[1] && len(personas) < 2 {
-				fmt.Fprintln(cmd.ErrOrStderr(),
-					"warn: both sides run on the same provider — pass --personas to differentiate them, or --agents a,b for two different LLMs")
+			if len(available) == 0 {
+				fmt.Fprintln(cmd.ErrOrStderr(), errNoProviders)
+				return exitWith(3)
 			}
 
-			// Personas: a value matching a ~/.uta/personas/ id expands to that
-			// persona's prompt; anything else is used verbatim as the role.
-			var personaTexts [2]string
-			for i := range personas {
-				personaTexts[i] = resolvePersonaText(personas[i], app.UserPersonas)
+			var council []engine.DiscussionAgent
+			var agentLabels []string
+			useCouncil := councilMode || len(agentsFlag) > 2 || hasCouncilSpecSyntax(agentsFlag) || (len(agentsFlag) == 0 && len(available) == 1)
+			if useCouncil {
+				council, err = resolveCouncilSeats(agentsFlag, personas, available, app.UserPersonas, councilMode)
+				if err != nil {
+					return err
+				}
+				for _, c := range council {
+					lbl := c.Provider
+					if c.Model != "" {
+						lbl += ":" + c.Model
+					}
+					agentLabels = append(agentLabels, lbl)
+				}
+			} else {
+				if len(personas) > 2 {
+					return errors.New("--personas takes at most 2 values unless --council or 3+ --agents are used")
+				}
+				agents, aerr := resolveDiscussionAgents(agentsFlag, available)
+				if aerr != nil {
+					return aerr
+				}
+				if agents[0] == agents[1] && len(personas) < 2 {
+					fmt.Fprintln(cmd.ErrOrStderr(),
+						"warn: both sides run on the same provider — pass --personas to differentiate them, or --council for a 3-persona adversarial review")
+				}
+				var personaTexts [2]string
+				for i := range personas {
+					personaTexts[i] = resolvePersonaText(personas[i], app.UserPersonas)
+				}
+				council = []engine.DiscussionAgent{
+					{Provider: agents[0], Persona: personaTexts[0]},
+					{Provider: agents[1], Persona: personaTexts[1]},
+				}
+				agentLabels = []string{agents[0], agents[1]}
 			}
 
 			// Mode plumbing: reuse ApplyProfile via a scratch RunRequest so
@@ -112,11 +131,8 @@ The debate is recorded as a normal session: each turn is a subtask, so
 			}
 
 			req := engine.DiscussionRequest{
-				Topic: topic,
-				Agents: [2]engine.DiscussionAgent{
-					{Provider: agents[0], Persona: personaTexts[0]},
-					{Provider: agents[1], Persona: personaTexts[1]},
-				},
+				Topic:            topic,
+				Council:          council,
 				Rounds:           rounds,
 				TurnTimeout:      turnTimeout,
 				RunTimeout:       runTimeout,
@@ -142,8 +158,8 @@ The debate is recorded as a normal session: each turn is a subtask, so
 			// lands, budget alerts inline. JSON mode stays machine-clean.
 			var renderDone <-chan struct{}
 			if !asJSON {
-				fmt.Fprintf(cmd.ErrOrStderr(), "→ %s\n  agents: %s vs %s, %d round(s)\n",
-					topic, agents[0], agents[1], rounds)
+				fmt.Fprintf(cmd.ErrOrStderr(), "→ %s\n  agents: %s, %d round(s)\n",
+					topic, strings.Join(agentLabels, " vs "), rounds)
 				renderDone = renderDiscussion(bus, cmd.OutOrStdout(), cmd.ErrOrStderr())
 			}
 
@@ -198,7 +214,7 @@ The debate is recorded as a normal session: each turn is a subtask, so
 					Topic  string   `json:"topic"`
 					Agents []string `json:"agents"`
 					engine.DiscussionResult
-				}{topic, agents[:], res}); err != nil {
+				}{topic, agentLabels, res}); err != nil {
 					return err
 				}
 			}
@@ -217,7 +233,8 @@ The debate is recorded as a normal session: each turn is a subtask, so
 	}
 
 	cmd.Flags().StringVarP(&topic, "topic", "t", "", "the topic / question the agents debate (required)")
-	cmd.Flags().StringSliceVar(&agentsFlag, "agents", nil, "exactly two provider names, comma-separated (default: first two distinct available providers)")
+	cmd.Flags().StringSliceVar(&agentsFlag, "agents", nil, "2+ agent specs (<provider>[:<model>][@<persona>]), comma-separated")
+	cmd.Flags().BoolVar(&councilMode, "council", false, "assemble a 3-seat adversarial council (architect, security skeptic, pragmatic operator)")
 	cmd.Flags().IntVar(&rounds, "rounds", 3, "full rounds (one turn per agent each); the last round is closing statements")
 	cmd.Flags().StringSliceVar(&personas, "personas", nil, "role for each agent: a persona id from ~/.uta/personas/ or free text (e.g. advocate,skeptic)")
 	cmd.Flags().StringVar(&synthName, "synth", "", "moderator provider for the final synthesis (defaults to the first agent)")
@@ -256,6 +273,98 @@ func resolveDiscussionAgents(flag, available []string) ([2]string, error) {
 			available[0], available[0], available[0])
 	}
 	return [2]string{}, errors.New("no providers available")
+}
+
+func hasCouncilSpecSyntax(specs []string) bool {
+	for _, s := range specs {
+		if strings.Contains(s, ":") || strings.Contains(s, "@") {
+			return true
+		}
+	}
+	return false
+}
+
+// parseCouncilSeatSpec parses "<provider>[:<model>][@<persona>]".
+func parseCouncilSeatSpec(raw string) (providerName, model, persona string) {
+	raw = strings.TrimSpace(raw)
+	if idx := strings.Index(raw, "@"); idx >= 0 {
+		persona = strings.TrimSpace(raw[idx+1:])
+		raw = strings.TrimSpace(raw[:idx])
+	}
+	if idx := strings.Index(raw, ":"); idx >= 0 {
+		providerName = strings.TrimSpace(raw[:idx])
+		model = strings.TrimSpace(raw[idx+1:])
+		return providerName, model, persona
+	}
+	return raw, "", persona
+}
+
+// resolveCouncilSeats builds a 2..N seat council, auto-differentiating models
+// and adversarial personas even when only a single provider is installed.
+func resolveCouncilSeats(flag, personas, available []string, userPersonas []*config.Persona, councilMode bool) ([]engine.DiscussionAgent, error) {
+	if len(available) == 0 {
+		return nil, errors.New("no providers available")
+	}
+	defaultPersonas := []string{
+		"Systems Architect: champion clean abstractions, scalability, and long-term maintainability.",
+		"Security & Failure Skeptic: hunt edge cases, failure modes, attack surfaces, and hidden complexity.",
+		"Pragmatic Operator: prioritize simplicity, low latency, debuggability, and fast delivery.",
+	}
+
+	var seats []engine.DiscussionAgent
+	if len(flag) > 0 {
+		if len(flag) < 2 {
+			return nil, fmt.Errorf("--agents needs at least 2 seats, got %d", len(flag))
+		}
+		for i, raw := range flag {
+			prov, model, inlinePersona := parseCouncilSeatSpec(raw)
+			if !containsString(available, prov) {
+				return nil, fmt.Errorf("provider %q is not available (installed providers: %s)",
+					prov, strings.Join(available, ", "))
+			}
+			pText := inlinePersona
+			if pText == "" && i < len(personas) {
+				pText = personas[i]
+			}
+			if pText != "" {
+				pText = resolvePersonaText(pText, userPersonas)
+			}
+			seats = append(seats, engine.DiscussionAgent{
+				Provider: prov,
+				Model:    model,
+				Persona:  pText,
+			})
+		}
+		return seats, nil
+	}
+
+	seatCount := 2
+	if councilMode {
+		seatCount = 3
+	}
+	for i := 0; i < seatCount; i++ {
+		prov := available[i%len(available)]
+		model := ""
+		if len(available) == 1 && prov == "nebius" {
+			if i%2 == 0 {
+				model = "ultra"
+			} else {
+				model = "super"
+			}
+		}
+		pText := ""
+		if i < len(personas) {
+			pText = resolvePersonaText(personas[i], userPersonas)
+		} else if len(available) == 1 || councilMode {
+			pText = defaultPersonas[i%len(defaultPersonas)]
+		}
+		seats = append(seats, engine.DiscussionAgent{
+			Provider: prov,
+			Model:    model,
+			Persona:  pText,
+		})
+	}
+	return seats, nil
 }
 
 // resolvePersonaText expands a --personas value: if it matches a user

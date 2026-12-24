@@ -394,15 +394,17 @@ type CallExpr struct {
 
 // ParForExpr is structured fan-out: the body expression runs once per
 // item, concurrently, with Var bound to the item. The expression's value
-// is the branch results joined in item order. List literals are only
-// legal as the iteration source (the v0 value model stays Text).
+// is the branch results joined in item order (as a valid JSON array when
+// branches produce structured JSON records, or "---"-separated text).
 //
 //	let raw = par for dim in ["security", "perf"] { find_bugs(dim) }
+//	let verified = par for f in findings { audit_finding(f) }
 type ParForExpr struct {
-	Pos   Pos
-	Var   string
-	Items []Expr
-	Body  Expr
+	Pos    Pos
+	Var    string
+	Items  []Expr // static list literal [a, b]
+	Source Expr   // dynamic list expression (e.g. let-bound [Finding] or call)
+	Body   Expr
 }
 
 // JudgeExpr is verification as an expression: N verifier calls run
@@ -535,6 +537,9 @@ func (m *Mission) Calls() []*CallExpr {
 			}
 			out = append(out, x)
 		case *ParForExpr:
+			if x.Source != nil {
+				walk(x.Source)
+			}
 			for _, it := range x.Items {
 				walk(it)
 			}

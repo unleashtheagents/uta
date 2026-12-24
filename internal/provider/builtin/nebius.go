@@ -529,7 +529,9 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 
 	if len(history) == 0 {
 		sysPrompt := p.setting(opts.Env, OptSystemPrompt)
-		if isOn(p.setting(opts.Env, OptInjectRules)) {
+		injectSetting := strings.ToLower(strings.TrimSpace(p.setting(opts.Env, OptInjectRules)))
+		explicitOff := injectSetting == "0" || injectSetting == "false" || injectSetting == "off" || injectSetting == "no"
+		if (opts.Workdir != "" && !explicitOff) || isOn(injectSetting) {
 			cat := skills.Discover(opts.Workdir, "")
 			if prog := cat.BuildProgressiveContext(4096); prog != "" {
 				if sysPrompt != "" {

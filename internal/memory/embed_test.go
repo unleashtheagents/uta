@@ -124,14 +124,18 @@ func TestNewEmbedderFromEnv(t *testing.T) {
 		{"off", map[string]string{"UTA_EMBEDDER": "off"}, ""},
 		{"unset-no-key", map[string]string{}, ""},
 		{"unset-with-key", map[string]string{"GEMINI_API_KEY": "k"}, "gemini/gemini-embedding-001"},
+		{"unset-openai-key", map[string]string{"OPENAI_API_KEY": "k"}, "openai/text-embedding-3-small"},
+		{"unset-nebius-key", map[string]string{"NEBIUS_API_KEY": "k"}, "nebius/BAAI/bge-en-icl"},
 		{"forced-gemini", map[string]string{"UTA_EMBEDDER": "gemini"}, "gemini/gemini-embedding-001"},
+		{"forced-openai", map[string]string{"UTA_EMBEDDER": "openai"}, "openai/text-embedding-3-small"},
+		{"forced-nebius", map[string]string{"UTA_EMBEDDER": "nebius"}, "nebius/BAAI/bge-en-icl"},
 		{"forced-ollama", map[string]string{"UTA_EMBEDDER": "ollama"}, "ollama/nomic-embed-text"},
 		{"model-override", map[string]string{"UTA_EMBEDDER": "ollama", "UTA_EMBED_MODEL": "mxbai-embed-large"}, "ollama/mxbai-embed-large"},
 		{"unknown-value", map[string]string{"UTA_EMBEDDER": "wat"}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, k := range []string{"UTA_EMBEDDER", "UTA_EMBED_MODEL", "GEMINI_API_KEY", "OLLAMA_HOST"} {
+			for _, k := range []string{"UTA_EMBEDDER", "UTA_EMBED_MODEL", "UTA_EMBED_BASE_URL", "GEMINI_API_KEY", "OPENAI_API_KEY", "NEBIUS_API_KEY", "OLLAMA_HOST"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tc.env {
@@ -151,5 +155,32 @@ func TestNewEmbedderFromEnv(t *testing.T) {
 				t.Errorf("Name = %s, want %s", e.Name(), tc.want)
 			}
 		})
+	}
+}
+
+func TestOpenAIEmbedder_HappyPath(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/embeddings" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer sk-test" {
+			t.Errorf("auth = %s", r.Header.Get("Authorization"))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{
+				{"index": 1, "embedding": []float32{0.9, 0.8}},
+				{"index": 0, "embedding": []float32{0.1, 0.2}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	emb := NewOpenAIEmbedder("nebius", "sk-test", srv.URL, "BAAI/bge-en-icl")
+	vecs, err := emb.Embed(context.Background(), []string{"first", "second"})
+	if err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	if len(vecs) != 2 || vecs[0][0] != 0.1 || vecs[1][0] != 0.9 {
+		t.Fatalf("vecs out of order = %v", vecs)
 	}
 }

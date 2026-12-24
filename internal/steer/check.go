@@ -6,6 +6,14 @@ import (
 	"strings"
 )
 
+// builtinSteerFuncs are pure host/memory combinators available inside mission
+// expressions without declaring an `agent fn`.
+var builtinSteerFuncs = map[string]int{
+	"dedupe":        1,
+	"split_lines":   1,
+	"recall_memory": 1,
+}
+
 // Check runs the v0 static checks over a parsed program. It returns every
 // diagnostic it finds (errors and warnings); callers refuse to execute when
 // any non-warning diag is present. src is the original source, used for
@@ -424,6 +432,9 @@ func (c *checker) checkExpr(e Expr, lets map[string]Pos, used, calledFns map[str
 		}
 		used[x.Name] = true
 	case *ParForExpr:
+		if x.Source != nil {
+			c.checkExpr(x.Source, lets, used, calledFns)
+		}
 		for _, it := range x.Items {
 			c.checkExpr(it, lets, used, calledFns)
 		}
@@ -494,6 +505,15 @@ func (c *checker) checkExpr(e Expr, lets map[string]Pos, used, calledFns map[str
 		}
 		c.checkExpr(x.Expr, lets, used, calledFns)
 	case *CallExpr:
+		if arity, isBuiltin := builtinSteerFuncs[x.Name]; isBuiltin {
+			if len(x.Args) != arity {
+				c.errAt(x.Pos, "%s takes %d argument(s), got %d", x.Name, arity, len(x.Args))
+			}
+			for _, a := range x.Args {
+				c.checkExpr(a, lets, used, calledFns)
+			}
+			return
+		}
 		fn := c.prog.Agent(x.Name)
 		if fn == nil {
 			c.errAt(x.Pos, "unknown function %q%s", x.Name, suggest(x.Name, agentNames(c.prog)))

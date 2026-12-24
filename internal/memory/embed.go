@@ -42,26 +42,53 @@ const embedHTTPTimeout = 30 * time.Second
 // NewEmbedderFromEnv picks a backend from the environment:
 //
 //	UTA_EMBEDDER=gemini   force the Gemini API (errors later if no key)
+//	UTA_EMBEDDER=openai   force OpenAI /v1/embeddings (OPENAI_API_KEY)
+//	UTA_EMBEDDER=nebius   force Nebius Token Factory /v1/embeddings (NEBIUS_API_KEY)
 //	UTA_EMBEDDER=ollama   force local Ollama
 //	UTA_EMBEDDER=off      explicitly disable (returns nil)
-//	unset                 auto: gemini when GEMINI_API_KEY is set, else off
+//	unset                 auto: gemini -> openai -> nebius when key is set, else off
 //
-// Model overrides: UTA_EMBED_MODEL. Ollama host: OLLAMA_HOST
-// (default http://localhost:11434). Returns nil when disabled — callers
-// treat nil as "FTS-only mode", never an error.
+// Model overrides: UTA_EMBED_MODEL. Base URL override: UTA_EMBED_BASE_URL.
+// Ollama host: OLLAMA_HOST (default http://localhost:11434). Returns nil when
+// disabled — callers treat nil as "FTS-only mode", never an error.
 func NewEmbedderFromEnv() Embedder {
 	mode := strings.ToLower(strings.TrimSpace(os.Getenv("UTA_EMBEDDER")))
 	model := strings.TrimSpace(os.Getenv("UTA_EMBED_MODEL"))
+	baseURL := strings.TrimSpace(os.Getenv("UTA_EMBED_BASE_URL"))
 	switch mode {
 	case "off", "none", "disabled":
 		return nil
 	case "gemini":
 		return NewGeminiEmbedder(os.Getenv("GEMINI_API_KEY"), model)
+	case "openai":
+		return NewOpenAIEmbedder("openai", os.Getenv("OPENAI_API_KEY"), baseURL, model)
+	case "nebius":
+		if baseURL == "" {
+			baseURL = defaultNebiusEmbedBaseURL
+		}
+		if model == "" {
+			model = defaultNebiusEmbedModel
+		}
+		return NewOpenAIEmbedder("nebius", os.Getenv("NEBIUS_API_KEY"), baseURL, model)
 	case "ollama":
 		return NewOllamaEmbedder(os.Getenv("OLLAMA_HOST"), model)
 	case "":
-		if os.Getenv("GEMINI_API_KEY") != "" {
-			return NewGeminiEmbedder(os.Getenv("GEMINI_API_KEY"), model)
+		if k := os.Getenv("GEMINI_API_KEY"); k != "" {
+			return NewGeminiEmbedder(k, model)
+		}
+		if k := os.Getenv("OPENAI_API_KEY"); k != "" {
+			return NewOpenAIEmbedder("openai", k, baseURL, model)
+		}
+		if k := os.Getenv("NEBIUS_API_KEY"); k != "" {
+			b := baseURL
+			if b == "" {
+				b = defaultNebiusEmbedBaseURL
+			}
+			m := model
+			if m == "" {
+				m = defaultNebiusEmbedModel
+			}
+			return NewOpenAIEmbedder("nebius", k, b, m)
 		}
 		return nil
 	default:
@@ -233,4 +260,96 @@ func truncateErr(s string) string {
 		return s[:300] + "…"
 	}
 	return s
+}
+
+// ----- OpenAI-compatible (/v1/embeddings: OpenAI, Nebius Token Factory, vLLM) -----
+
+const (
+	defaultOpenAIEmbedModel   = "text-embedding-3-small"
+	defaultOpenAIEmbedBaseURL = "https://api.openai.com/v1"
+	defaultNebiusEmbedModel   = "BAAI/bge-en-icl"
+	defaultNebiusEmbedBaseURL = "https://api.tokenfactory.nebius.com/v1"
+)
+
+// OpenAIEmbedder calls any OpenAI-compatible /v1/embeddings endpoint.
+type OpenAIEmbedder struct {
+	Provider string
+	APIKey   string
+	Model    string
+	BaseURL  string
+	Client   *http.Client
+}
+
+func NewOpenAIEmbedder(providerName, apiKey, baseURL, model string) *OpenAIEmbedder {
+	if providerName == "" {
+		providerName = "openai"
+	}
+	if baseURL == "" {
+		baseURL = defaultOpenAIEmbedBaseURL
+	}
+	if model == "" {
+		model = defaultOpenAIEmbedModel
+	}
+	return &OpenAIEmbedder{
+		Provider: providerName,
+		APIKey:   apiKey,
+		Model:    model,
+		BaseURL:  strings.TrimRight(baseURL, "/"),
+		Client:   &http.Client{Timeout: embedHTTPTimeout},
+	}
+}
+
+func (o *OpenAIEmbedder) Name() string { return o.Provider + "/" + o.Model }
+
+func (o *OpenAIEmbedder) Embed(ctx context.Context, inputs []string) ([][]float32, error) {
+	if strings.TrimSpace(o.APIKey) == "" {
+		return nil, fmt.Errorf("%s embedder: API key is empty", o.Provider)
+	}
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	payload, err := json.Marshal(map[string]any{
+		"model": o.Model,
+		"input": inputs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%s embedder: marshal: %w", o.Provider, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.BaseURL+"/embeddings", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+o.APIKey)
+	resp, err := o.Client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s embedder: %w", o.Provider, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return nil, fmt.Errorf("%s embedder: HTTP %d: %s", o.Provider, resp.StatusCode, truncateErr(buf.String()))
+	}
+	var out struct {
+		Data []struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("%s embedder: decode: %w", o.Provider, err)
+	}
+	if len(out.Data) != len(inputs) {
+		return nil, fmt.Errorf("%s embedder: got %d embeddings for %d inputs", o.Provider, len(out.Data), len(inputs))
+	}
+	vecs := make([][]float32, len(inputs))
+	for i, item := range out.Data {
+		idx := item.Index
+		if idx < 0 || idx >= len(inputs) || vecs[idx] != nil {
+			idx = i
+		}
+		vecs[idx] = item.Embedding
+	}
+	return vecs, nil
 }

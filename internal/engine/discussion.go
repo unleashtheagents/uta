@@ -16,24 +16,23 @@ import (
 	"github.com/unleashtheagents/uta/internal/trajectory"
 )
 
-// DiscussionAgent is one of the two debate participants: a provider from the
-// registry plus an optional persona framing (free text; the CLI resolves
-// ~/.uta/personas/ ids to their prompt before building the request).
+// DiscussionAgent is one debate or council participant: a provider from the
+// registry, an optional model pin, and an optional persona framing.
 type DiscussionAgent struct {
 	Provider string
+	Model    string
 	Persona  string
 }
 
-// DiscussionRequest drives Supervisor.Discuss: two agents alternate turns on
-// a topic for Rounds rounds (a round = one turn per agent), then an optional
-// moderator pass synthesizes the outcome. Context threading is stateless —
-// each turn's prompt embeds the transcript so far — so it works with any
-// provider, including declarative ones without reliable resume support.
+// DiscussionRequest drives Supervisor.Discuss: two or more agents (via Council,
+// or legacy 2-seat Agents) take turns across Rounds rounds, then an optional
+// moderator pass synthesizes the outcome.
 type DiscussionRequest struct {
-	Topic  string
-	Agents [2]DiscussionAgent
+	Topic   string
+	Agents  [2]DiscussionAgent
+	Council []DiscussionAgent
 	// Rounds is the number of full rounds (default 3, max 10). Total turns
-	// is Rounds*2; the last round asks each agent for a closing statement.
+	// is Rounds * len(participants); the last round asks each agent for a closing statement.
 	Rounds int
 
 	TurnTimeout time.Duration // per-turn provider timeout (default 5m)
@@ -42,7 +41,7 @@ type DiscussionRequest struct {
 	Workdir string
 	Env     []string
 
-	// SynthWorker moderates the final synthesis (defaults to Agents[0]'s
+	// SynthWorker moderates the final synthesis (defaults to participant 0's
 	// provider). SkipSynthesis disables the moderator pass entirely.
 	SynthWorker   string
 	SkipSynthesis bool
@@ -58,11 +57,18 @@ type DiscussionRequest struct {
 	TransportMaxRetries int
 }
 
+func (r *DiscussionRequest) participants() []DiscussionAgent {
+	if len(r.Council) > 0 {
+		return r.Council
+	}
+	return r.Agents[:]
+}
+
 // DiscussionTurn is one completed turn of the debate.
 type DiscussionTurn struct {
 	Round    int    `json:"round"` // 1-based
 	AgentIdx int    `json:"agent_idx"`
-	Agent    string `json:"agent"` // provider name
+	Agent    string `json:"agent"` // provider name (or provider:model)
 	Persona  string `json:"persona,omitempty"`
 	Text     string `json:"text"`
 }
@@ -81,8 +87,6 @@ type DiscussionResult struct {
 const (
 	discussionDefaultRounds = 3
 	discussionMaxRounds     = 10
-	// discussionResponseWords bounds each turn so transcripts stay readable
-	// and the quadratic transcript-replay token growth stays cheap.
 	discussionResponseWords = 500
 )
 
@@ -90,7 +94,11 @@ func (s *Supervisor) validateDiscussionRequest(req *DiscussionRequest) error {
 	if strings.TrimSpace(req.Topic) == "" {
 		return errors.New("topic is empty")
 	}
-	for i, a := range req.Agents {
+	seats := req.participants()
+	if len(seats) < 2 {
+		return fmt.Errorf("discussion requires at least 2 agents, got %d", len(seats))
+	}
+	for i, a := range seats {
 		if a.Provider == "" {
 			return fmt.Errorf("agent %d: provider is required", i+1)
 		}
@@ -111,7 +119,7 @@ func (s *Supervisor) validateDiscussionRequest(req *DiscussionRequest) error {
 		req.RunTimeout = 30 * time.Minute
 	}
 	if req.SynthWorker == "" {
-		req.SynthWorker = req.Agents[0].Provider
+		req.SynthWorker = seats[0].Provider
 	}
 	if !req.SkipSynthesis {
 		if _, ok := s.deps.Registry.Get(req.SynthWorker); !ok {
@@ -121,14 +129,49 @@ func (s *Supervisor) validateDiscussionRequest(req *DiscussionRequest) error {
 	return nil
 }
 
-// Discuss runs a structured two-agent debate and persists it as a normal
-// session: each turn is a subtask row (ord = turn index), the moderator
-// synthesis is the session's final answer, and everything streams onto the
-// trajectory bus — so sessions/trajectory/perf/exportdb work unchanged.
+func discussionModelEnv(prov any, providerName, model string) string {
+	if strings.TrimSpace(model) == "" {
+		return ""
+	}
+	if strings.Contains(model, "=") {
+		return model
+	}
+	if sel, ok := prov.(provider.ModelSelector); ok {
+		if envKey := sel.ModelEnvVar(); envKey != "" {
+			return envKey + "=" + sel.ResolveModel(model)
+		}
+	}
+	switch providerName {
+	case "claude":
+		return "ANTHROPIC_MODEL=" + model
+	case "gemini":
+		return "GEMINI_MODEL=" + model
+	case "agy":
+		return "AGY_MODEL=" + model
+	case "nebius":
+		return "NEBIUS_MODEL=" + model
+	case "openai", "codex":
+		return "OPENAI_MODEL=" + model
+	default:
+		return strings.ToUpper(strings.ReplaceAll(providerName, "-", "_")) + "_MODEL=" + model
+	}
+}
+
+func discussionAgentDisplay(a DiscussionAgent) string {
+	if a.Model != "" {
+		return a.Provider + ":" + a.Model
+	}
+	return a.Provider
+}
+
+// Discuss runs a structured 2-agent debate or N-agent council and persists it
+// as a normal session: each turn is a subtask row, the moderator synthesis is
+// the session's final answer, and everything streams onto the trajectory bus.
 func (s *Supervisor) Discuss(ctx context.Context, req DiscussionRequest) (DiscussionResult, error) {
 	if err := s.validateDiscussionRequest(&req); err != nil {
 		return DiscussionResult{}, err
 	}
+	seats := req.participants()
 
 	ctx, cancel := context.WithTimeout(ctx, req.RunTimeout)
 	defer cancel()
@@ -140,10 +183,7 @@ func (s *Supervisor) Discuss(ctx context.Context, req DiscussionRequest) (Discus
 	}
 	ctx = withBudget(ctx, runBudget)
 
-	// carrier adapts the discussion knobs onto the RunRequest shape that
-	// callProvider consumes — this buys retries, budget charging, capability
-	// gates, and provider-event publishing without duplicating any of it.
-	carrier := RunRequest{
+	baseCarrier := RunRequest{
 		Workdir:             req.Workdir,
 		Env:                 req.Env,
 		SubtaskTimeout:      req.TurnTimeout,
@@ -153,19 +193,27 @@ func (s *Supervisor) Discuss(ctx context.Context, req DiscussionRequest) (Discus
 	}
 
 	sessionID := uuid.NewString()
+	metaAgents := make([]map[string]string, 0, len(seats))
+	agentNames := make([]string, 0, len(seats))
+	for _, a := range seats {
+		entry := map[string]string{"provider": a.Provider, "persona": a.Persona}
+		if a.Model != "" {
+			entry["model"] = a.Model
+		}
+		metaAgents = append(metaAgents, entry)
+		agentNames = append(agentNames, discussionAgentDisplay(a))
+	}
+	workerLabel := strings.Join(agentNames, "+")
 	meta, _ := json.Marshal(map[string]any{
 		"discussion": map[string]any{
-			"agents": []map[string]string{
-				{"provider": req.Agents[0].Provider, "persona": req.Agents[0].Persona},
-				{"provider": req.Agents[1].Provider, "persona": req.Agents[1].Persona},
-			},
+			"agents": metaAgents,
 			"rounds": req.Rounds,
 		},
 	})
 	if err := s.deps.Store.CreateSession(store.Session{
 		ID:        sessionID,
 		Goal:      "discussion: " + req.Topic,
-		Worker:    req.Agents[0].Provider + "+" + req.Agents[1].Provider,
+		Worker:    workerLabel,
 		Status:    "running",
 		CreatedAt: time.Now(),
 		MetaJSON:  string(meta),
@@ -177,22 +225,29 @@ func (s *Supervisor) Discuss(ctx context.Context, req DiscussionRequest) (Discus
 	s.emit(sessionID, "", trajectory.GoalReceived, map[string]any{
 		"goal":       "discussion: " + req.Topic,
 		"discussion": true,
-		"agents":     []string{req.Agents[0].Provider, req.Agents[1].Provider},
+		"agents":     agentNames,
 		"rounds":     req.Rounds,
-		"worker":     req.Agents[0].Provider + "+" + req.Agents[1].Provider,
+		"worker":     workerLabel,
 	})
 
 	res := DiscussionResult{SessionID: sessionID}
-	totalTurns := req.Rounds * 2
+	numSeats := len(seats)
+	totalTurns := req.Rounds * numSeats
 
 	for t := 0; t < totalTurns; t++ {
-		agentIdx := t % 2
-		round := t/2 + 1
-		agent := req.Agents[agentIdx]
+		agentIdx := t % numSeats
+		round := t/numSeats + 1
+		agent := seats[agentIdx]
 		prov, _ := s.deps.Registry.Get(agent.Provider)
 		label := discussionAgentLabel(agent)
+		displayAgent := discussionAgentDisplay(agent)
 
-		prompt := renderDiscussionTurnPrompt(req, agentIdx, round, res.Turns)
+		turnCarrier := baseCarrier
+		if mEnv := discussionModelEnv(prov, agent.Provider, agent.Model); mEnv != "" {
+			turnCarrier.Env = append(append([]string{}, baseCarrier.Env...), mEnv)
+		}
+
+		prompt := renderDiscussionTurnPrompt(req, seats, agentIdx, round, res.Turns)
 		promptRef, _ := s.deps.Blobs.Put([]byte(prompt), "txt")
 		subtaskID := uuid.NewString()
 		specID := fmt.Sprintf("r%d-a%d-%s", round, agentIdx+1, agent.Provider)
@@ -205,11 +260,11 @@ func (s *Supervisor) Discuss(ctx context.Context, req DiscussionRequest) (Discus
 		}))
 		s.emit(sessionID, subtaskID, trajectory.DiscussionTurnStarted, map[string]any{
 			"round": round, "rounds": req.Rounds, "turn": t + 1, "turns": totalTurns,
-			"agent": agent.Provider, "agent_idx": agentIdx, "persona": agent.Persona,
+			"agent": displayAgent, "agent_idx": agentIdx, "persona": agent.Persona,
 		})
 
 		turnCtx, turnCancel := context.WithTimeout(ctx, req.TurnTimeout)
-		result, err := s.callProvider(turnCtx, sessionID, subtaskID, prov, prompt, carrier)
+		result, err := s.callProvider(turnCtx, sessionID, subtaskID, prov, prompt, turnCarrier)
 		turnCancel()
 		completedAt := time.Now()
 
@@ -262,13 +317,13 @@ func (s *Supervisor) Discuss(ctx context.Context, req DiscussionRequest) (Discus
 		}))
 
 		turn := DiscussionTurn{
-			Round: round, AgentIdx: agentIdx, Agent: agent.Provider,
+			Round: round, AgentIdx: agentIdx, Agent: displayAgent,
 			Persona: agent.Persona, Text: strings.TrimSpace(result.FinalText),
 		}
 		res.Turns = append(res.Turns, turn)
 		s.emit(sessionID, subtaskID, trajectory.DiscussionTurnDone, map[string]any{
 			"round": round, "turn": t + 1, "turns": totalTurns,
-			"agent": agent.Provider, "agent_idx": agentIdx, "persona": agent.Persona,
+			"agent": displayAgent, "agent_idx": agentIdx, "persona": agent.Persona,
 			"chars": len(turn.Text), "text": turn.Text,
 			"tokens_in": result.TokensIn, "tokens_out": result.TokensOut, "usd_cents": result.ApproxUSDCents,
 		})
@@ -280,7 +335,7 @@ func (s *Supervisor) Discuss(ctx context.Context, req DiscussionRequest) (Discus
 		synth, _ := s.deps.Registry.Get(req.SynthWorker)
 		s.emit(sessionID, "", trajectory.SynthesisStarted, map[string]any{"synth": req.SynthWorker})
 		synthCtx, synthCancel := context.WithTimeout(withRole(ctx, provider.RoleSynthesis), req.TurnTimeout)
-		final, synthErr := s.callProvider(synthCtx, sessionID, "", synth, renderDiscussionSynthPrompt(req, res.Turns), carrier)
+		final, synthErr := s.callProvider(synthCtx, sessionID, "", synth, renderDiscussionSynthPrompt(req, seats, res.Turns), baseCarrier)
 		synthCancel()
 		res.TokensIn += final.TokensIn
 		res.TokensOut += final.TokensOut
@@ -302,8 +357,6 @@ func (s *Supervisor) Discuss(ctx context.Context, req DiscussionRequest) (Discus
 			res.Status = "cancelled"
 			return res, synthErr
 		default:
-			// A failed moderator shouldn't throw away a completed debate —
-			// the transcript is the product; synthesis is a bonus.
 			s.emit(sessionID, "", trajectory.SynthesisCompleted, map[string]any{
 				"error": synthErr.Error(), "fallback": "transcript-only",
 			})
@@ -322,37 +375,52 @@ func (s *Supervisor) Discuss(ctx context.Context, req DiscussionRequest) (Discus
 	return res, nil
 }
 
-// discussionAgentLabel renders a stable human label for an agent: provider
-// name plus persona when set — "gemini (skeptic)".
 func discussionAgentLabel(a DiscussionAgent) string {
+	base := discussionAgentDisplay(a)
 	if a.Persona != "" {
-		// Personas can be multi-line prompts; label with the first few words.
 		p := strings.Fields(a.Persona)
 		if len(p) > 4 {
 			p = p[:4]
 		}
-		return fmt.Sprintf("%s (%s)", a.Provider, strings.Join(p, " "))
+		return fmt.Sprintf("%s (%s)", base, strings.Join(p, " "))
 	}
-	return a.Provider
+	return base
 }
 
-// renderDiscussionTurnPrompt builds the stateless per-turn prompt: identity,
-// persona framing, the transcript so far, and round-appropriate marching
-// orders (open / rebut / close).
-func renderDiscussionTurnPrompt(req DiscussionRequest, agentIdx, round int, transcript []DiscussionTurn) string {
-	agent := req.Agents[agentIdx]
-	other := req.Agents[1-agentIdx]
+func renderDiscussionTurnPrompt(req DiscussionRequest, seats []DiscussionAgent, agentIdx, round int, transcript []DiscussionTurn) string {
+	agent := seats[agentIdx]
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "You are participating in a structured debate between two AI agents.\n\n")
-	fmt.Fprintf(&b, "Topic: %s\n\n", req.Topic)
-	fmt.Fprintf(&b, "You are Agent %d, running on %q.", agentIdx+1, agent.Provider)
-	if agent.Persona != "" {
-		fmt.Fprintf(&b, " Your assigned role/perspective:\n%s\n", agent.Persona)
+	if len(seats) == 2 {
+		other := seats[1-agentIdx]
+		fmt.Fprintf(&b, "You are participating in a structured debate between two AI agents.\n\n")
+		fmt.Fprintf(&b, "Topic: %s\n\n", req.Topic)
+		fmt.Fprintf(&b, "You are Agent %d, running on %q.", agentIdx+1, discussionAgentDisplay(agent))
+		if agent.Persona != "" {
+			fmt.Fprintf(&b, " Your assigned role/perspective:\n%s\n", agent.Persona)
+		} else {
+			fmt.Fprintf(&b, " Argue the position you genuinely find most defensible.\n")
+		}
+		fmt.Fprintf(&b, "Your counterpart is Agent %d, running on %q.\n\n", 2-agentIdx, discussionAgentDisplay(other))
 	} else {
-		fmt.Fprintf(&b, " Argue the position you genuinely find most defensible.\n")
+		fmt.Fprintf(&b, "You are participating in a structured %d-agent AI engineering council.\n\n", len(seats))
+		fmt.Fprintf(&b, "Topic: %s\n\n", req.Topic)
+		fmt.Fprintf(&b, "You are Agent %d, running on %q.", agentIdx+1, discussionAgentDisplay(agent))
+		if agent.Persona != "" {
+			fmt.Fprintf(&b, " Your assigned role/perspective:\n%s\n", agent.Persona)
+		} else {
+			fmt.Fprintf(&b, " Argue the position you genuinely find most defensible.\n")
+		}
+		var peers []string
+		for idx, peer := range seats {
+			if idx == agentIdx {
+				continue
+			}
+			peers = append(peers, fmt.Sprintf("Agent %d (%s)", idx+1, discussionAgentLabel(peer)))
+		}
+		fmt.Fprintf(&b, "Other council members: %s.\n\n", strings.Join(peers, ", "))
 	}
-	fmt.Fprintf(&b, "Your counterpart is Agent %d, running on %q.\n\n", 2-agentIdx, other.Provider)
+
 	fmt.Fprintf(&b, "This is round %d of %d.\n\n", round, req.Rounds)
 
 	if len(transcript) == 0 {
@@ -372,10 +440,13 @@ func renderDiscussionTurnPrompt(req DiscussionRequest, agentIdx, round int, tran
 	return b.String()
 }
 
-// renderDiscussionSynthPrompt builds the moderator's synthesis prompt.
-func renderDiscussionSynthPrompt(req DiscussionRequest, transcript []DiscussionTurn) string {
+func renderDiscussionSynthPrompt(req DiscussionRequest, seats []DiscussionAgent, transcript []DiscussionTurn) string {
 	var b strings.Builder
-	b.WriteString("You are the impartial moderator of a debate between two AI agents. Synthesize the transcript below.\n\n")
+	if len(seats) == 2 {
+		b.WriteString("You are the impartial moderator of a debate between two AI agents. Synthesize the transcript below.\n\n")
+	} else {
+		fmt.Fprintf(&b, "You are the impartial moderator of a %d-agent AI engineering council. Synthesize the transcript below.\n\n", len(seats))
+	}
 	fmt.Fprintf(&b, "Topic: %s\n\nTranscript:\n\n", req.Topic)
 	for _, t := range transcript {
 		fmt.Fprintf(&b, "--- Round %d — Agent %d (%s) ---\n%s\n\n", t.Round, t.AgentIdx+1, t.Agent, t.Text)

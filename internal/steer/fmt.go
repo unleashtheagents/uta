@@ -301,14 +301,20 @@ func writeExpr(b *strings.Builder, e Expr, indent string) {
 		}
 		b.WriteString(")")
 	case *ParForExpr:
-		b.WriteString("par for " + x.Var + " in [")
-		for i, it := range x.Items {
-			if i > 0 {
-				b.WriteString(", ")
+		if x.Source != nil {
+			b.WriteString("par for " + x.Var + " in ")
+			writeExpr(b, x.Source, indent)
+			b.WriteString(" {\n" + indent + "  ")
+		} else {
+			b.WriteString("par for " + x.Var + " in [")
+			for i, it := range x.Items {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				writeExpr(b, it, indent)
 			}
-			writeExpr(b, it, indent)
+			b.WriteString("] {\n" + indent + "  ")
 		}
-		b.WriteString("] {\n" + indent + "  ")
 		writeExpr(b, x.Body, indent+"  ")
 		b.WriteString("\n" + indent + "}")
 	case *JudgeExpr:

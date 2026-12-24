@@ -611,6 +611,20 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		source := "workflow-yaml"
 		if len(req.PreSetSubtasks) == 1 && req.PreSetSubtasks[0].ID == "direct" && req.SkipSynthesis {
 			source = "direct"
+			// Direct-mode workers bypass runPlanner, so inject institutional
+			// memory and inter-agent whiteboard context directly into the turn.
+			var directCtx string
+			if mem := s.relevantMemoryBlock(sessionID, req.Goal, req.MemoryTopK); mem != "" {
+				directCtx += mem
+			}
+			if wb := s.whiteboardBlock(sessionID); wb != "" {
+				directCtx += wb
+			}
+			if directCtx != "" {
+				cloned := append([]SubtaskSpec(nil), plan.Subtasks...)
+				cloned[0].Prompt = directCtx + cloned[0].Prompt
+				plan.Subtasks = cloned
+			}
 		}
 		if req.ApprovePlan != nil {
 			approved, aerr := req.ApprovePlan(ctx, plan)

@@ -20,6 +20,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -109,10 +110,11 @@ type ReplayInput struct {
 // took. Err, when non-nil, signals that the replay itself failed — Shadow
 // records it in the SessionDelta but continues with the next session.
 type ReplayOutput struct {
-	FinalText string
-	Status    string
-	Duration  time.Duration
-	Err       error
+	FinalText    string
+	Status       string
+	BilledTokens int
+	Duration     time.Duration
+	Err          error
 }
 
 // SessionDelta is one row in a Report — the comparison between an
@@ -356,7 +358,11 @@ func (sh *Shadow) replaySession(ctx context.Context, deps Deps, sess store.Sessi
 	}
 	original := readBlobText(deps.Blobs, sess.FinalAnswerRef)
 	delta.OriginalFinalText = original
-	delta.OriginalTokens = countTokens(original)
+	if billed := queryBilledSessionTokens(deps.Store, sess.ID); billed > 0 {
+		delta.OriginalTokens = billed
+	} else {
+		delta.OriginalTokens = countTokens(original)
+	}
 
 	worker := firstNonEmpty(sh.WorkerName, sess.Worker)
 	in := ReplayInput{
@@ -378,7 +384,11 @@ func (sh *Shadow) replaySession(ctx context.Context, deps Deps, sess store.Sessi
 	delta.ReplayDuration = out.Duration
 	delta.NewFinalText = out.FinalText
 	delta.NewStatus = out.Status
-	delta.NewTokens = countTokens(out.FinalText)
+	if out.BilledTokens > 0 && queryBilledSessionTokens(deps.Store, sess.ID) > 0 {
+		delta.NewTokens = out.BilledTokens
+	} else {
+		delta.NewTokens = countTokens(out.FinalText)
+	}
 	delta.TokenDelta = delta.NewTokens - delta.OriginalTokens
 	if err != nil {
 		delta.ReplayErr = err.Error()
@@ -431,6 +441,43 @@ func SandboxWorkdir(projectRoot ...string) (string, error) {
 		return "", fmt.Errorf("shadow: stage sandbox from %s: %w", root, err)
 	}
 	return dir, nil
+}
+
+func initSandboxGitBaseline(dir string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	run := func(args ...string) error {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=uta-shadow",
+			"GIT_AUTHOR_EMAIL=shadow@uta.local",
+			"GIT_COMMITTER_NAME=uta-shadow",
+			"GIT_COMMITTER_EMAIL=shadow@uta.local",
+		)
+		return cmd.Run()
+	}
+	if run("init", "-q") == nil {
+		_ = run("add", "-A")
+		_ = run("commit", "-qm", "shadow baseline", "--allow-empty")
+	}
+}
+
+func queryBilledSessionTokens(st *store.Store, sessionID string) int {
+	if st == nil || st.DB == nil || sessionID == "" {
+		return 0
+	}
+	var total int64
+	err := st.DB.QueryRow(`
+		SELECT COALESCE(SUM(
+			COALESCE(CAST(json_extract(meta_json, '$.tokens_in') AS INTEGER), 0) +
+			COALESCE(CAST(json_extract(meta_json, '$.tokens_out') AS INTEGER), 0)
+		), 0)
+		FROM subtasks WHERE session_id = ?`, sessionID).Scan(&total)
+	if err != nil || total <= 0 {
+		return 0
+	}
+	return int(total)
 }
 
 // shadowSkipDirs are paths inside projectRoot that should NOT be copied
@@ -549,12 +596,18 @@ func defaultReplay(deps Deps) ReplayFunc {
 			Env:        in.Env,
 		}
 		engine.ApplyProfile(&req, in.Profile)
+		if req.Isolation.Enabled() && in.Workdir != "" {
+			if _, gerr := os.Stat(filepath.Join(in.Workdir, ".git")); os.IsNotExist(gerr) {
+				initSandboxGitBaseline(in.Workdir)
+			}
+		}
 		start := time.Now()
 		res, runErr := sup.Run(ctx, req)
 		out := ReplayOutput{
-			FinalText: res.FinalAnswer,
-			Status:    res.Status,
-			Duration:  time.Since(start),
+			FinalText:    res.FinalAnswer,
+			Status:       res.Status,
+			BilledTokens: queryBilledSessionTokens(st, res.SessionID),
+			Duration:     time.Since(start),
 		}
 		if runErr != nil {
 			out.Err = runErr

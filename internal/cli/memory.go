@@ -19,9 +19,51 @@ import (
 func newMemoryCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "memory",
-		Short: "inspect the cross-mode institutional-memory store",
+		Short: "inspect and consolidate the cross-mode institutional-memory store",
 	}
-	cmd.AddCommand(newMemoryStatsCmd())
+	cmd.AddCommand(newMemoryStatsCmd(), newMemoryDreamCmd())
+	return cmd
+}
+
+func newMemoryDreamCmd() *cobra.Command {
+	var (
+		dryRun bool
+		asJSON bool
+	)
+	cmd := &cobra.Command{
+		Use:   "dream",
+		Short: "consolidate and deduplicate redundant institutional-memory facts",
+		Long: `Run an offline memory consolidation ("dreaming") pass over institutional_facts:
+near-duplicate facts within the same kind are merged into the newest canonical
+fact (preserving the union of all tags) and stale duplicate rows are pruned.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			app, err := newApp(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer app.Close()
+
+			mem := memory.NewFromEnv(app.Store.DB)
+			rep, err := mem.Dream(cmd.Context(), dryRun)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(rep)
+			}
+			prefix := "[memory dream]"
+			if dryRun {
+				prefix = "[memory dream · dry-run]"
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s scanned=%d merged=%d deleted=%d remaining=%d\n",
+				prefix, rep.Scanned, rep.Merged, rep.Deleted, rep.Remaining)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "report how many facts would be consolidated without modifying SQLite")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON report")
 	return cmd
 }
 

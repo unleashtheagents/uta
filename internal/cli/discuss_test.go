@@ -119,3 +119,29 @@ func TestDiscussionMarkdown(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveCouncilSeats_SingleProviderAndSpecSyntax(t *testing.T) {
+	// Single-provider Nebius user automatically gets ultra vs super + distinct adversarial personas!
+	seats, err := resolveCouncilSeats(nil, nil, []string{"nebius"}, nil, true)
+	if err != nil {
+		t.Fatalf("resolveCouncilSeats single-provider council: %v", err)
+	}
+	if len(seats) != 3 || seats[0].Model != "ultra" || seats[1].Model != "super" || seats[0].Persona == "" {
+		t.Fatalf("unexpected council seats: %+v", seats)
+	}
+
+	// Explicit <provider>:<model>@<persona> syntax
+	custom, err := resolveCouncilSeats(
+		[]string{"nebius:ultra@architect", "claude@skeptic", "codex:o3@operator"},
+		nil,
+		[]string{"nebius", "claude", "codex"},
+		nil,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("resolveCouncilSeats custom: %v", err)
+	}
+	if len(custom) != 3 || custom[0].Model != "ultra" || custom[0].Persona != "architect" || custom[2].Provider != "codex" {
+		t.Fatalf("unexpected custom seats: %+v", custom)
+	}
+}
