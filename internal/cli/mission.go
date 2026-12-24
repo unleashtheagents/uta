@@ -16,10 +16,13 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/engine/capability"
 	"github.com/unleashtheagents/uta/internal/hitl"
+	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/profile"
+	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/steer"
 	"github.com/unleashtheagents/uta/internal/trajectory"
+	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
 func newMissionCmd() *cobra.Command {
@@ -375,12 +378,23 @@ func newMissionRunCmd() *cobra.Command {
 				renderDone = rdr.Subscribe(bus)
 			}
 
+			recorder := trajectory.NewRecorder(app.Store)
+			sent := sentinel.NewSentinel(sentinel.Config{
+				PublishOnBus: bus,
+				Recorder:     recorder,
+				Cancel:       cancel,
+			})
+			go sent.Watch(ctx, bus)
+
 			sup := engine.New(engine.Deps{
-				Store:    app.Store,
-				Blobs:    app.Blobs,
-				Recorder: trajectory.NewRecorder(app.Store),
-				Bus:      bus,
-				Registry: app.Registry, Usage: app.Usage,
+				Store:      app.Store,
+				Blobs:      app.Blobs,
+				Recorder:   recorder,
+				Bus:        bus,
+				Registry:   app.Registry,
+				Usage:      app.Usage,
+				Memory:     memory.NewFromEnv(app.Store.DB),
+				Whiteboard: whiteboard.New(app.Store.DB),
 			})
 
 			if resumeSession != "" {
@@ -389,6 +403,11 @@ func newMissionRunCmd() *cobra.Command {
 					return rerr
 				}
 				resumeSession = resolved
+			}
+
+			toolGate, terr := newToolGate(app, workdir, nil, cmd.InOrStdin(), cmd.ErrOrStderr())
+			if terr != nil {
+				return fmt.Errorf("permissions: %w", terr)
 			}
 
 			start := time.Now()
@@ -406,6 +425,7 @@ func newMissionRunCmd() *cobra.Command {
 				ResumeSessionID: resumeSession,
 				HITLStateDir:    app.StateDir,
 				Isolation:       isoFlags.resolve(cmd, app, nil),
+				ToolGate:        toolGate,
 			})
 
 			// Thread continuity: a mission is a session like any other, so

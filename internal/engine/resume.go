@@ -169,6 +169,7 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 		Env:             req.Env,
 		Timeout:         req.SubtaskTimeout,
 		PreApproveTools: req.PreApproveTools,
+		DeniedTools:     req.DeniedTools,
 		MCPConfigPath:   req.MCPConfigPath,
 		ToolGate:        scopeToolGate(req.ToolGate, newSession, subtaskID, false),
 	}
@@ -214,6 +215,21 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 		return s.terminateBudgetExhausted(newSession, preErr)
 	}
 
+	if s.deps.Usage != nil {
+		if limitErr := s.deps.Usage.BeforeCall(subCtx, workerName); limitErr != nil {
+			s.emit(newSession, subtaskID, trajectory.BudgetExhausted, map[string]any{
+				"scope": "provider_limit", "provider": workerName, "error": limitErr.Error(),
+			})
+			limitTime := time.Now()
+			s.dbErr(newSession, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+				ID: subtaskID, Status: "failed",
+				StartedAt: &startedAt, CompletedAt: &limitTime,
+				Error: limitErr.Error(), ErrorKind: "quota",
+			}))
+			return s.terminateBudgetExhausted(newSession, limitErr)
+		}
+	}
+
 	events := make(chan provider.Event, 64)
 	drainDone := make(chan struct{})
 	go func() {
@@ -226,6 +242,15 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 	close(events)
 	<-drainDone
 	completedAt := time.Now()
+
+	if s.deps.Usage != nil && (result.TokensIn > 0 || result.TokensOut > 0 || result.ApproxUSDCents > 0 || result.ExactUSD > 0) {
+		s.deps.Usage.AfterCall(subCtx, UsageRecord{
+			Ts: completedAt, Provider: workerName, Role: provider.RoleWorker,
+			SessionID: newSession, SubtaskID: subtaskID,
+			TokensIn: result.TokensIn, TokensOut: result.TokensOut,
+			USDCents: result.ApproxUSDCents, USD: result.ExactUSD, Err: callErr,
+		})
+	}
 
 	// Charge the call to the budget regardless of error. The provider may
 	// have racked up tokens even on a partial failure. AddOutcome returns

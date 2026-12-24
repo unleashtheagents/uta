@@ -98,6 +98,10 @@ the follow-up instructions.`,
 			if merr != nil {
 				return merr
 			}
+			toolGate, terr := newToolGate(app, workdir, preApprove, cmd.InOrStdin(), cmd.ErrOrStderr())
+			if terr != nil {
+				return fmt.Errorf("permissions: %w", terr)
+			}
 			req := engine.ResumeRequest{
 				PriorSessionID:  sessionID,
 				Goal:            goal,
@@ -107,6 +111,7 @@ the follow-up instructions.`,
 				PreApproveTools: preApprove,
 				Workdir:         workdir,
 				Env:             subtaskEnv,
+				ToolGate:        toolGate,
 				HITL: &hitl.Gate{
 					StateDir: app.StateDir,
 					Stdin:    cmd.InOrStdin(),

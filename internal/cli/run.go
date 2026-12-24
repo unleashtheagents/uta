@@ -22,6 +22,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -284,6 +285,13 @@ func newRunCmd() *cobra.Command {
 			}
 
 			recorder := trajectory.NewRecorder(app.Store)
+			sent := sentinel.NewSentinel(sentinel.Config{
+				BudgetWallClock: time.Duration(maxWallSeconds) * time.Second,
+				PublishOnBus:    bus,
+				Recorder:        recorder,
+				Cancel:          cancel,
+			})
+			go sent.Watch(ctx, bus)
 			deps := engine.Deps{
 				Store:    app.Store,
 				Blobs:    app.Blobs,
@@ -521,6 +529,7 @@ func newRunCmd() *cobra.Command {
 					deniedTools:   req.DeniedTools,
 					mcpConfigPath: req.MCPConfigPath,
 					modeName:      req.ModeName,
+					toolGate:      toolGate,
 				})
 				if !ok {
 					return exitWith(6)

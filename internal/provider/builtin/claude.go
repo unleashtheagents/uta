@@ -94,13 +94,28 @@ func (c *Claude) ResumeHeadless(ctx context.Context, sessionID, prompt string, o
 // is split out of runHeadless so unit tests can lock in the order in which
 // flags (resume, allowedTools, mcp-config, add-dir, extras) are emitted
 // without having to spawn the binary.
+func expandClaudeAllowedTools(tools []string) []string {
+	var out []string
+	for _, t := range tools {
+		if strings.TrimSpace(t) == "*" {
+			out = append(out, "Read", "Edit", "Write", "Bash", "Glob", "Grep")
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
 func buildClaudeArgs(opts provider.RunOptions, resumeID string) []string {
 	args := []string{"-p", "--output-format", "stream-json", "--verbose"}
 	if resumeID != "" {
 		args = append(args, "--resume", resumeID)
 	}
 	if len(opts.PreApproveTools) > 0 {
-		args = append(args, "--allowedTools", strings.Join(opts.PreApproveTools, ","))
+		args = append(args, "--allowedTools", strings.Join(expandClaudeAllowedTools(opts.PreApproveTools), ","))
+	}
+	if len(opts.DeniedTools) > 0 {
+		args = append(args, "--disallowedTools", strings.Join(opts.DeniedTools, ","))
 	}
 	if opts.MCPConfigPath != "" {
 		args = append(args, "--mcp-config", opts.MCPConfigPath)

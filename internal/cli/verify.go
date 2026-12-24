@@ -17,7 +17,9 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/sandbox"
+	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/verifyguard"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
@@ -166,6 +168,7 @@ type verifyConfig struct {
 	deniedTools   []string
 	mcpConfigPath string
 	modeName      string
+	toolGate      provider.ToolGate
 	// guard watches the checks during repair turns; nil switches it off.
 	guard *verifyguard.Guard
 }
@@ -268,10 +271,25 @@ func runWorkerTurn(ctx context.Context, cfg verifyConfig, goal, title, prompt st
 	rdr.ShowGoal(goal, cfg.worker)
 	renderDone := rdr.Subscribe(bus)
 
+	recorder := trajectory.NewRecorder(cfg.app.Store)
+	sent := sentinel.NewSentinel(sentinel.Config{
+		BudgetWallClock: cfg.timeout,
+		PublishOnBus:    bus,
+		Recorder:        recorder,
+	})
+	go sent.Watch(ctx, bus)
+
+	tg := cfg.toolGate
+	if tg == nil && cfg.app != nil {
+		if built, terr := newToolGate(cfg.app, cfg.workdir, cfg.preApprove, cfg.stdin, cfg.errw); terr == nil {
+			tg = built
+		}
+	}
+
 	sup := engine.New(engine.Deps{
 		Store:      cfg.app.Store,
 		Blobs:      cfg.app.Blobs,
-		Recorder:   trajectory.NewRecorder(cfg.app.Store),
+		Recorder:   recorder,
 		Bus:        bus,
 		Registry:   cfg.app.Registry,
 		Usage:      cfg.app.Usage,
@@ -291,6 +309,7 @@ func runWorkerTurn(ctx context.Context, cfg verifyConfig, goal, title, prompt st
 		DeniedTools:     cfg.deniedTools,
 		MCPConfigPath:   cfg.mcpConfigPath,
 		ModeName:        cfg.modeName,
+		ToolGate:        tg,
 		SkipSynthesis:   true,
 		PreSetSubtasks: []engine.SubtaskSpec{{
 			ID: "repair", Title: title, Prompt: prompt,

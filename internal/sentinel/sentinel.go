@@ -91,10 +91,10 @@ type Sentinel struct {
 	alertedMax atomic.Bool
 
 	mu             sync.Mutex
-	recentTools    []string
-	recentEventLog []string // kinds, capped at ErrorRateWindow
-	recentAllKinds []string // kinds of every event, capped at CapabilityDenyWindow
-	sessionID      string   // bound at Watch() start
+	recentTools    map[string][]string // keyed by SubtaskID so parallel workers don't reset each other's streak
+	recentEventLog []string            // kinds of non-sentinel events, capped at ErrorRateWindow
+	recentAllKinds []string            // kinds of every event, capped at CapabilityDenyWindow
+	sessionID      string              // bound at Watch() start for tickBudget()
 
 	subs   []chan Alert
 	subsMu sync.Mutex
@@ -182,19 +182,27 @@ func (s *Sentinel) process(ev trajectory.Event) {
 	if s.sessionID == "" {
 		s.sessionID = ev.SessionID
 	}
+	targetSession := ev.SessionID
+	if targetSession == "" {
+		targetSession = s.sessionID
+	}
 
-	// 1. Repeated tool-call loop detection.
+	// 1. Repeated tool-call loop detection (per SubtaskID so parallel subtasks
+	// cannot interleave and mask each other's infinite tool loops).
 	if ev.Kind == trajectory.SubtaskToolCall {
 		key := engine.TruncateBytes(ev.Payload, 256)
 		s.mu.Lock()
-		s.recentTools = append(s.recentTools, key)
-		if len(s.recentTools) > s.cfg.RepeatedToolThreshold*2 {
-			s.recentTools = s.recentTools[len(s.recentTools)-s.cfg.RepeatedToolThreshold*2:]
+		if s.recentTools == nil {
+			s.recentTools = map[string][]string{}
 		}
-		// count consecutive trailing equals
+		hist := append(s.recentTools[ev.SubtaskID], key)
+		if len(hist) > s.cfg.RepeatedToolThreshold*2 {
+			hist = hist[len(hist)-s.cfg.RepeatedToolThreshold*2:]
+		}
+		s.recentTools[ev.SubtaskID] = hist
 		streak := 1
-		for i := len(s.recentTools) - 2; i >= 0; i-- {
-			if s.recentTools[i] == key {
+		for i := len(hist) - 2; i >= 0; i-- {
+			if hist[i] == key {
 				streak++
 			} else {
 				break
@@ -202,17 +210,17 @@ func (s *Sentinel) process(ev trajectory.Event) {
 		}
 		s.mu.Unlock()
 		if streak >= s.cfg.RepeatedToolThreshold {
-			s.fire(Alert{
+			s.fireForSession(targetSession, Alert{
 				Rule:     "repeated_tool_loop",
 				Severity: "warn",
 				Message:  fmt.Sprintf("same tool call %d times in a row — possible loop", streak),
-				Context:  map[string]any{"streak": streak, "session": s.sessionID},
+				Context:  map[string]any{"streak": streak, "session": targetSession, "subtask": ev.SubtaskID},
 			})
 		}
 	}
 
-	// 2. Error-rate spike.
-	if isErrorEvent(ev.Kind) {
+	// 2. Error-rate spike over a true sliding window of ErrorRateWindow events.
+	if ev.Kind != trajectory.SentinelAlert {
 		s.mu.Lock()
 		s.recentEventLog = append(s.recentEventLog, string(ev.Kind))
 		if len(s.recentEventLog) > s.cfg.ErrorRateWindow {
@@ -225,8 +233,8 @@ func (s *Sentinel) process(ev trajectory.Event) {
 			}
 		}
 		s.mu.Unlock()
-		if errCount >= s.cfg.ErrorRateMax {
-			s.fire(Alert{
+		if isErrorEvent(ev.Kind) && errCount >= s.cfg.ErrorRateMax {
+			s.fireForSession(targetSession, Alert{
 				Rule:     "error_rate_spike",
 				Severity: "warn",
 				Message:  fmt.Sprintf("%d failed events in last %d", errCount, s.cfg.ErrorRateWindow),
@@ -252,7 +260,7 @@ func (s *Sentinel) process(ev trajectory.Event) {
 		}
 		s.mu.Unlock()
 		if ev.Kind == trajectory.CapabilityGateDenied && denyCount >= s.cfg.CapabilityDenyThreshold {
-			s.fire(Alert{
+			s.fireForSession(targetSession, Alert{
 				Rule:     "capability_gate_probing",
 				Severity: "warn",
 				Message: fmt.Sprintf(
@@ -272,7 +280,7 @@ func (s *Sentinel) process(ev trajectory.Event) {
 		low := strings.ToLower(payload)
 		for _, sub := range s.cfg.SensitivePathSubstrings {
 			if strings.Contains(low, strings.ToLower(sub)) {
-				s.fire(Alert{
+				s.fireForSession(targetSession, Alert{
 					Rule:     "sensitive_path",
 					Severity: "warn",
 					Message:  fmt.Sprintf("subtask referenced sensitive path: %s", sub),
@@ -315,6 +323,10 @@ func (s *Sentinel) tickBudget() {
 }
 
 func (s *Sentinel) fire(a Alert) {
+	s.fireForSession(s.sessionID, a)
+}
+
+func (s *Sentinel) fireForSession(sessionID string, a Alert) {
 	a.Ts = time.Now()
 	// Publish to all subscribers (non-blocking; drop on full buffer).
 	s.subsMu.Lock()
@@ -325,18 +337,21 @@ func (s *Sentinel) fire(a Alert) {
 		}
 	}
 	s.subsMu.Unlock()
+	if sessionID == "" {
+		sessionID = s.sessionID
+	}
 	// Persist + republish onto the trajectory bus as an event so it shows
 	// up in `uta trajectory <id>` and the renderer.
-	if s.sessionID == "" {
+	if sessionID == "" {
 		return
 	}
 	payload, _ := json.Marshal(a)
 	var seq int64
 	if s.cfg.Recorder != nil {
-		seq = s.cfg.Recorder.AllocSeq(s.sessionID)
+		seq = s.cfg.Recorder.AllocSeq(sessionID)
 	}
 	ev := trajectory.Event{
-		SessionID: s.sessionID,
+		SessionID: sessionID,
 		Seq:       seq,
 		Ts:        a.Ts,
 		Kind:      trajectory.SentinelAlert,

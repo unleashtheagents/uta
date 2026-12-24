@@ -91,6 +91,11 @@ type MissionRequest struct {
 	// succeeds. The zero value keeps the shared directory, where parallel
 	// branches that edit files overwrite each other. See docs/isolation.md.
 	Isolation Isolation
+
+	// ToolGate & MCPConfigPath wire interactive/policy tool governance and
+	// active MCP server bridges into every `agent fn` call in the mission.
+	ToolGate      provider.ToolGate
+	MCPConfigPath string
 }
 
 // ErrSchemaMismatch marks an agent response that failed its declared
@@ -904,23 +909,19 @@ func (w *missionWalk) callOnce(ctx context.Context, fn *steer.AgentFn, call *ste
 		Env:                 w.env(),
 		SubtaskTimeout:      w.req.CallTimeout,
 		TransportMaxRetries: w.req.TransportMaxRetries,
+		ToolGate:            w.req.ToolGate,
+		MCPConfigPath:       w.req.MCPConfigPath,
 		isolated:            w.wsDir != "",
 	}
-	// The mission's `policy P` profile installs its capability gate here:
-	// callProvider builds a capability.Gate from these lists and runs every
-	// observed tool_call through it, exactly as mode profiles do for
-	// `uta run` — denials become capability_gate_denied journal events.
-	// Active `with cap` raises extend the allow set for calls inside the
-	// block only. They apply solely when a policy gate exists — appending
-	// to an otherwise-empty allow list would *create* a deny-by-default
-	// gate where none was bound. DeniedTools still wins on overlap: a
-	// raise cannot un-deny what the policy explicitly forbids.
 	if pol := w.req.Policy; pol != nil {
 		carrier.AllowedTools = pol.AllowedTools
 		if len(w.raisedCaps) > 0 {
 			carrier.AllowedTools = append(append([]string{}, pol.AllowedTools...), w.raisedCaps...)
 		}
 		carrier.DeniedTools = pol.DeniedTools
+		if len(carrier.AllowedTools) > 0 {
+			carrier.PreApproveTools = carrier.AllowedTools
+		}
 	}
 	callRole := provider.RoleWorker
 	if w.verdictMode {

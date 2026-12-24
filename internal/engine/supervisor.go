@@ -923,6 +923,7 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 		Env:             req.Env,
 		Timeout:         req.SubtaskTimeout,
 		PreApproveTools: req.PreApproveTools,
+		DeniedTools:     req.DeniedTools,
 		MaxRetries:      maxRetries,
 		MCPConfigPath:   req.MCPConfigPath,
 		Role:            roleFromContext(ctx),
@@ -1168,6 +1169,9 @@ func (s *Supervisor) publishProviderEvent(ctx context.Context, sessionID, subtas
 	}
 	kind := mapProviderEventKind(ev.Kind)
 	if kind == "" {
+		if ev.Kind == provider.EventSessionID && strings.Contains(string(ev.Payload), `"routing"`) {
+			s.emit(sessionID, subtaskID, trajectory.SubtaskStdout, json.RawMessage(ev.Payload))
+		}
 		return
 	}
 	if ev.Kind == provider.EventToolCall {
@@ -1243,7 +1247,8 @@ func mapProviderEventKind(k provider.EventKind) trajectory.Kind {
 	case provider.EventToolDenied:
 		return trajectory.CapabilityGateDenied
 	case provider.EventSessionID:
-		// Captured in the subtask row (provider_session_id) instead of as a trajectory event.
+		// Persist routing/role proof when present (e.g. Nebius/OpenAI tier routing);
+		// plain CLI session_id init events remain captured on subtasks.provider_session_id.
 		return ""
 	}
 	return ""

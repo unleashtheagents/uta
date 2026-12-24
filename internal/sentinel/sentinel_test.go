@@ -501,6 +501,57 @@ func TestSentinel_Process_BindsSessionIDFromFirstEvent(t *testing.T) {
 	}
 }
 
+func TestSentinel_ErrorRateSpike_WindowEvictsOldFailures(t *testing.T) {
+	s := NewSentinel(Config{ErrorRateWindow: 5, ErrorRateMax: 3})
+	sub := s.Subscribe(8)
+	fail := trajectory.Event{SessionID: "sess-1", Kind: trajectory.SubtaskFailed, Payload: json.RawMessage(`{}`)}
+	ok := trajectory.Event{SessionID: "sess-1", Kind: trajectory.SubtaskCompleted, Payload: json.RawMessage(`{}`)}
+
+	// 2 failures, then 5 healthy events push both failures out of the 5-event window.
+	s.process(fail)
+	s.process(fail)
+	for i := 0; i < 5; i++ {
+		s.process(ok)
+	}
+	// A single new failure is 1/5 < 3, so it must NOT trip error_rate_spike.
+	s.process(fail)
+	expectNoAlert(t, sub, 50*time.Millisecond)
+}
+
+func TestSentinel_RepeatedToolLoop_PerSubtaskIsolation(t *testing.T) {
+	s := NewSentinel(Config{RepeatedToolThreshold: 3})
+	sub := s.Subscribe(8)
+	evA := trajectory.Event{SessionID: "sess-1", SubtaskID: "sub-a", Kind: trajectory.SubtaskToolCall, Payload: json.RawMessage(`{"cmd":"ls"}`)}
+	evB := trajectory.Event{SessionID: "sess-1", SubtaskID: "sub-b", Kind: trajectory.SubtaskToolCall, Payload: json.RawMessage(`{"cmd":"pwd"}`)}
+
+	// Interleaving two parallel subtasks must not reset sub-a's consecutive streak.
+	s.process(evA)
+	s.process(evB)
+	s.process(evA)
+	s.process(evB)
+	expectNoAlert(t, sub, 50*time.Millisecond)
+
+	s.process(evA)
+	a := waitAlert(t, sub)
+	if a.Rule != "repeated_tool_loop" {
+		t.Errorf("rule = %q, want repeated_tool_loop", a.Rule)
+	}
+}
+
+func TestSentinel_MultiSessionAlertsRouteToEventSession(t *testing.T) {
+	rec := &mockRecorder{}
+	s := NewSentinel(Config{Recorder: rec})
+	s.process(trajectory.Event{SessionID: "sess-1", Kind: trajectory.SubtaskCompleted, Payload: json.RawMessage(`{}`)})
+	s.process(trajectory.Event{SessionID: "sess-2", Kind: trajectory.SubtaskToolCall, Payload: json.RawMessage(`{"path":"/etc/passwd"}`)})
+
+	if len(rec.events) != 1 {
+		t.Fatalf("recorded %d events, want 1", len(rec.events))
+	}
+	if rec.events[0].SessionID != "sess-2" {
+		t.Errorf("alert session_id = %q, want sess-2", rec.events[0].SessionID)
+	}
+}
+
 func TestIsErrorEvent(t *testing.T) {
 	errs := []trajectory.Kind{
 		trajectory.SubtaskFailed,

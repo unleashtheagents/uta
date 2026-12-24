@@ -144,6 +144,10 @@ Examples:
 
 			subtaskEnv := app.ProjectSubtaskEnv()
 
+			toolGate, err := newToolGate(app, workdir, preApprove, cmd.InOrStdin(), cmd.ErrOrStderr())
+			if err != nil {
+				return fmt.Errorf("permissions: %w", err)
+			}
 			req := engine.RunRequest{
 				Goal:            goal,
 				WorkerName:      workerName,
@@ -153,6 +157,7 @@ Examples:
 				Workdir:         workdir,
 				Env:             subtaskEnv,
 				Isolation:       isoFlags.resolve(cmd, app, nil),
+				ToolGate:        toolGate,
 				HITL: &hitl.Gate{
 					StateDir: app.StateDir,
 					Stdin:    cmd.InOrStdin(),
@@ -230,6 +235,7 @@ Examples:
 					deniedTools:   req.DeniedTools,
 					mcpConfigPath: req.MCPConfigPath,
 					modeName:      req.ModeName,
+					toolGate:      toolGate,
 				})
 				if !ok {
 					return exitWith(6)

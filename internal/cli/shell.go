@@ -25,6 +25,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/provider/builtin"
+	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/skills"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -898,12 +899,21 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 	rdr.ShowGoal(shown, worker)
 	renderDone := rdr.Subscribe(bus)
 
+	recorder := trajectory.NewRecorder(s.app.Store)
+	sent := sentinel.NewSentinel(sentinel.Config{
+		BudgetWallClock: s.runTimeout,
+		PublishOnBus:    bus,
+		Recorder:        recorder,
+	})
+	go sent.Watch(ctx, bus)
+
 	sup := engine.New(engine.Deps{
 		Store:      s.app.Store,
 		Blobs:      s.app.Blobs,
-		Recorder:   trajectory.NewRecorder(s.app.Store),
+		Recorder:   recorder,
 		Bus:        bus,
 		Registry:   s.app.Registry,
+		Usage:      s.app.Usage,
 		Memory:     memory.NewFromEnv(s.app.Store.DB),
 		Whiteboard: whiteboard.New(s.app.Store.DB),
 	})
@@ -1046,17 +1056,28 @@ func (s *utaShell) RunMissionFile(parent context.Context, path string, checkOnly
 	rdr.ShowGoal("mission "+prog.Mission.Name, s.worker)
 	renderDone := rdr.Subscribe(bus)
 
+	recorder := trajectory.NewRecorder(s.app.Store)
+	sent := sentinel.NewSentinel(sentinel.Config{
+		PublishOnBus: bus,
+		Recorder:     recorder,
+	})
+	go sent.Watch(ctx, bus)
+
 	sup := engine.New(engine.Deps{
-		Store:    s.app.Store,
-		Blobs:    s.app.Blobs,
-		Recorder: trajectory.NewRecorder(s.app.Store),
-		Bus:      bus,
-		Registry: s.app.Registry,
+		Store:      s.app.Store,
+		Blobs:      s.app.Blobs,
+		Recorder:   recorder,
+		Bus:        bus,
+		Registry:   s.app.Registry,
+		Usage:      s.app.Usage,
+		Memory:     memory.NewFromEnv(s.app.Store.DB),
+		Whiteboard: whiteboard.New(s.app.Store.DB),
 	})
 
 	var rr engine.RunRequest
 	engine.ApplyProfile(&rr, s.mode)
 	env := append(rr.Env, s.app.ProjectSubtaskEnv()...)
+	toolGate, _ := newToolGate(s.app, s.effectiveWorkdir(), s.preApprove, s.stdin, s.errw)
 
 	res, err := sup.RunMission(ctx, engine.MissionRequest{
 		Program:       prog,
@@ -1068,6 +1089,7 @@ func (s *utaShell) RunMissionFile(parent context.Context, path string, checkOnly
 		ModeName:      rr.ModeName,
 		Policy:        policy,
 		HITLStateDir:  s.app.StateDir,
+		ToolGate:      toolGate,
 	})
 
 	bus.Shutdown()

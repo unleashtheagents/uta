@@ -144,8 +144,41 @@ func parsePattern(s string) *pattern {
 	return p
 }
 
+func canonicalToolCategory(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "bash", "run_command", "shell":
+		return "exec.cmd"
+	case "read", "read_file":
+		return "fs.read"
+	case "edit", "edit_file":
+		return "fs.edit"
+	case "write", "write_file":
+		return "fs.write"
+	case "grep", "search_files":
+		return "fs.search"
+	case "glob":
+		return "fs.glob"
+	case "ls", "list_dir":
+		return "fs.list"
+	case "webfetch", "tavily_extract":
+		return "net.fetch"
+	case "websearch", "tavily_search":
+		return "net.search"
+	default:
+		return ""
+	}
+}
+
+func sameToolNameOrAlias(patternTool, observedTool string) bool {
+	if strings.EqualFold(patternTool, observedTool) {
+		return true
+	}
+	ca := canonicalToolCategory(patternTool)
+	return ca != "" && ca == canonicalToolCategory(observedTool)
+}
+
 func (p *pattern) matches(toolName string, input json.RawMessage) bool {
-	if !strings.EqualFold(p.toolName, toolName) {
+	if !sameToolNameOrAlias(p.toolName, toolName) {
 		return false
 	}
 	if p.argRE == nil {
@@ -261,22 +294,32 @@ func extractStrings(raw json.RawMessage) []string {
 		return nil
 	}
 	var out []string
-	var walk func(any)
-	walk = func(x any) {
+	var walk func(any, int)
+	walk = func(x any, depth int) {
+		if depth > 6 {
+			return
+		}
 		switch t := x.(type) {
 		case string:
 			out = append(out, t)
+			trimmed := strings.TrimSpace(t)
+			if len(trimmed) >= 2 && ((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') || (trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) {
+				var nested any
+				if json.Unmarshal([]byte(trimmed), &nested) == nil {
+					walk(nested, depth+1)
+				}
+			}
 		case map[string]any:
 			for _, vv := range t {
-				walk(vv)
+				walk(vv, depth+1)
 			}
 		case []any:
 			for _, vv := range t {
-				walk(vv)
+				walk(vv, depth+1)
 			}
 		}
 	}
-	walk(v)
+	walk(v, 0)
 	return out
 }
 

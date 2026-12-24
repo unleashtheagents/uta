@@ -49,6 +49,7 @@ type RunOptions struct {
 	Env             []string      // appended to os.Environ()
 	Timeout         time.Duration // 0 = inherit ctx
 	PreApproveTools []string      // best-effort; ignored if provider lacks CapToolPreApprove
+	DeniedTools     []string      // pre-execution deny patterns forwarded to CLIs supporting disallowedTools
 	ExtraArgs       []string      // escape hatch
 
 	// MaxRetries is the maximum number of additional attempts on transport
