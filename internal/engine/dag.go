@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -15,6 +16,104 @@ import (
 	"github.com/unleashtheagents/uta/internal/verifyguard"
 )
 
+const defaultMaxDynamicSubtasks = 12
+
+// ParseReplanDirective inspects a completed worker subtask's output for an
+// explicit `UTA_REPLAN:` JSON directive requesting dynamic DAG expansion:
+//
+//   - Single-line: `UTA_REPLAN: {"add":[{"id":"...","title":"...","prompt":"..."}]}`
+//   - Multi-line:  `UTA_REPLAN:\n{ "add": [ ... ] }`
+//   - Fenced:      ```json UTA_REPLAN\n{ "add": [ ... ] }\n``` or `UTA_REPLAN:` followed by ```json
+//
+// String-literal-aware brace matching ensures `{` / `}` inside prompt text do
+// not truncate extraction. Returns (specs, true) only when at least one valid
+// SubtaskSpec with a non-empty prompt is present in "add".
+func ParseReplanDirective(output string) ([]SubtaskSpec, bool) {
+	const marker = "UTA_REPLAN"
+	searchFrom := 0
+	for searchFrom < len(output) {
+		rel := strings.Index(output[searchFrom:], marker)
+		if rel < 0 {
+			return nil, false
+		}
+		pos := searchFrom + rel
+		afterMarker := pos + len(marker)
+		searchFrom = afterMarker
+
+		if pos > 0 && isReplanIdentByte(output[pos-1]) {
+			continue
+		}
+		if afterMarker < len(output) && isReplanIdentByte(output[afterMarker]) {
+			continue
+		}
+
+		lineStart := strings.LastIndexByte(output[:pos], '\n') + 1
+		linePrefix := strings.TrimSpace(output[lineStart:pos])
+		inFenceHeader := strings.HasPrefix(linePrefix, "```")
+
+		rest := output[afterMarker:]
+		i := 0
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+			i++
+		}
+		hasColon := i < len(rest) && rest[i] == ':'
+		if hasColon {
+			i++
+		} else if !inFenceHeader {
+			continue
+		}
+
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\r' || rest[i] == '\n') {
+			i++
+		}
+		if strings.HasPrefix(rest[i:], "```") {
+			nl := strings.IndexByte(rest[i:], '\n')
+			if nl < 0 {
+				continue
+			}
+			i += nl + 1
+			for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\r' || rest[i] == '\n') {
+				i++
+			}
+		}
+		if i >= len(rest) || rest[i] != '{' {
+			continue
+		}
+		end := matchCloseBrace(rest, i)
+		if end <= i {
+			continue
+		}
+		var payload struct {
+			Add []SubtaskSpec `json:"add"`
+		}
+		if err := json.Unmarshal([]byte(rest[i:end+1]), &payload); err != nil || len(payload.Add) == 0 {
+			continue
+		}
+		specs := make([]SubtaskSpec, len(payload.Add))
+		valid := true
+		for k, sp := range payload.Add {
+			sp.ID = strings.TrimSpace(sp.ID)
+			sp.Title = strings.TrimSpace(sp.Title)
+			sp.Prompt = strings.TrimSpace(sp.Prompt)
+			sp.Worker = strings.TrimSpace(sp.Worker)
+			if sp.Prompt == "" {
+				valid = false
+				break
+			}
+			specs[k] = sp
+		}
+		if !valid {
+			continue
+		}
+		return specs, true
+	}
+	return nil, false
+}
+
+func isReplanIdentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
 // runDAG executes a plan whose subtasks have dependencies (Needs) and may
 // have verification gates. Wave-by-wave execution: each wave is the set of
 // not-yet-run subtasks whose deps are all completed. Within a wave, subtasks
@@ -27,11 +126,18 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 		return nil, true, true, fmt.Errorf("invalid DAG: %w", err)
 	}
 
+	plan.Subtasks = append([]SubtaskSpec(nil), plan.Subtasks...)
 	n := len(plan.Subtasks)
 	outcomes := make([]SubtaskOutcome, n)
 	dbIDs := make([]string, n)
 	workers := make([]string, n)
 	provs := make([]provider.AgentProvider, n)
+
+	maxTotal := req.MaxSubtasks
+	if maxTotal <= 0 {
+		maxTotal = defaultMaxDynamicSubtasks
+	}
+	replannedParents := map[string]bool{}
 
 	for i, spec := range plan.Subtasks {
 		subID := uuid.NewString()
@@ -183,6 +289,148 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 		}
 		wg.Wait()
 
+		// Mid-wave dynamic DAG replanning: inspect completed subtasks in this
+		// wave for explicit `UTA_REPLAN:` directives before compaction so
+		// raw directives are never stripped and newly spawned downstream nodes
+		// trigger inter-wave compaction when CompactOutputsOver is set.
+		if !(anyFailed && req.FailFast) {
+			for _, idx := range wave {
+				parentSpec := plan.Subtasks[idx]
+				if outcomes[idx].Failed || outcomes[idx].Skipped || replannedParents[parentSpec.ID] {
+					continue
+				}
+				rawAdded, ok := ParseReplanDirective(outcomes[idx].Result)
+				if !ok {
+					continue
+				}
+				// Hard-cap at max 1 replan expansion per parent subtask so runaway
+				// expansion loops are impossible.
+				replannedParents[parentSpec.ID] = true
+
+				remaining := maxTotal - len(plan.Subtasks)
+				if remaining <= 0 {
+					continue
+				}
+				if len(rawAdded) > remaining {
+					rawAdded = rawAdded[:remaining]
+				}
+
+				existingIDs := make(map[string]bool, len(plan.Subtasks))
+				reservedIDs := make(map[string]bool, len(plan.Subtasks)+len(rawAdded))
+				for _, existing := range plan.Subtasks {
+					existingIDs[existing.ID] = true
+					reservedIDs[existing.ID] = true
+				}
+				for _, sp := range rawAdded {
+					if sp.ID != "" {
+						reservedIDs[sp.ID] = true
+					}
+				}
+
+				added := make([]SubtaskSpec, 0, len(rawAdded))
+				validBatch := true
+				seq := 1
+				prefix := parentSpec.ID
+				if len(prefix) > 48 {
+					prefix = prefix[:48]
+				}
+				for _, sp := range rawAdded {
+					if sp.ID == "" {
+						for {
+							cand := fmt.Sprintf("%s.r%d", prefix, seq)
+							seq++
+							if !reservedIDs[cand] && isValidSubtaskID(cand) {
+								sp.ID = cand
+								reservedIDs[cand] = true
+								break
+							}
+						}
+					} else if !isValidSubtaskID(sp.ID) || existingIDs[sp.ID] {
+						validBatch = false
+						break
+					}
+					if sp.Title == "" {
+						sp.Title = sp.ID
+					}
+					if !validSubtaskIsolation(sp.Isolation) {
+						sp.Isolation = ""
+					}
+					if sp.Worker != "" && s.deps.Registry != nil {
+						if _, regOK := s.deps.Registry.Get(sp.Worker); !regOK {
+							sp.Worker = ""
+						}
+					}
+
+					// Every dynamically spawned subtask automatically depends on at
+					// least its parent subtask ID, deduplicating repeated entries.
+					needs := make([]string, 0, len(sp.Needs)+1)
+					seenNeed := map[string]bool{parentSpec.ID: true}
+					needs = append(needs, parentSpec.ID)
+					for _, dep := range sp.Needs {
+						dep = strings.TrimSpace(dep)
+						if dep == "" || seenNeed[dep] {
+							continue
+						}
+						seenNeed[dep] = true
+						needs = append(needs, dep)
+					}
+					sp.Needs = needs
+					added = append(added, sp)
+				}
+				if !validBatch || len(added) == 0 {
+					continue
+				}
+
+				candidatePlan := Plan{
+					Subtasks: append(append([]SubtaskSpec(nil), plan.Subtasks...), added...),
+				}
+				if err := validateDAG(candidatePlan); err != nil {
+					continue
+				}
+
+				baseOrd := len(plan.Subtasks)
+				plan.Subtasks = candidatePlan.Subtasks
+				for k, sp := range added {
+					ord := baseOrd + k
+					subID := uuid.NewString()
+					workerName := req.WorkerName
+					var prov provider.AgentProvider
+					if sp.Worker != "" && s.deps.Registry != nil {
+						if p, regOK := s.deps.Registry.Get(sp.Worker); regOK {
+							prov = p
+							workerName = sp.Worker
+						}
+					}
+					if prov == nil && s.deps.Registry != nil {
+						if p, regOK := s.deps.Registry.Get(workerName); regOK {
+							prov = p
+						}
+					}
+					dbIDs = append(dbIDs, subID)
+					workers = append(workers, workerName)
+					provs = append(provs, prov)
+					outcomes = append(outcomes, SubtaskOutcome{})
+
+					var promptRef string
+					if s.deps.Blobs != nil {
+						promptRef, _ = s.deps.Blobs.Put([]byte(sp.Prompt), "txt")
+					}
+					s.dbErr(sessionID, subID, "create_subtask", s.deps.Store.CreateSubtask(store.Subtask{
+						ID: subID, SessionID: sessionID, Ord: ord, SpecID: sp.ID,
+						Title: sp.Title, PromptRef: promptRef, Worker: workerName, Status: "pending",
+						MetaJSON: subtaskSpecMeta(sp),
+					}))
+				}
+
+				s.emit(sessionID, "", trajectory.PlanProposed, map[string]any{
+					"source":         "dynamic-replan",
+					"parent_spec_id": parentSpec.ID,
+					"added":          added,
+					"subtasks":       plan.Subtasks,
+				})
+			}
+		}
+
 		// Inter-wave compaction: when CompactOutputsOver is set and downstream
 		// waves remain, distill oversized wave results now so downstream
 		// workers receive crisp findings instead of raw transcripts.
@@ -237,6 +485,20 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 // retry-producer loop on gate failure.
 func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID string, spec SubtaskSpec, prov provider.AgentProvider, workerName string, req RunRequest, upstreamSummary string) SubtaskOutcome {
 	startedAt := time.Now()
+	if prov == nil {
+		errMsg := fmt.Sprintf("worker %q not registered", workerName)
+		s.emit(sessionID, subtaskID, trajectory.SubtaskFailed, map[string]any{
+			"spec_id": spec.ID, "error": errMsg, "kind": "config",
+		})
+		s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+			ID: subtaskID, Status: "failed", StartedAt: &startedAt, CompletedAt: &startedAt,
+			Error: errMsg, ErrorKind: "config",
+		}))
+		return SubtaskOutcome{
+			ID: spec.ID, Title: spec.Title, Worker: workerName,
+			Result: "failed (config): " + errMsg, Failed: true,
+		}
+	}
 	s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{ID: subtaskID, Status: "running", StartedAt: &startedAt}))
 	s.emit(sessionID, subtaskID, trajectory.SubtaskStarted, map[string]any{
 		"spec_id": spec.ID, "title": spec.Title, "worker": workerName, "needs": spec.Needs,

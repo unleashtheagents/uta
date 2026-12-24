@@ -53,6 +53,7 @@ const (
 	OptPricing              = "PRICING"                // "off" disables cost accounting
 	OptTextToolCalls        = "TEXT_TOOL_CALLS"        // "0": never read tool calls out of an answer's text
 	OptPlannerTools         = "PLANNER_TOOLS"          // "1": grant RolePlanner read-only scout tools
+	OptBlackboard           = "BLACKBOARD"             // "0": disables whiteboard_write, whiteboard_read and memory_recall tools
 )
 
 // OpenAIConfig describes one OpenAI-compatible chat-completions endpoint

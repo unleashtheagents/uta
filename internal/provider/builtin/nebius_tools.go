@@ -13,14 +13,24 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/policy"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/sandbox"
+	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/tavily"
 	"github.com/unleashtheagents/uta/internal/textdiff"
+	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
+
+func init() {
+	policy.ReadOnlyTools["whiteboard_read"] = true
+	policy.ReadOnlyTools["memory_recall"] = true
+}
 
 // maxNebiusToolRounds caps tool-calling rounds per turn; the max-tool-rounds
 // setting (UTA_NEBIUS_MAX_TOOL_ROUNDS for the preset) overrides it. When the
@@ -237,17 +247,76 @@ func DefaultNebiusTools() []nebiusToolSpec {
 				},
 			},
 		},
+		{
+			Type: "function",
+			Function: nebiusToolFunction{
+				Name:        "whiteboard_write",
+				Description: "Write a shared discovery, interface contract, blocker, or coordination note to the inter-agent blackboard so sibling and downstream workers can read it with whiteboard_read.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"key": map[string]any{
+							"type":        "string",
+							"description": "Short topic key for this note (e.g. 'auth_schema', 'blocker', 'api_contract').",
+						},
+						"value": map[string]any{
+							"type":        "string",
+							"description": "Note content or JSON payload to record under key.",
+						},
+					},
+					"required": []string{"key", "value"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: nebiusToolFunction{
+				Name:        "whiteboard_read",
+				Description: "Read shared discoveries and notes posted by sibling workers or earlier waves from the inter-agent blackboard. Pass key for a specific topic, or omit key to list the latest 20 entries.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"key": map[string]any{
+							"type":        "string",
+							"description": "Optional topic key to look up. Omit or leave empty to list the latest 20 entries.",
+						},
+					},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: nebiusToolFunction{
+				Name:        "memory_recall",
+				Description: "Query institutional memory (hybrid FTS5/BM25 + vector RAG and tag overlap) for prior findings, architectural rules, and past session outcomes relevant to query.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{
+							"type":        "string",
+							"description": "Search query or keywords to recall from institutional memory.",
+						},
+					},
+					"required": []string{"query"},
+				},
+			},
+		},
 	}
 }
 
 // readOnlyNebiusToolNames is the default tool set for worker turns that were
-// not pre-approved: the model can look at the repository and search the web
-// but cannot change files or run commands. --pre-approve (any value) or
-// UTA_NEBIUS_AGENTIC=1 unlocks the full set; UTA_NEBIUS_AGENTIC=0 disables
-// tools entirely.
+// not pre-approved: the model can look at the repository, read blackboard/memory
+// context, and search the web, but cannot change files, write blackboard state,
+// or run commands. --pre-approve (any value) or UTA_NEBIUS_AGENTIC=1 unlocks
+// the full set; UTA_NEBIUS_AGENTIC=0 disables tools entirely.
 var readOnlyNebiusToolNames = map[string]bool{
 	"read_file": true, "list_dir": true, "search_files": true, "glob": true,
 	"tavily_search": true, "tavily_extract": true,
+	"whiteboard_read": true, "memory_recall": true,
+}
+
+var blackboardNebiusToolNames = map[string]bool{
+	"whiteboard_write": true, "whiteboard_read": true, "memory_recall": true,
 }
 
 // nebiusToolsFor returns the tool definitions the Nebius preset advertises
@@ -286,12 +355,26 @@ func withSandboxNote(tools []nebiusToolSpec, opts provider.RunOptions) []nebiusT
 }
 
 func (p *chatProfile) toolSet(opts provider.RunOptions) []nebiusToolSpec {
+	blackboardOff := isOff(p.setting(opts.Env, OptBlackboard))
+	filterBlackboard := func(in []nebiusToolSpec) []nebiusToolSpec {
+		if !blackboardOff {
+			return in
+		}
+		var out []nebiusToolSpec
+		for _, t := range in {
+			if !blackboardNebiusToolNames[t.Function.Name] {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+
 	if v := p.setting(opts.Env, OptAgentic); v != "" {
 		if v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "off") {
 			return nil
 		}
 		if v == "1" || strings.EqualFold(v, "true") {
-			return DefaultNebiusTools()
+			return filterBlackboard(DefaultNebiusTools())
 		}
 	}
 	if opts.Role != "" && opts.Role != provider.RoleWorker {
@@ -308,15 +391,32 @@ func (p *chatProfile) toolSet(opts provider.RunOptions) []nebiusToolSpec {
 		return nil
 	}
 	if len(opts.PreApproveTools) > 0 || opts.ToolGate != nil {
-		return DefaultNebiusTools()
+		return filterBlackboard(DefaultNebiusTools())
 	}
+	hasScope := hasBlackboardScope(opts)
 	var out []nebiusToolSpec
 	for _, t := range DefaultNebiusTools() {
-		if readOnlyNebiusToolNames[t.Function.Name] {
-			out = append(out, t)
+		if !readOnlyNebiusToolNames[t.Function.Name] {
+			continue
 		}
+		if blackboardNebiusToolNames[t.Function.Name] && (!hasScope || blackboardOff) {
+			continue
+		}
+		out = append(out, t)
 	}
 	return out
+}
+
+func hasBlackboardScope(opts provider.RunOptions) bool {
+	if strings.TrimSpace(opts.Workdir) != "" {
+		return true
+	}
+	for _, k := range []string{"UTA_PROJECT_ROOT", "UTA_HOME", "UTA_MAIN_WORKDIR"} {
+		if lookupOptEnv(opts.Env, k) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveSafeWorkdirPath(workdir, rel string) (string, error) {
@@ -374,7 +474,7 @@ func nebiusToolSummary(call nebiusToolCall) string {
 	if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil {
 		return ""
 	}
-	for _, k := range []string{"command", "path", "query", "pattern"} {
+	for _, k := range []string{"command", "path", "query", "pattern", "key"} {
 		if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
 			return strings.TrimSpace(v)
 		}
@@ -864,9 +964,421 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 		}
 		return fenced, false, "", ""
 
+	case "whiteboard_write":
+		out, isErr := executeWhiteboardWrite(ctx, args, opts)
+		return out, isErr, "", ""
+
+	case "whiteboard_read":
+		out, isErr := executeWhiteboardRead(args, opts)
+		return out, isErr, "", ""
+
+	case "memory_recall":
+		out, isErr := executeMemoryRecall(ctx, args, opts)
+		return out, isErr, "", ""
+
 	default:
 		return fmt.Sprintf("unknown tool: %s", call.Function.Name), true, "", ""
 	}
+}
+
+const blackboardReadDefaultLimit = 20
+
+var (
+	memBlackboardMu   sync.RWMutex
+	memBlackboards    = map[string]map[string]whiteboard.Entry{}
+	memBlackboardSeq  atomic.Int64
+	blackboardDBLocks sync.Map // cleanDBPath -> *sync.Mutex
+)
+
+func lookupOptEnv(env []string, key string) string {
+	var val string
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && k == key && strings.TrimSpace(v) != "" {
+			val = strings.TrimSpace(v)
+		}
+	}
+	return val
+}
+
+func blackboardFileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
+func blackboardDirExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
+}
+
+// resolveBlackboardDBPath locates the active SQLite database (`uta.db`) for
+// worker blackboard and institutional memory tools:
+//  1. UTA_PROJECT_ROOT -> `<root>/.uta/state/uta.db` (or `<root>/.uta/uta.db` if present)
+//  2. UTA_MAIN_WORKDIR / opts.Workdir -> `<dir>/.uta/state/uta.db` (or `<dir>/.uta/uta.db` if present)
+//  3. UTA_HOME -> `<home>/uta.db`
+//
+// When forWrite is true, an existing `.uta/state` directory (or explicit
+// `UTA_HOME` directory) permits store.Open to initialize `uta.db` inside it.
+// When no SQLite directory/DB exists (for instance, ephemeral temp workdirs),
+// "" is returned so blackboard calls seamlessly share an in-memory map.
+func resolveBlackboardDBPath(opts provider.RunOptions, forWrite bool) string {
+	checkProjectRoot := func(root string) string {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			return ""
+		}
+		stateDir := filepath.Join(root, ".uta", "state")
+		stateDB := filepath.Join(stateDir, "uta.db")
+		if blackboardFileExists(stateDB) || (forWrite && blackboardDirExists(stateDir)) {
+			return stateDB
+		}
+		legacyDB := filepath.Join(root, ".uta", "uta.db")
+		if blackboardFileExists(legacyDB) {
+			return legacyDB
+		}
+		return ""
+	}
+
+	if p := checkProjectRoot(resolveEnvKey(opts.Env, "UTA_PROJECT_ROOT")); p != "" {
+		return p
+	}
+	if p := checkProjectRoot(lookupOptEnv(opts.Env, "UTA_MAIN_WORKDIR")); p != "" {
+		return p
+	}
+	if p := checkProjectRoot(opts.Workdir); p != "" {
+		return p
+	}
+
+	if explicitHome := lookupOptEnv(opts.Env, "UTA_HOME"); explicitHome != "" {
+		homeDB := filepath.Join(explicitHome, "uta.db")
+		if blackboardFileExists(homeDB) || (forWrite && blackboardDirExists(explicitHome)) {
+			return homeDB
+		}
+	}
+	if envHome := strings.TrimSpace(os.Getenv("UTA_HOME")); envHome != "" {
+		homeDB := filepath.Join(envHome, "uta.db")
+		if blackboardFileExists(homeDB) || (forWrite && strings.TrimSpace(opts.Workdir) == "" && blackboardDirExists(envHome)) {
+			return homeDB
+		}
+	}
+	return ""
+}
+
+func canonicalBlackboardScopeKey(opts provider.RunOptions) string {
+	raw := lookupOptEnv(opts.Env, "UTA_PROJECT_ROOT")
+	if raw == "" {
+		raw = lookupOptEnv(opts.Env, "UTA_MAIN_WORKDIR")
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(opts.Workdir)
+	}
+	if raw == "" {
+		raw = lookupOptEnv(opts.Env, "UTA_HOME")
+	}
+	if raw == "" {
+		return "default"
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return filepath.Clean(raw)
+	}
+	if real, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		return real
+	}
+	return filepath.Clean(abs)
+}
+
+func blackboardDBLock(dbPath string) *sync.Mutex {
+	key := filepath.Clean(dbPath)
+	if abs, err := filepath.Abs(key); err == nil {
+		if real, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+			key = real
+		} else {
+			key = abs
+		}
+	}
+	v, _ := blackboardDBLocks.LoadOrStore(key, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+func withBlackboardStore(dbPath string, fn func(*store.Store) error) error {
+	mu := blackboardDBLock(dbPath)
+	mu.Lock()
+	defer mu.Unlock()
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	return fn(st)
+}
+
+func normalizeWhiteboardValueJSON(raw any) (string, error) {
+	if raw == nil {
+		return "", errors.New("value is required")
+	}
+	if s, ok := raw.(string); ok {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return "", errors.New("value is required")
+		}
+		if json.Valid([]byte(trimmed)) {
+			return trimmed, nil
+		}
+		b, err := json.Marshal(s)
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func formatWhiteboardEntryValue(valueJSON string) string {
+	var str string
+	if json.Unmarshal([]byte(valueJSON), &str) == nil {
+		return str
+	}
+	return valueJSON
+}
+
+func formatWhiteboardEntryLine(e whiteboard.Entry) string {
+	author := strings.TrimSpace(e.AuthorMode)
+	val := formatWhiteboardEntryValue(e.ValueJSON)
+	if author != "" {
+		return fmt.Sprintf("[%s · %s] %s", e.Key, author, val)
+	}
+	return fmt.Sprintf("[%s] %s", e.Key, val)
+}
+
+func executeWhiteboardWrite(ctx context.Context, args map[string]any, opts provider.RunOptions) (string, bool) {
+	key, _ := args["key"].(string)
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return "whiteboard_write error: key is required", true
+	}
+	valueJSON, err := normalizeWhiteboardValueJSON(args["value"])
+	if err != nil {
+		return fmt.Sprintf("whiteboard_write error: %v", err), true
+	}
+
+	authorMode := lookupOptEnv(opts.Env, "UTA_MODE")
+	if authorMode == "" {
+		authorMode = lookupOptEnv(opts.Env, "UTA_WORKER_ID")
+	}
+	if authorMode == "" {
+		authorMode = toolActor(ctx)
+	}
+	authorSession := lookupOptEnv(opts.Env, "UTA_SESSION")
+
+	if dbPath := resolveBlackboardDBPath(opts, true); dbPath != "" {
+		werr := withBlackboardStore(dbPath, func(st *store.Store) error {
+			_, serr := whiteboard.New(st.DB).Set(whiteboard.Entry{
+				Key:           key,
+				ValueJSON:     valueJSON,
+				AuthorMode:    authorMode,
+				AuthorSession: authorSession,
+				Ts:            time.Now(),
+			})
+			return serr
+		})
+		if werr != nil {
+			return fmt.Sprintf("whiteboard_write error: %v", werr), true
+		}
+		return fmt.Sprintf("whiteboard: wrote key %q", key), false
+	}
+
+	scope := canonicalBlackboardScopeKey(opts)
+	entry := whiteboard.Entry{
+		ID:            memBlackboardSeq.Add(1),
+		Key:           key,
+		ValueJSON:     valueJSON,
+		AuthorMode:    authorMode,
+		AuthorSession: authorSession,
+		Ts:            time.Now(),
+	}
+	memBlackboardMu.Lock()
+	bucket := memBlackboards[scope]
+	if bucket == nil {
+		bucket = make(map[string]whiteboard.Entry)
+		memBlackboards[scope] = bucket
+	}
+	bucket[key] = entry
+	memBlackboardMu.Unlock()
+	return fmt.Sprintf("whiteboard: wrote key %q", key), false
+}
+
+func executeWhiteboardRead(args map[string]any, opts provider.RunOptions) (string, bool) {
+	key, _ := args["key"].(string)
+	key = strings.TrimSpace(key)
+
+	if dbPath := resolveBlackboardDBPath(opts, false); dbPath != "" {
+		var out string
+		rerr := withBlackboardStore(dbPath, func(st *store.Store) error {
+			wb := whiteboard.New(st.DB)
+			if key != "" {
+				entry, ok, gerr := wb.Get(key)
+				if gerr != nil {
+					return gerr
+				}
+				if !ok {
+					out = fmt.Sprintf("whiteboard: no entry for key %q", key)
+					return nil
+				}
+				out = formatWhiteboardEntryLine(entry)
+				return nil
+			}
+			entries, lerr := wb.List(blackboardReadDefaultLimit)
+			if lerr != nil {
+				return lerr
+			}
+			if len(entries) == 0 {
+				out = "whiteboard: (empty)"
+				return nil
+			}
+			lines := make([]string, 0, len(entries))
+			for _, e := range entries {
+				lines = append(lines, "- "+formatWhiteboardEntryLine(e))
+			}
+			out = strings.Join(lines, "\n")
+			return nil
+		})
+		if rerr != nil {
+			return fmt.Sprintf("whiteboard_read error: %v", rerr), true
+		}
+		return out, false
+	}
+
+	scope := canonicalBlackboardScopeKey(opts)
+	memBlackboardMu.RLock()
+	bucket := memBlackboards[scope]
+	if key != "" {
+		entry, ok := bucket[key]
+		memBlackboardMu.RUnlock()
+		if !ok {
+			return fmt.Sprintf("whiteboard: no entry for key %q", key), false
+		}
+		return formatWhiteboardEntryLine(entry), false
+	}
+	entries := make([]whiteboard.Entry, 0, len(bucket))
+	for _, e := range bucket {
+		entries = append(entries, e)
+	}
+	memBlackboardMu.RUnlock()
+
+	if len(entries) == 0 {
+		return "whiteboard: (empty)", false
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if !entries[i].Ts.Equal(entries[j].Ts) {
+			return entries[i].Ts.After(entries[j].Ts)
+		}
+		return entries[i].ID > entries[j].ID
+	})
+	if len(entries) > blackboardReadDefaultLimit {
+		entries = entries[:blackboardReadDefaultLimit]
+	}
+	lines := make([]string, 0, len(entries))
+	for _, e := range entries {
+		lines = append(lines, "- "+formatWhiteboardEntryLine(e))
+	}
+	return strings.Join(lines, "\n"), false
+}
+
+func executeMemoryRecall(ctx context.Context, args map[string]any, opts provider.RunOptions) (string, bool) {
+	query, _ := args["query"].(string)
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return "memory_recall error: empty query", true
+	}
+	limit := intArg(args, "limit", 5)
+	if limit <= 0 || limit > 20 {
+		limit = 5
+	}
+
+	dbPath := resolveBlackboardDBPath(opts, false)
+	if dbPath == "" {
+		return "memory_recall: no institutional memory database found for this workspace", false
+	}
+
+	var lines []string
+	rerr := withBlackboardStore(dbPath, func(st *store.Store) error {
+		mem := memory.New(st.DB)
+		searchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+
+		seenRefs := map[string]bool{}
+		seenBodies := map[string]bool{}
+
+		hybrid, herr := mem.SearchHybrid(searchCtx, query, limit)
+		if herr == nil {
+			for _, r := range hybrid {
+				mode := strings.TrimSpace(r.ModeName)
+				if mode == "" {
+					mode = "no-mode"
+				}
+				body := strings.TrimSpace(r.Body)
+				if r.Ref != "" {
+					seenRefs[r.Ref] = true
+				}
+				seenBodies[body] = true
+				lines = append(lines, fmt.Sprintf("- [%s · %s] %s", mode, r.Kind, truncateRecallBody(body, 500)))
+			}
+		}
+
+		if len(lines) < limit {
+			tokens := memory.TokenizeGoal(query)
+			if len(tokens) > 0 {
+				facts, terr := mem.TopRelevant(tokens, limit)
+				if terr != nil && herr != nil {
+					return terr
+				}
+				for _, f := range facts {
+					if len(lines) >= limit {
+						break
+					}
+					ref := fmt.Sprintf("fact:%d", f.ID)
+					body := strings.TrimSpace(f.Body)
+					if seenRefs[ref] || seenBodies[body] {
+						continue
+					}
+					seenRefs[ref] = true
+					seenBodies[body] = true
+					mode := strings.TrimSpace(f.SourceMode)
+					if mode == "" {
+						mode = "no-mode"
+					}
+					lines = append(lines, fmt.Sprintf("- [%s · %s] %s", mode, f.Kind, truncateRecallBody(body, 500)))
+				}
+			}
+		}
+		return nil
+	})
+	if rerr != nil {
+		return fmt.Sprintf("memory_recall error: %v", rerr), true
+	}
+	if len(lines) == 0 {
+		return fmt.Sprintf("memory_recall: no matching institutional facts for %q", query), false
+	}
+	return fmt.Sprintf("Recalled %d institutional fact(s):\n%s", len(lines), strings.Join(lines, "\n")), false
+}
+
+func truncateRecallBody(body string, maxLen int) string {
+	body = strings.Join(strings.Fields(body), " ")
+	if len(body) <= maxLen {
+		return body
+	}
+	return body[:maxLen] + "…"
 }
 
 // newVisibility returns the test a directory walk applies to every entry
