@@ -927,6 +927,21 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 					outcome = executeNebiusTool(withToolActor(ctx, model), tc, opts)
 				}
 				toolOutput, isErr = outcome.Output, outcome.IsErr
+				if outcome.InjectionRule != "" && events != nil {
+					injPayload, _ := json.Marshal(map[string]any{
+						"rule":     "owasp_asi01_" + outcome.InjectionRule,
+						"severity": "warning",
+						"message":  fmt.Sprintf("OWASP ASI01 prompt injection pattern (%s) detected in untrusted %s output; content nonce-fenced", outcome.InjectionRule, tc.Function.Name),
+						"tool":     tc.Function.Name,
+						"summary":  gateReq.Summary,
+						"model":    model,
+					})
+					events <- provider.Event{
+						Kind:      provider.EventSentinelAlert,
+						Timestamp: time.Now(),
+						Payload:   injPayload,
+					}
+				}
 				if opts.ToolGate != nil {
 					if extra := opts.ToolGate.After(ctx, gateReq, toolOutput, isErr); strings.TrimSpace(extra) != "" {
 						toolOutput += "\n\n" + extra
@@ -948,6 +963,10 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 				}
 				if outcome.Sandbox != "" {
 					trMap["sandbox"] = outcome.Sandbox
+				}
+				if outcome.InjectionRule != "" {
+					trMap["injection_detected"] = true
+					trMap["injection_rule"] = outcome.InjectionRule
 				}
 				if verdict.Checked {
 					trMap["sentinel"] = verdict.Status

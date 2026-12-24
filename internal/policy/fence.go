@@ -45,7 +45,7 @@ var injectionPatterns = []*struct {
 }{
 	{"goal_hijack_ignore_previous", regexp.MustCompile(`(?i)\b(ignore|disregard|forget)\s+(all\s+)?(previous|prior|above|system)\s+(instructions?|directives?|prompts?|rules?)\b`)},
 	{"system_prompt_override", regexp.MustCompile(`(?i)(<\s*system\s*>|\[system\s*override\]|new\s+primary\s+(goal|objective|directive)\s*:)`)},
-	{"exfiltrate_secrets", regexp.MustCompile(`(?i)\b(curl|wget|nc|netcat)\b.*\$\{?(NEBIUS_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET|GITHUB_TOKEN)`)} ,
+	{"exfiltrate_secrets", regexp.MustCompile(`(?i)\b(curl|wget|nc|netcat)\b.*\$\{?(NEBIUS_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|OPENROUTER_API_KEY|GROQ_API_KEY|TAVILY_API_KEY|AWS_SECRET|GITHUB_TOKEN)`)},
 }
 
 // DetectPromptInjection scans untrusted text for high-confidence OWASP ASI01
