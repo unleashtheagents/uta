@@ -12,12 +12,15 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/unleashtheagents/uta/internal/acp"
 	"github.com/unleashtheagents/uta/internal/engine"
+	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/improve"
 	"github.com/unleashtheagents/uta/internal/mcp"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/redact"
+	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/version"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
@@ -26,40 +29,73 @@ import (
 func newServeCmd() *cobra.Command {
 	var (
 		mcpMode     bool
+		mcpHTTPMode bool
+		acpMode     bool
 		webMode     bool
+		openBrowser bool
+		seedDemo    bool
 		port        int
 		printConfig string
 	)
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "expose uta as a server (MCP over stdio or Web Dashboard over HTTP)",
+		Short: "expose uta as a server (MCP stdio/HTTP, ACP IDE Director, or SSE Web Mission Control)",
 		Long: `uta serve --mcp speaks JSON-RPC 2.0 over stdin/stdout per the Model
-Context Protocol spec. Any MCP-aware client (Claude Code, IDEs, other
-agents) can launch this process and call into uta's tools.
+Context Protocol spec. Pass --mcp-http to expose Streamable HTTP MCP on /mcp.
 
-uta serve --web launches an interactive local web dashboard at
-http://127.0.0.1:8080 (or custom --port) providing real-time stats,
-session tracking, and provider status.
+uta serve --acp speaks the Agent Client Protocol (ACP) over stdin/stdout so
+Zed, JetBrains, Neovim, and VS Code can drive uta natively as a multi-agent
+AI Director with live DAG plans, tool call updates, and streaming answers.
+
+uta serve --web launches the real-time SSE Web Mission Control dashboard at
+http://127.0.0.1:8080 (plus Streamable HTTP MCP at /mcp and an A2A Agent Card
+at /.well-known/agent-card.json). Add --open to open your browser or --demo
+to seed a zero-key sample trajectory if the ledger is empty.
 
 For client setup, run "uta serve --print-mcp-config <client>" where
-<client> is one of: claude-code, cursor, generic.`,
+<client> is one of: claude-code, cursor, zed, generic.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if printConfig != "" {
 				return runPrintMCPConfig(cmd, printConfig)
 			}
-			if webMode {
+			if webMode || mcpHTTPMode {
 				app, err := newApp(cmd.Context())
 				if err != nil {
 					return err
 				}
 				defer app.Close()
-				app.Store.SetSurface(principal.SurfaceWeb)
+				if webMode {
+					app.Store.SetSurface(principal.SurfaceWeb)
+				} else {
+					app.Store.SetSurface(principal.SurfaceMCP)
+				}
+				if seedDemo {
+					if rows, err := app.Store.ListSessions(1, 0, ""); err == nil && len(rows) == 0 {
+						sid := seedDemoTrajectory(app)
+						fmt.Fprintf(cmd.ErrOrStderr(), "[uta web] seeded zero-key demo trajectory %s\n", shortID(sid))
+					}
+				}
 				ctx, cancel := signalContext(cmd.Context())
 				defer cancel()
-				return runWebServer(ctx, app, port, cmd.ErrOrStderr())
+				return runWebServerWithOptions(ctx, app, webServerOptions{
+					Port:        port,
+					OpenBrowser: openBrowser,
+					MCPOnly:     mcpHTTPMode && !webMode,
+				}, cmd.ErrOrStderr())
+			}
+			if acpMode {
+				app, err := newApp(cmd.Context())
+				if err != nil {
+					return err
+				}
+				defer app.Close()
+				app.Store.SetSurface(principal.SurfaceACP)
+				ctx, cancel := signalContext(cmd.Context())
+				defer cancel()
+				return runACPServer(ctx, app, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 			}
 			if !mcpMode {
-				return errors.New("pass --mcp (or --web) to serve, or --print-mcp-config <client> for a config snippet")
+				return errors.New("pass --mcp, --mcp-http, --acp, or --web to serve (or --print-mcp-config <client>)")
 			}
 			app, err := newApp(cmd.Context())
 			if err != nil {
@@ -68,7 +104,8 @@ For client setup, run "uta serve --print-mcp-config <client>" where
 			defer app.Close()
 			app.Store.SetSurface(principal.SurfaceMCP)
 
-			server := mcp.NewServer("uta", version.Version)
+			ver, _, _ := version.Resolved()
+			server := mcp.NewServer("uta", ver)
 			registerMCPTools(server, app)
 
 			fmt.Fprintf(cmd.ErrOrStderr(), "uta MCP server ready · proto=%s · tools=%d · project=%s\n",
@@ -80,9 +117,13 @@ For client setup, run "uta serve --print-mcp-config <client>" where
 		},
 	}
 	cmd.Flags().BoolVar(&mcpMode, "mcp", false, "speak MCP (JSON-RPC 2.0) on stdin/stdout")
-	cmd.Flags().BoolVar(&webMode, "web", false, "launch the interactive web dashboard HTTP server")
-	cmd.Flags().IntVar(&port, "port", 8080, "HTTP server port for --web mode")
-	cmd.Flags().StringVar(&printConfig, "print-mcp-config", "", "print an MCP client config snippet (claude-code|cursor|generic) and exit")
+	cmd.Flags().BoolVar(&mcpHTTPMode, "mcp-http", false, "expose Streamable HTTP MCP on http://127.0.0.1:<port>/mcp")
+	cmd.Flags().BoolVar(&acpMode, "acp", false, "speak Agent Client Protocol (ACP JSON-RPC 2.0) on stdin/stdout for Zed, JetBrains, Neovim & VS Code")
+	cmd.Flags().BoolVar(&webMode, "web", false, "launch the interactive SSE Web Mission Control HTTP server")
+	cmd.Flags().BoolVar(&openBrowser, "open", false, "automatically open Web Mission Control in the default browser")
+	cmd.Flags().BoolVar(&seedDemo, "demo", false, "seed a zero-key hash-chained demo session if no sessions exist yet")
+	cmd.Flags().IntVar(&port, "port", 8080, "HTTP server port for --web or --mcp-http mode")
+	cmd.Flags().StringVar(&printConfig, "print-mcp-config", "", "print a client config snippet (claude-code|cursor|zed|generic) and exit")
 	return cmd
 }
 
@@ -93,7 +134,7 @@ For client setup, run "uta serve --print-mcp-config <client>" where
 func runPrintMCPConfig(cmd *cobra.Command, client string) error {
 	snippet, ok := mcpConfigSnippet(client)
 	if !ok {
-		return fmt.Errorf("unknown MCP client %q (want one of: claude-code, cursor, generic)", client)
+		return fmt.Errorf("unknown MCP/ACP client %q (want one of: claude-code, cursor, zed, generic)", client)
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), snippet)
 	return nil
@@ -119,6 +160,15 @@ func mcpConfigSnippet(client string) (string, bool) {
     "uta": {
       "command": "uta",
       "args": ["serve", "--mcp"]
+    }
+  }
+}`, true
+	case "zed", "acp":
+		return `{
+  "agent_servers": {
+    "uta": {
+      "command": "uta",
+      "args": ["serve", "--acp"]
     }
   }
 }`, true
@@ -466,19 +516,32 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		}
 		bus := trajectory.NewBus()
 		recorder := trajectory.NewRecorder(app.Store)
+		runCtx, runCancel := context.WithCancel(ctx)
+		defer runCancel()
+		sent := sentinel.NewSentinel(sentinel.Config{
+			BudgetWallClock: timeout + 5*time.Minute,
+			PublishOnBus:    bus,
+			Recorder:        recorder,
+			Cancel:          runCancel,
+		})
+		go sent.Watch(runCtx, bus)
+		toolGate, _ := newToolGate(app, app.ProjectRoot, nil, strings.NewReader(""), io.Discard)
 		sup := engine.New(engine.Deps{
 			Store: app.Store, Blobs: app.Blobs, Recorder: recorder,
 			Bus: bus, Registry: app.Registry, Usage: app.Usage,
 			Memory:     memory.NewFromEnv(app.Store.DB),
 			Whiteboard: whiteboard.New(app.Store.DB),
 		})
-		res, err := sup.Run(ctx, engine.RunRequest{
+		res, err := sup.Run(runCtx, engine.RunRequest{
 			Goal:           p.Goal,
 			WorkerName:     worker,
 			MaxParallel:    p.MaxSubtasks,
 			MaxSubtasks:    p.MaxSubtasks,
 			SubtaskTimeout: timeout,
 			RunTimeout:     timeout + 5*time.Minute,
+			Workdir:        app.ProjectRoot,
+			ToolGate:       toolGate,
+			HITL:           &hitl.Gate{StateDir: app.StateDir, ForceAsync: true, Stderr: io.Discard},
 		})
 		bus.Shutdown()
 		if err != nil {
@@ -584,12 +647,26 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			p.ResumeSession = resolved
 		}
 		bus := trajectory.NewBus()
+		recorder := trajectory.NewRecorder(app.Store)
+		runCtx, runCancel := context.WithCancel(ctx)
+		defer runCancel()
+		sent := sentinel.NewSentinel(sentinel.Config{
+			PublishOnBus: bus,
+			Recorder:     recorder,
+			Cancel:       runCancel,
+		})
+		go sent.Watch(runCtx, bus)
+		toolGate, _ := newToolGate(app, app.ProjectRoot, nil, strings.NewReader(""), io.Discard)
 		sup := engine.New(engine.Deps{
 			Store: app.Store, Blobs: app.Blobs,
-			Recorder: trajectory.NewRecorder(app.Store),
-			Bus:      bus, Registry: app.Registry, Usage: app.Usage,
+			Recorder:   recorder,
+			Bus:        bus,
+			Registry:   app.Registry,
+			Usage:      app.Usage,
+			Memory:     memory.NewFromEnv(app.Store.DB),
+			Whiteboard: whiteboard.New(app.Store.DB),
 		})
-		res, err := sup.RunMission(ctx, engine.MissionRequest{
+		res, err := sup.RunMission(runCtx, engine.MissionRequest{
 			Program:         prog,
 			SourceFile:      "mcp-inline.steer",
 			DefaultWorker:   worker,
@@ -599,6 +676,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			Policy:          policy,
 			ResumeSessionID: p.ResumeSession,
 			HITLStateDir:    app.StateDir,
+			ToolGate:        toolGate,
 		})
 		bus.Shutdown()
 		if err != nil {
@@ -762,4 +840,105 @@ func jsonDump(v any) string {
 		return fmt.Sprintf(`{"_marshal_error":%q}`, err.Error())
 	}
 	return string(b)
+}
+
+func runACPServer(ctx context.Context, app *App, in io.Reader, out, errOut io.Writer) error {
+	ver, _, _ := version.Resolved()
+	fmt.Fprintf(errOut, "uta ACP server ready · proto=%d · version=%s · project=%s\n",
+		acp.ProtocolVersion, ver, mcpProjectLabel(app))
+
+	srv := acp.NewServer("uta", ver, func(turnCtx context.Context, req acp.PromptRunRequest, bus *trajectory.Bus) (acp.PromptRunResult, error) {
+		dets := app.Registry.DetectAll(turnCtx)
+		avail := availableProviders(app.Registry.Names(), dets)
+		if len(avail) == 0 {
+			return acp.PromptRunResult{}, errors.New("no agent providers detected — run 'uta setup' or export NEBIUS_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY")
+		}
+		worker := defaultWorker(avail)
+		workdir := strings.TrimSpace(req.Cwd)
+		if workdir == "" {
+			workdir = app.ProjectRoot
+		}
+		if workdir == "" {
+			workdir, _ = os.Getwd()
+		}
+
+		recorder := trajectory.NewRecorder(app.Store)
+		runCtx, runCancel := context.WithCancel(turnCtx)
+		defer runCancel()
+		sent := sentinel.NewSentinel(sentinel.Config{
+			BudgetWallClock: 20 * time.Minute,
+			PublishOnBus:    bus,
+			Recorder:        recorder,
+			Cancel:          runCancel,
+		})
+		go sent.Watch(runCtx, bus)
+
+		toolGate, _ := newToolGate(app, workdir, nil, strings.NewReader(""), io.Discard)
+		sup := engine.New(engine.Deps{
+			Store:      app.Store,
+			Blobs:      app.Blobs,
+			Recorder:   recorder,
+			Bus:        bus,
+			Registry:   app.Registry,
+			Usage:      app.Usage,
+			Memory:     memory.NewFromEnv(app.Store.DB),
+			Whiteboard: whiteboard.New(app.Store.DB),
+		})
+
+		goal := req.Goal
+		if expanded, _ := expandFileRefs(goal, workdir); expanded != "" {
+			goal = expanded
+		}
+
+		if req.PriorSessionID != "" {
+			rreq := engine.ResumeRequest{
+				PriorSessionID: req.PriorSessionID,
+				Goal:           goal,
+				WorkerName:     worker,
+				SubtaskTimeout: 10 * time.Minute,
+				RunTimeout:     20 * time.Minute,
+				Workdir:        workdir,
+				Env:            app.ProjectSubtaskEnv(),
+				HITL:           &hitl.Gate{StateDir: app.StateDir, ForceAsync: true, Stderr: io.Discard},
+				ToolGate:       toolGate,
+			}
+			if req.Mode != "" {
+				if m, merr := resolveModeByName(app, req.Mode); merr == nil {
+					engine.ApplyProfileToResume(&rreq, m)
+				}
+			}
+			res, err := sup.Resume(runCtx, rreq)
+			return acp.PromptRunResult{
+				EngineSessionID: res.SessionID,
+				FinalAnswer:     res.FinalAnswer,
+			}, err
+		}
+
+		rreq := engine.RunRequest{
+			Goal:           goal,
+			WorkerName:     worker,
+			MaxParallel:    4,
+			MaxSubtasks:    6,
+			SubtaskTimeout: 10 * time.Minute,
+			RunTimeout:     20 * time.Minute,
+			Workdir:        workdir,
+			Env:            app.ProjectSubtaskEnv(),
+			HITL:           &hitl.Gate{StateDir: app.StateDir, ForceAsync: true, Stderr: io.Discard},
+			ToolGate:       toolGate,
+		}
+		if shouldAutoDirect(goal) {
+			applyDirectMode(&rreq)
+		}
+		if req.Mode != "" {
+			if m, merr := resolveModeByName(app, req.Mode); merr == nil {
+				engine.ApplyProfile(&rreq, m)
+			}
+		}
+		res, err := sup.Run(runCtx, rreq)
+		return acp.PromptRunResult{
+			EngineSessionID: res.SessionID,
+			FinalAnswer:     res.FinalAnswer,
+		}, err
+	})
+	return srv.Serve(ctx, in, out)
 }

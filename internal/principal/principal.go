@@ -37,6 +37,7 @@ const (
 	SurfaceCLI   = "cli"
 	SurfaceShell = "shell"
 	SurfaceMCP   = "mcp"
+	SurfaceACP   = "acp"
 	SurfaceWeb   = "web"
 	SurfaceCI    = "ci"
 )

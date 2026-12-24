@@ -24,6 +24,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 )
@@ -479,4 +481,115 @@ func errorResponse(id json.RawMessage, code int, message string) *Message {
 // distinction from "uta couldn't reach claude."
 func ArgError(format string, a ...any) ToolResult {
 	return ErrorResult(fmt.Sprintf("invalid arguments: "+format, a...))
+}
+
+// ServeHTTP implements MCP Streamable HTTP (2025-03-26 / 2025-06-18):
+//   - POST accepts a single JSON-RPC 2.0 message or a JSON array batch,
+//     returning 202 Accepted when all messages are notifications or 200 OK
+//     application/json with the response(s).
+//   - GET returns server metadata JSON (or 200 text/event-stream keepalive
+//     when Accept requests text/event-stream).
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil {
+			http.Error(w, "invalid origin", http.StatusForbidden)
+			return
+		}
+		host := u.Hostname()
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+			http.Error(w, "cross-origin MCP request denied", http.StatusForbidden)
+			return
+		}
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, ": uta mcp stream ready\n\n")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"name":            s.name,
+			"version":         s.version,
+			"protocolVersion": ProtocolVersion,
+			"transport":       "streamable-http",
+			"tools":           s.ToolCount(),
+		})
+
+	case http.MethodDelete:
+		w.WriteHeader(http.StatusNoContent)
+
+	case http.MethodPost:
+		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		trimmed := strings.TrimSpace(string(body))
+		if trimmed == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(errorResponse(json.RawMessage("null"), CodeParseError, "empty request body"))
+			return
+		}
+
+		if strings.HasPrefix(trimmed, "[") {
+			var batch []Message
+			if err := json.Unmarshal([]byte(trimmed), &batch); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(errorResponse(json.RawMessage("null"), CodeParseError, "parse batch: "+err.Error()))
+				return
+			}
+			var responses []*Message
+			for _, msg := range batch {
+				if resp := s.dispatchHTTPMessage(r.Context(), msg); resp != nil {
+					responses = append(responses, resp)
+				}
+			}
+			if len(responses) == 0 {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(responses)
+			return
+		}
+
+		var msg Message
+		if err := json.Unmarshal([]byte(trimmed), &msg); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(errorResponse(json.RawMessage("null"), CodeParseError, "parse error: "+err.Error()))
+			return
+		}
+		resp := s.dispatchHTTPMessage(r.Context(), msg)
+		if resp == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) dispatchHTTPMessage(ctx context.Context, msg Message) *Message {
+	if msg.Method == "tools/call" && len(msg.ID) > 0 && string(msg.ID) != "null" {
+		callCtx, cancel := context.WithCancel(ctx)
+		s.registerActive(msg.ID, cancel)
+		defer s.removeActive(msg.ID)
+		return s.toolsCallResponse(callCtx, msg.ID, msg.Params)
+	}
+	return s.handle(ctx, msg)
 }

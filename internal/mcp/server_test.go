@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -540,5 +542,63 @@ func TestTextResultAndErrorResult(t *testing.T) {
 	ae := ArgError("bad %s", "thing")
 	if !ae.IsError || !strings.Contains(ae.Content[0].Text, "invalid arguments: bad thing") {
 		t.Fatalf("ArgError text = %q", ae.Content[0].Text)
+	}
+}
+
+func TestServeHTTP_StreamableHTTPProtocol(t *testing.T) {
+	s := NewServer("uta", "0.14.0")
+	_ = s.RegisterTool(Tool{Name: "echo"}, func(_ context.Context, args json.RawMessage) ToolResult {
+		return TextResult(string(args))
+	})
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	// 1. GET metadata
+	resGet, err := http.Get(ts.URL)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	_ = resGet.Body.Close()
+	if resGet.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d", resGet.StatusCode)
+	}
+
+	// 2. Notification returns 202 Accepted
+	resNotif, err := http.Post(ts.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	if err != nil {
+		t.Fatalf("POST notif: %v", err)
+	}
+	_ = resNotif.Body.Close()
+	if resNotif.StatusCode != http.StatusAccepted {
+		t.Fatalf("notif status = %d, want 202", resNotif.StatusCode)
+	}
+
+	// 3. Tool call returns 200 OK JSON-RPC response
+	resCall, err := http.Post(ts.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"echo","arguments":{"hi":"mcp"}}}`))
+	if err != nil {
+		t.Fatalf("POST call: %v", err)
+	}
+	defer resCall.Body.Close()
+	if resCall.StatusCode != http.StatusOK {
+		t.Fatalf("call status = %d, want 200", resCall.StatusCode)
+	}
+	var msg Message
+	if err := json.NewDecoder(resCall.Body).Decode(&msg); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if msg.Error != nil || !strings.Contains(string(msg.Result), "mcp") {
+		t.Fatalf("unexpected response: %+v %s", msg, string(msg.Result))
+	}
+
+	// 4. Cross-origin CSRF blocked
+	reqCSRF, _ := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	reqCSRF.Header.Set("Origin", "https://evil.example.com")
+	resCSRF, err := http.DefaultClient.Do(reqCSRF)
+	if err != nil {
+		t.Fatalf("POST csrf: %v", err)
+	}
+	_ = resCSRF.Body.Close()
+	if resCSRF.StatusCode != http.StatusForbidden {
+		t.Fatalf("csrf status = %d, want 403", resCSRF.StatusCode)
 	}
 }

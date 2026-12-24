@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,15 +9,73 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
+	"github.com/unleashtheagents/uta/internal/mcp"
+	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/profile"
+	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/skills"
 	"github.com/unleashtheagents/uta/internal/store"
+	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/version"
+	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
+
+type webServerOptions struct {
+	Port        int
+	OpenBrowser bool
+	MCPOnly     bool
+}
+
+// webEventHub multiplexes live trajectory events from web/MCP-launched missions
+// out to connected SSE browser clients.
+type webEventHub struct {
+	mu   sync.Mutex
+	subs map[chan string]struct{}
+}
+
+func newWebEventHub() *webEventHub {
+	return &webEventHub{subs: map[chan string]struct{}{}}
+}
+
+func (h *webEventHub) subscribe() (chan string, func()) {
+	ch := make(chan string, 128)
+	h.mu.Lock()
+	h.subs[ch] = struct{}{}
+	h.mu.Unlock()
+	return ch, func() {
+		h.mu.Lock()
+		delete(h.subs, ch)
+		h.mu.Unlock()
+	}
+}
+
+func (h *webEventHub) broadcast(ev trajectory.Event) {
+	payload := redactedJSONDump(map[string]any{
+		"session_id": ev.SessionID,
+		"subtask_id": ev.SubtaskID,
+		"seq":        ev.Seq,
+		"ts":         ev.Ts.UTC().Format(time.RFC3339Nano),
+		"kind":       string(ev.Kind),
+		"payload":    ev.Payload,
+	})
+	compact := strings.ReplaceAll(payload, "\n", " ")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.subs {
+		select {
+		case ch <- compact:
+		default:
+		}
+	}
+}
 
 func isSafeHITLID(s string) bool {
 	s = strings.TrimSpace(s)
@@ -43,9 +102,102 @@ func isSameOriginLocalRequest(r *http.Request) bool {
 	return true
 }
 
+func openURLInBrowser(targetURL string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", targetURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
+	default:
+		cmd = exec.Command("xdg-open", targetURL)
+	}
+	_ = cmd.Start()
+}
+
 func runWebServer(ctx context.Context, app *App, port int, errOut io.Writer) error {
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	return runWebServerWithOptions(ctx, app, webServerOptions{Port: port}, errOut)
+}
+
+func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOptions, errOut io.Writer) error {
+	addr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
+	baseURL := "http://" + addr
 	mux := http.NewServeMux()
+	hub := newWebEventHub()
+	ver, _, _ := version.Resolved()
+
+	// Streamable HTTP MCP endpoint (/mcp) available on both --web and --mcp-http.
+	mcpSrv := mcp.NewServer("uta", ver)
+	registerMCPTools(mcpSrv, app)
+	mux.Handle("/mcp", mcpSrv)
+
+	// A2A (Agent-to-Agent) Agent Card discovery endpoint.
+	serveAgentCard := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		profiles, _ := profile.LoadAll(app.GlobalHome, app.ProjectRoot)
+		skillsList := []map[string]any{
+			{
+				"id":          "dag-orchestration",
+				"name":        "AI Director DAG Orchestration",
+				"description": "Decomposes complex engineering goals into isolated git worktree subtasks with verification gates and SHA-256 hash-chained audit trails.",
+				"tags":        []string{"multi-agent", "dag", "worktree", "verification"},
+			},
+		}
+		for _, p := range profiles {
+			skillsList = append(skillsList, map[string]any{
+				"id":          "mode-" + p.Name,
+				"name":        "Mission Mode: " + p.Name,
+				"description": firstNonEmptyStr(p.Description, "Governed mission profile "+p.Name),
+				"tags":        []string{"mode", p.Name},
+			})
+		}
+		card := map[string]any{
+			"name":               "uta",
+			"description":        "uta — AI Director & Multi-Agent Coordinator",
+			"url":                baseURL,
+			"version":            ver,
+			"protocolVersion":    "0.2.5",
+			"defaultInputModes":  []string{"text/plain", "application/json"},
+			"defaultOutputModes": []string{"text/plain", "application/json"},
+			"capabilities": map[string]any{
+				"streaming":              true,
+				"pushNotifications":      false,
+				"stateTransitionHistory": true,
+			},
+			"endpoints": map[string]any{
+				"mcp_streamable_http": baseURL + "/mcp",
+				"sse_events":          baseURL + "/api/events/stream",
+				"run":                 baseURL + "/api/run",
+			},
+			"skills": skillsList,
+		}
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(card)
+	}
+	mux.HandleFunc("/.well-known/agent-card.json", serveAgentCard)
+	mux.HandleFunc("/api/a2a/card", serveAgentCard)
+
+	if opts.MCPOnly {
+		server := &http.Server{
+			Addr:              addr,
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		fmt.Fprintf(errOut, "[uta mcp-http] Streamable HTTP MCP listening at %s/mcp · tools=%d · project=%s\n",
+			baseURL, mcpSrv.ToolCount(), mcpProjectLabel(app))
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = server.Shutdown(shutdownCtx)
+		}()
+		err := server.ListenAndServe()
+		if err != nil && err != http.ErrServerClosed {
+			return err
+		}
+		return nil
+	}
 
 	var (
 		provMu       sync.Mutex
@@ -61,6 +213,40 @@ func runWebServer(ctx context.Context, app *App, port int, errOut io.Writer) err
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(dashWebHTML(app.ProjectName)))
+	})
+
+	mux.HandleFunc("/api/events/stream", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: ready\ndata: {\"status\":\"connected\"}\n\n")
+		flusher.Flush()
+
+		ch, unsub := hub.subscribe()
+		defer unsub()
+
+		keepalive := time.NewTicker(15 * time.Second)
+		defer keepalive.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ctx.Done():
+				return
+			case msg := <-ch:
+				_, _ = fmt.Fprintf(w, "event: trajectory\ndata: %s\n\n", msg)
+				flusher.Flush()
+			case <-keepalive.C:
+				_, _ = io.WriteString(w, ": keepalive\n\n")
+				flusher.Flush()
+			}
+		}
 	})
 
 	mux.HandleFunc("/api/dash", func(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +273,7 @@ func runWebServer(ctx context.Context, app *App, port int, errOut io.Writer) err
 				totalSessions += ms.TotalSessions
 			}
 		}
+		pendingHITL, _ := hitl.ListPending(app.StateDir)
 		envelope := make(map[string]any, len(panes)+2)
 		for k, v := range panes {
 			envelope[k] = v
@@ -96,10 +283,29 @@ func runWebServer(ctx context.Context, app *App, port int, errOut io.Writer) err
 			"sessions_total": totalSessions,
 			"ideas_total":    len(data.Ideas),
 			"alerts_24h":     len(data.Alerts),
+			"hitl_pending":   len(pendingHITL),
 		}
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(envelope)
+	})
+
+	mux.HandleFunc("/api/modes", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		profiles, _ := profile.LoadAll(app.GlobalHome, app.ProjectRoot)
+		out := make([]map[string]any, 0, len(profiles))
+		for _, p := range profiles {
+			out = append(out, map[string]any{
+				"name":                p.Name,
+				"description":         p.Description,
+				"source":              p.Source,
+				"allowed_tools":       p.AllowedTools,
+				"denied_tools":        p.DeniedTools,
+				"token_budget":        p.Policies.TokenBudget,
+				"dollar_budget_cents": p.Policies.DollarBudgetCents,
+			})
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	})
 
 	mux.HandleFunc("/api/providers", func(w http.ResponseWriter, r *http.Request) {
@@ -148,6 +354,209 @@ func runWebServer(ctx context.Context, app *App, port int, errOut io.Writer) err
 		_, _ = io.WriteString(w, redactedJSONDump(sessions))
 	})
 
+	mux.HandleFunc("/api/sessions/detail", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		sessionParam := strings.TrimSpace(r.URL.Query().Get("session"))
+		if sessionParam == "" {
+			http.Error(w, "missing session query parameter", http.StatusBadRequest)
+			return
+		}
+		resolvedID, err := app.Store.ResolveSessionID(sessionParam)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		sess, err := app.Store.GetSession(resolvedID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		subs, _ := app.Store.SubtaskListBySession(resolvedID, 0, 0)
+		events, _ := app.Store.ListEvents(resolvedID, 300, 0)
+		checkpoints, _ := app.Store.ListFileCheckpoints(resolvedID)
+
+		finalAnswer := ""
+		if sess.FinalAnswerRef != "" && app.Blobs != nil {
+			var buf bytes.Buffer
+			if gerr := app.Blobs.Get(sess.FinalAnswerRef, &buf); gerr == nil {
+				finalAnswer = buf.String()
+			}
+		}
+
+		subtaskItems := make([]map[string]any, 0, len(subs))
+		for _, st := range subs {
+			var meta map[string]any
+			if st.MetaJSON != "" {
+				_ = json.Unmarshal([]byte(st.MetaJSON), &meta)
+			}
+			item := map[string]any{
+				"id":          st.ID,
+				"spec_id":     firstNonEmptyStr(st.SpecID, fmt.Sprintf("s%d", st.Ord+1)),
+				"ord":         st.Ord,
+				"title":       st.Title,
+				"worker":      st.Worker,
+				"status":      st.Status,
+				"result_text": st.ResultText,
+				"error":       st.Error,
+				"meta":        meta,
+			}
+			subtaskItems = append(subtaskItems, item)
+		}
+
+		var ledgerInfo map[string]any
+		if rep, lerr := verifyStoredSession(app.Store, resolvedID, ""); lerr == nil {
+			principalID := ""
+			surface := ""
+			if led, serr := app.Store.LedgerSession(resolvedID); serr == nil {
+				principalID = led.PrincipalID
+				surface = led.Surface
+			}
+			ledgerInfo = map[string]any{
+				"status":    string(rep.Status),
+				"head":      rep.Head,
+				"events":    rep.Events,
+				"chained":   rep.Chained,
+				"principal": principalID,
+				"surface":   surface,
+			}
+		}
+
+		cpFiles := make([]string, 0, len(checkpoints))
+		seenCP := map[string]bool{}
+		for _, cp := range checkpoints {
+			if !seenCP[cp.Path] {
+				seenCP[cp.Path] = true
+				cpFiles = append(cpFiles, cp.Path)
+			}
+		}
+
+		detail := map[string]any{
+			"session":         sess,
+			"final_answer":    finalAnswer,
+			"subtasks":        subtaskItems,
+			"events":          events,
+			"files_touched":   cpFiles,
+			"ledger":          ledgerInfo,
+		}
+		_, _ = io.WriteString(w, redactedJSONDump(detail))
+	})
+
+	mux.HandleFunc("/api/run", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isSameOriginLocalRequest(r) {
+			http.Error(w, "cross-origin request denied", http.StatusForbidden)
+			return
+		}
+		var body struct {
+			Goal   string `json:"goal"`
+			Worker string `json:"worker"`
+			Mode   string `json:"mode"`
+			Direct bool   `json:"direct"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		goal := strings.TrimSpace(body.Goal)
+		if goal == "" {
+			http.Error(w, "goal is required", http.StatusBadRequest)
+			return
+		}
+
+		dets := app.Registry.DetectAll(r.Context())
+		avail := availableProviders(app.Registry.Names(), dets)
+		if len(avail) == 0 {
+			http.Error(w, "no agent providers detected — run 'uta setup' or 'uta demo'", http.StatusServiceUnavailable)
+			return
+		}
+		worker := strings.TrimSpace(body.Worker)
+		if worker == "" || worker == "auto" {
+			worker = defaultWorker(avail)
+		} else if !containsString(avail, worker) {
+			http.Error(w, fmt.Sprintf("provider %q is not available", worker), http.StatusBadRequest)
+			return
+		}
+
+		var selectedMode *profile.MissionProfile
+		if m := strings.TrimSpace(body.Mode); m != "" && m != "none" {
+			mp, merr := resolveModeByName(app, m)
+			if merr != nil {
+				http.Error(w, merr.Error(), http.StatusBadRequest)
+				return
+			}
+			selectedMode = mp
+		}
+
+		go func() {
+			runCtx, runCancel := context.WithTimeout(ctx, 20*time.Minute)
+			defer runCancel()
+
+			bus := trajectory.NewBus()
+			sub := bus.Subscribe(256)
+			forwardDone := make(chan struct{})
+			go func() {
+				defer close(forwardDone)
+				for ev := range sub {
+					hub.broadcast(ev)
+				}
+			}()
+
+			recorder := trajectory.NewRecorder(app.Store)
+			sent := sentinel.NewSentinel(sentinel.Config{
+				BudgetWallClock: 20 * time.Minute,
+				PublishOnBus:    bus,
+				Recorder:        recorder,
+				Cancel:          runCancel,
+			})
+			go sent.Watch(runCtx, bus)
+
+			workdir := app.ProjectRoot
+			toolGate, _ := newToolGate(app, workdir, nil, strings.NewReader(""), io.Discard)
+			sup := engine.New(engine.Deps{
+				Store:      app.Store,
+				Blobs:      app.Blobs,
+				Recorder:   recorder,
+				Bus:        bus,
+				Registry:   app.Registry,
+				Usage:      app.Usage,
+				Memory:     memory.NewFromEnv(app.Store.DB),
+				Whiteboard: whiteboard.New(app.Store.DB),
+			})
+			req := engine.RunRequest{
+				Goal:           goal,
+				WorkerName:     worker,
+				MaxParallel:    4,
+				MaxSubtasks:    6,
+				SubtaskTimeout: 10 * time.Minute,
+				RunTimeout:     20 * time.Minute,
+				Workdir:        workdir,
+				Env:            app.ProjectSubtaskEnv(),
+				HITL:           &hitl.Gate{StateDir: app.StateDir, ForceAsync: true, Stderr: io.Discard},
+				ToolGate:       toolGate,
+			}
+			if body.Direct {
+				applyDirectMode(&req)
+			}
+			if selectedMode != nil {
+				engine.ApplyProfile(&req, selectedMode)
+			}
+			_, _ = sup.Run(runCtx, req)
+			bus.Shutdown()
+			<-forwardDone
+		}()
+
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"accepted": true,
+			"worker":   worker,
+			"goal":     goal,
+		})
+	})
+
 	mux.HandleFunc("/api/hitl/pending", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		pending, err := hitl.ListPending(app.StateDir)
@@ -176,6 +585,7 @@ func runWebServer(ctx context.Context, app *App, port int, errOut io.Writer) err
 			ActionID  string `json:"action_id"`
 			Deny      bool   `json:"deny"`
 			Reason    string `json:"reason"`
+			Option    string `json:"option"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -196,7 +606,7 @@ func runWebServer(ctx context.Context, app *App, port int, errOut io.Writer) err
 				return
 			}
 		} else {
-			if err := hitl.WriteApproval(sessionDir, req.ActionID); err != nil {
+			if err := hitl.WriteApprovalChoice(sessionDir, req.ActionID, strings.TrimSpace(req.Option)); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
@@ -239,15 +649,22 @@ func runWebServer(ctx context.Context, app *App, port int, errOut io.Writer) err
 		_ = json.NewEncoder(w).Encode(cat)
 	})
 
+	// No global WriteTimeout so long-lived /api/events/stream SSE connections stay open.
 	server := &http.Server{
-		Addr:         addr,
-		Handler:      mux,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	fmt.Fprintf(errOut, "[uta web] dashboard server listening at http://%s · version=%s · project=%s\n",
-		addr, version.Version, mcpProjectLabel(app))
+	fmt.Fprintf(errOut, "[uta web] dashboard server listening at %s · mcp=%s/mcp · a2a=%s/.well-known/agent-card.json · version=%s · project=%s\n",
+		baseURL, baseURL, baseURL, ver, mcpProjectLabel(app))
+
+	if opts.OpenBrowser {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			openURLInBrowser(baseURL)
+		}()
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -268,7 +685,7 @@ func dashWebHTML(projectName string) string {
 	if proj == "" {
 		proj = "Global Scope"
 	}
-	ver := version.Version
+	ver, _, _ := version.Resolved()
 	if ver == "" {
 		ver = "0.14.0"
 	}
@@ -277,7 +694,7 @@ func dashWebHTML(projectName string) string {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>uta — Agentic OS Dashboard</title>
+  <title>uta — AI Director Mission Control</title>
   <style>
     :root {
       --bg: #090c10;
@@ -309,16 +726,87 @@ func dashWebHTML(projectName string) string {
       align-items: center;
       padding-bottom: 18px;
       border-bottom: 1px solid var(--border);
-      margin-bottom: 24px;
+      margin-bottom: 20px;
       flex-wrap: wrap;
       gap: 12px;
     }
-    .logo-group { display: flex; align-items: center; gap: 12px; }
+    .logo-group { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
     .logo { font-weight: 700; font-size: 1.35rem; color: #fff; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
     .pulse { width: 9px; height: 9px; border-radius: 50%%; background: var(--mint); display: inline-block; box-shadow: 0 0 10px var(--mint); }
     .badge { background: rgba(124, 92, 255, 0.12); border: 1px solid rgba(124, 92, 255, 0.3); padding: 4px 10px; border-radius: 6px; font-size: 0.78rem; font-family: var(--font-mono); color: var(--purple); }
     .badge-scope { background: #1c2333; border: 1px solid var(--border); color: var(--text-muted); }
+    .badge-sse { background: rgba(92, 255, 168, 0.1); border: 1px solid rgba(92, 255, 168, 0.3); color: var(--mint); }
     .meta-time { font-family: var(--font-mono); font-size: 0.78rem; color: var(--text-muted); }
+
+    /* Launch Bar */
+    .launch-bar {
+      display: flex;
+      gap: 10px;
+      background: var(--panel-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 20px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .launch-input {
+      flex: 1;
+      min-width: 240px;
+      background: #0c1017;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-size: 0.88rem;
+    }
+    .launch-select {
+      background: #0c1017;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 0.82rem;
+      font-family: var(--font-mono);
+    }
+    .btn {
+      background: rgba(92, 255, 168, 0.14);
+      border: 1px solid rgba(92, 255, 168, 0.38);
+      color: var(--mint);
+      padding: 8px 16px;
+      border-radius: 6px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: var(--font-mono);
+    }
+    .btn:hover { background: rgba(92, 255, 168, 0.24); }
+    .btn-danger {
+      background: rgba(248, 81, 73, 0.14);
+      border-color: rgba(248, 81, 73, 0.38);
+      color: var(--danger);
+    }
+
+    /* HITL Inbox */
+    .hitl-banner {
+      display: none;
+      background: rgba(251, 191, 36, 0.08);
+      border: 1px solid rgba(251, 191, 36, 0.4);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 20px;
+    }
+    .hitl-banner.visible { display: block; }
+    .hitl-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+      padding: 10px 0;
+      border-bottom: 1px solid rgba(251, 191, 36, 0.18);
+      flex-wrap: wrap;
+    }
+    .hitl-item:last-child { border-bottom: none; }
 
     /* Nav Tabs */
     .tabs { display: flex; gap: 8px; margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 12px; overflow-x: auto; }
@@ -327,7 +815,7 @@ func dashWebHTML(projectName string) string {
     .tab-btn.active { color: var(--mint); background: rgba(92, 255, 168, 0.08); border-color: rgba(92, 255, 168, 0.25); }
 
     /* Key Stats Grid */
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 24px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 20px; }
     .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 16px; position: relative; overflow: hidden; }
     .card::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: linear-gradient(90deg, var(--purple), var(--mint)); opacity: 0.6; }
     .card h3 { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-muted); margin-bottom: 6px; font-family: var(--font-mono); }
@@ -336,21 +824,30 @@ func dashWebHTML(projectName string) string {
 
     /* Tables & Panels */
     .section-panel { background: var(--panel-bg); border: 1px solid var(--border); border-radius: 8px; padding: 20px; margin-bottom: 24px; }
-    .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 10px; }
     .section-title { font-size: 1rem; font-weight: 600; color: #fff; display: flex; align-items: center; gap: 8px; }
     .section-title span { color: var(--mint); font-family: var(--font-mono); font-size: 0.85rem; }
 
     table { width: 100%%; border-collapse: collapse; font-size: 0.88rem; }
     th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--border); }
     th { color: var(--text-muted); font-weight: 600; font-size: 0.75rem; font-family: var(--font-mono); text-transform: uppercase; letter-spacing: 0.05em; background: rgba(0,0,0,0.2); }
-    tr:hover td { background: rgba(255,255,255,0.015); }
+    tr.clickable-row { cursor: pointer; }
+    tr.clickable-row:hover td { background: rgba(92, 255, 168, 0.04); }
     code { font-family: var(--font-mono); font-size: 0.82rem; color: var(--blue); background: rgba(56, 189, 248, 0.08); padding: 2px 6px; border-radius: 4px; }
 
     .status { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.72rem; font-weight: 600; font-family: var(--font-mono); text-transform: uppercase; }
-    .status-completed { background: rgba(92, 255, 168, 0.12); color: var(--mint); border: 1px solid rgba(92, 255, 168, 0.3); }
+    .status-completed, .status-ok, .status-verified { background: rgba(92, 255, 168, 0.12); color: var(--mint); border: 1px solid rgba(92, 255, 168, 0.3); }
     .status-running { background: rgba(56, 189, 248, 0.12); color: var(--blue); border: 1px solid rgba(56, 189, 248, 0.3); }
-    .status-failed { background: rgba(248, 81, 73, 0.12); color: var(--danger); border: 1px solid rgba(248, 81, 73, 0.3); }
-    .status-partial { background: rgba(251, 191, 36, 0.12); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.3); }
+    .status-failed, .status-broken { background: rgba(248, 81, 73, 0.12); color: var(--danger); border: 1px solid rgba(248, 81, 73, 0.3); }
+    .status-partial, .status-unchained { background: rgba(251, 191, 36, 0.12); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.3); }
+
+    /* DAG Inspector Drawer */
+    .inspector { display: none; background: #0d1218; border: 1px solid rgba(92, 255, 168, 0.28); border-radius: 8px; padding: 20px; margin-bottom: 24px; }
+    .inspector.visible { display: block; }
+    .dag-lanes { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 14px 0; }
+    .dag-node { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+    .dag-node-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; }
+    .answer-box { background: #080b0f; border: 1px solid var(--border); border-radius: 6px; padding: 14px; font-family: var(--font-mono); font-size: 0.82rem; white-space: pre-wrap; max-height: 300px; overflow-y: auto; margin-top: 12px; color: var(--text); }
 
     /* Provider Grid */
     .providers-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
@@ -386,46 +883,77 @@ func dashWebHTML(projectName string) string {
         <span class="pulse"></span> uta dashboard
       </div>
       <span class="badge">%s</span>
-      <span class="badge badge-scope">v%s · agentic-os</span>
+      <span class="badge badge-scope">v%s · AI Director</span>
+      <span class="badge badge-sse" id="sse-badge">SSE Connecting...</span>
     </div>
     <div class="meta-time" id="last-updated">Updating...</div>
   </header>
 
+  <div class="launch-bar">
+    <input id="launch-goal" class="launch-input" type="text" placeholder="Unleash a new AI Director mission (DAG decomposition + worktree isolation)..." />
+    <select id="launch-worker" class="launch-select">
+      <option value="auto">worker: auto</option>
+    </select>
+    <select id="launch-mode" class="launch-select">
+      <option value="default">mode: default</option>
+      <option value="dev">mode: dev</option>
+      <option value="audit">mode: audit</option>
+      <option value="research">mode: research</option>
+      <option value="ops">mode: ops</option>
+    </select>
+    <button class="btn" onclick="launchMission()">Unleash Mission</button>
+  </div>
+
+  <div id="hitl-banner" class="hitl-banner">
+    <div class="section-title" style="color: var(--amber); margin-bottom: 8px;">⚠ Human-in-the-Loop Signatures Awaiting Approval</div>
+    <div id="hitl-list"></div>
+  </div>
+
   <div class="grid">
     <div class="card">
-      <h3>Active Sessions</h3>
+      <h3>Recorded Sessions</h3>
       <div class="value" id="stat-sessions">0</div>
-      <div class="subtext">Recorded in local SQLite</div>
+      <div class="subtext" id="stat-sessions-sub">Hash-chained SQLite ledger</div>
     </div>
     <div class="card">
       <h3>Detected Providers</h3>
       <div class="value" id="stat-providers">0</div>
-      <div class="subtext">Nebius (Nemotron 3), Claude Code, Antigravity (agy), Gemini</div>
+      <div class="subtext" id="stat-providers-sub">Scanning local CLIs &amp; API keys</div>
     </div>
     <div class="card">
       <h3>Sentinel Alerts (24h)</h3>
       <div class="value" id="stat-alerts">0</div>
-      <div class="subtext">Zero policy violations</div>
+      <div class="subtext" id="stat-alerts-sub">Pre-execution policy &amp; anomaly monitor</div>
     </div>
     <div class="card">
       <h3>Ideas Backlog</h3>
       <div class="value" id="stat-ideas">0</div>
-      <div class="subtext">Pending refinement</div>
+      <div class="subtext" id="stat-ideas-sub">Autonomous improvement queue</div>
     </div>
   </div>
 
+  <div id="session-inspector" class="inspector">
+    <div class="section-head">
+      <div class="section-title" id="insp-title">Session DAG Waterfall</div>
+      <button class="tab-btn" onclick="closeInspector()">Close ✕</button>
+    </div>
+    <div id="insp-meta" style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 10px;"></div>
+    <div id="insp-dag" class="dag-lanes"></div>
+    <div id="insp-answer"></div>
+  </div>
+
   <div class="tabs">
-    <button class="tab-btn active" onclick="switchTab('sessions')">Sessions &amp; Trajectories</button>
+    <button class="tab-btn active" onclick="switchTab('sessions')">Sessions &amp; DAG Trajectories</button>
     <button class="tab-btn" onclick="switchTab('providers')">Agent Providers</button>
     <button class="tab-btn" onclick="switchTab('modes')">Mission Modes</button>
-    <button class="tab-btn" onclick="switchTab('commands')">CLI Capabilities</button>
+    <button class="tab-btn" onclick="switchTab('commands')">CLI &amp; Protocol Endpoints</button>
   </div>
 
   <!-- Tab 1: Sessions -->
   <div id="tab-sessions" class="tab-content active">
     <div class="section-panel">
       <div class="section-head">
-        <div class="section-title"><span>/</span> Recent Orchestration Sessions</div>
+        <div class="section-title"><span>/</span> Recent Orchestration Sessions <small style="color:var(--text-muted);font-weight:400;">(click any row to inspect DAG &amp; ledger seal)</small></div>
       </div>
       <table>
         <thead>
@@ -448,7 +976,7 @@ func dashWebHTML(projectName string) string {
   <div id="tab-providers" class="tab-content">
     <div class="section-panel">
       <div class="section-head">
-        <div class="section-title"><span>/</span> Detected Agent Provider CLIs</div>
+        <div class="section-title"><span>/</span> Detected Agent Providers (CLI &amp; API)</div>
       </div>
       <div class="providers-grid" id="providers-grid">
         <div style="color: var(--text-muted);">Scanning installed providers...</div>
@@ -460,29 +988,10 @@ func dashWebHTML(projectName string) string {
   <div id="tab-modes" class="tab-content">
     <div class="section-panel">
       <div class="section-head">
-        <div class="section-title"><span>/</span> Mission Profiles &amp; Operating Modes</div>
+        <div class="section-title"><span>/</span> Active Mission Profiles (Embedded + Workspace Overrides)</div>
       </div>
-      <div class="modes-grid">
-        <div class="mode-card">
-          <div class="mode-tag">Mode 01 · DEV</div>
-          <div class="mode-h">Evaluations &amp; Replay</div>
-          <div class="mode-desc">Build with evals running. Frame-by-frame trajectory replay, deterministic harness, and instant tool registration.</div>
-        </div>
-        <div class="mode-card">
-          <div class="mode-tag">Mode 02 · OPS</div>
-          <div class="mode-h">Guardrails &amp; Dialtone</div>
-          <div class="mode-desc">Live agent registry, OTel telemetry, budget caps, Sentinel watcher, and 9-second out-of-band kill switch.</div>
-        </div>
-        <div class="mode-card">
-          <div class="mode-tag">Mode 03 · RESEARCH</div>
-          <div class="mode-h">Lab &amp; Scenario Sweeps</div>
-          <div class="mode-desc">Hypothesis ledger, long-horizon scenario sweeps across seeds, cost-capability frontier analysis with error bars.</div>
-        </div>
-        <div class="mode-card">
-          <div class="mode-tag">Mode 04 · AUDIT</div>
-          <div class="mode-h">Hash-Chained Ledger</div>
-          <div class="mode-desc">Every recorded event carries the SHA-256 hash of the one before it and is chained to who started the run. <code>uta ledger verify</code> finds edited, removed and inserted events.</div>
-        </div>
+      <div class="modes-grid" id="modes-grid">
+        <div style="color: var(--text-muted);">Loading mission profiles...</div>
       </div>
     </div>
   </div>
@@ -491,64 +1000,46 @@ func dashWebHTML(projectName string) string {
   <div id="tab-commands" class="tab-content">
     <div class="section-panel">
       <div class="section-head">
-        <div class="section-title"><span>/</span> Essential uta CLI Workflows</div>
+        <div class="section-title"><span>/</span> CLI Workflows &amp; Interop Protocols (MCP · ACP · A2A)</div>
       </div>
       <div class="cmd-list">
         <div class="cmd-item">
-          <div class="cmd-title">uta nebius</div>
-          <div class="cmd-desc">Nebius Token Factory × NVIDIA Nemotron 90/10 coordinator status, model tiers, and goal routing.</div>
-          <span class="cmd-code">uta nebius route "design multi-agent gateway"</span>
+          <div class="cmd-title">uta demo</div>
+          <div class="cmd-desc">Zero-API-key 15-second AI Director tour recording a verifiable hash-chained session.</div>
+          <span class="cmd-code">uta demo</span>
         </div>
         <div class="cmd-item">
-          <div class="cmd-title">uta skills</div>
-          <div class="cmd-desc">Discover hierarchical rules (AGENTS.md, CLAUDE.md, GEMINI.md) and progressive SKILL.md skills across agy, claude &amp; uta.</div>
-          <span class="cmd-code">uta skills list</span>
+          <div class="cmd-title">uta run --plan --auto-isolate</div>
+          <div class="cmd-desc">Interactive Director Plan Studio + automatic git worktree isolation on parallel edits.</div>
+          <span class="cmd-code">uta run -g "add rate limiting" --plan --auto-isolate</span>
         </div>
         <div class="cmd-item">
-          <div class="cmd-title">uta pr</div>
-          <div class="cmd-desc">Autonomous dev mission on dedicated Git branch with test gates and automatic GitHub PR creation.</div>
-          <span class="cmd-code">uta pr -g "add rate limiting" --worker nebius --verify 'go test ./...'</span>
+          <div class="cmd-title">uta serve --acp</div>
+          <div class="cmd-desc">Native Agent Client Protocol server for Zed, JetBrains, Neovim, and VS Code.</div>
+          <span class="cmd-code">uta serve --print-mcp-config zed</span>
         </div>
         <div class="cmd-item">
-          <div class="cmd-title">uta discuss</div>
-          <div class="cmd-desc">Pits two agent LLMs against each other for rebuttals; moderator synthesizes consensus.</div>
-          <span class="cmd-code">uta discuss -t "monolith vs microservices"</span>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-title">uta serve --mcp</div>
-          <div class="cmd-desc">Expose uta as an MCP server to Claude Code and Cursor with auto-generated client config.</div>
-          <span class="cmd-code">uta serve --print-mcp-config claude-code > .mcp.json</span>
+          <div class="cmd-title">Streamable HTTP MCP &amp; A2A Card</div>
+          <div class="cmd-desc">Live HTTP JSON-RPC MCP endpoint at /mcp and A2A discovery card at /.well-known/agent-card.json.</div>
+          <span class="cmd-code">curl -s http://127.0.0.1:8080/.well-known/agent-card.json</span>
         </div>
         <div class="cmd-item">
           <div class="cmd-title">uta shell</div>
-          <div class="cmd-desc">Persistent interactive terminal REPL with slash commands (/model, /tools, @gemini).</div>
+          <div class="cmd-desc">Persistent interactive REPL with Tab completion, bracketed paste, /studio, and @agent routing.</div>
           <span class="cmd-code">uta shell</span>
         </div>
         <div class="cmd-item">
-          <div class="cmd-title">uta mission test</div>
-          <div class="cmd-desc">Execute steer program against scripted golden responses with zero token cost.</div>
-          <span class="cmd-code">uta mission test examples/hello.steer --script canned.yaml</span>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-title">uta run --strategy dag</div>
-          <div class="cmd-desc">Decompose goals into DAG orchestration with explicit subtask dependency graphs.</div>
-          <span class="cmd-code">uta run -g "build pipeline" --strategy dag -y</span>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-title">uta bench</div>
-          <div class="cmd-desc">Benchmark latency (ms), token throughput (tok/s), and quality across all detected providers.</div>
-          <span class="cmd-code">uta bench --prompt "Explain B-tree"</span>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-title">uta replay</div>
-          <div class="cmd-desc">Time-travel step-by-step trajectory replay of any recorded session.</div>
-          <span class="cmd-code">uta replay 4f6c --delay-ms 200</span>
+          <div class="cmd-title">uta ledger verify</div>
+          <div class="cmd-desc">Cryptographic SHA-256 hash-chain tamper verification across recorded trajectories.</div>
+          <span class="cmd-code">uta ledger verify --all</span>
         </div>
       </div>
     </div>
   </div>
 
   <script>
+    let activeSessionId = null;
+
     function esc(s) {
       return String(s == null ? '' : s)
         .replace(/&/g, '&amp;')
@@ -561,47 +1052,175 @@ func dashWebHTML(projectName string) string {
     function switchTab(tabId) {
       document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
       document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-      
-      const targetBtn = Array.from(document.querySelectorAll('.tab-btn')).find(b => b.getAttribute('onclick').includes(tabId));
+      const targetBtn = Array.from(document.querySelectorAll('.tab-btn')).find(b => (b.getAttribute('onclick') || '').includes("'" + tabId + "'"));
       if (targetBtn) targetBtn.classList.add('active');
-      
       const content = document.getElementById('tab-' + tabId);
       if (content) content.classList.add('active');
     }
 
+    async function launchMission() {
+      const input = document.getElementById('launch-goal');
+      const goal = (input.value || '').trim();
+      if (!goal) return;
+      const worker = document.getElementById('launch-worker').value;
+      const mode = document.getElementById('launch-mode').value;
+      input.value = '';
+      try {
+        const res = await fetch('/api/run', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({goal, worker, mode})
+        });
+        if (!res.ok) {
+          alert('Launch failed: ' + await res.text());
+          return;
+        }
+        setTimeout(fetchDash, 250);
+      } catch (e) {
+        alert('Launch error: ' + e);
+      }
+    }
+
+    async function resolveHITL(sessionId, actionId, deny, optionVal) {
+      let reason = '';
+      if (deny) {
+        reason = prompt('Reason for denial (optional):', 'denied via Mission Control') || 'denied via Mission Control';
+      }
+      await fetch('/api/hitl/action', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({session_id: sessionId, action_id: actionId, deny: !!deny, reason: reason, option: optionVal || ''})
+      });
+      fetchHITL();
+    }
+
+    async function fetchHITL() {
+      try {
+        const res = await fetch('/api/hitl/pending');
+        const list = await res.json();
+        const banner = document.getElementById('hitl-banner');
+        const box = document.getElementById('hitl-list');
+        if (!list || list.length === 0) {
+          banner.classList.remove('visible');
+          box.innerHTML = '';
+          return;
+        }
+        banner.classList.add('visible');
+        box.innerHTML = list.map(p => {
+          const sid = esc(p.session_id || '');
+          const aid = esc(p.action_id || '');
+          let actions = '';
+          if (p.options && p.options.length > 0) {
+            actions = p.options.map(opt =>
+              '<button class="btn" onclick="resolveHITL(\'' + sid + '\',\'' + aid + '\',false,\'' + esc(opt) + '\')">' + esc(opt) + '</button>'
+            ).join(' ');
+          } else {
+            actions = '<button class="btn" onclick="resolveHITL(\'' + sid + '\',\'' + aid + '\',false)">Approve</button>';
+          }
+          actions += ' <button class="btn btn-danger" onclick="resolveHITL(\'' + sid + '\',\'' + aid + '\',true)">Deny</button>';
+          return '<div class="hitl-item">' +
+            '<div><code>' + sid.substring(0, 8) + '</code> · <strong>' + esc(p.action || 'gate') + '</strong> (' + esc(p.severity || 'medium') + ')<br/>' +
+            '<span style="font-size:0.84rem;color:var(--text);">' + esc(p.prompt || '') + '</span></div>' +
+            '<div>' + actions + '</div>' +
+          '</div>';
+        }).join('');
+      } catch (e) {}
+    }
+
+    function closeInspector() {
+      activeSessionId = null;
+      document.getElementById('session-inspector').classList.remove('visible');
+    }
+
+    async function inspectSession(id) {
+      activeSessionId = id;
+      try {
+        const res = await fetch('/api/sessions/detail?session=' + encodeURIComponent(id));
+        if (!res.ok) return;
+        const d = await res.json();
+        const el = document.getElementById('session-inspector');
+        el.classList.add('visible');
+        const s = d.session || {};
+        const led = d.ledger || {};
+        const ledStatus = (led.status || 'unchained').toLowerCase();
+        const headShort = led.head ? led.head.substring(0, 12) : 'n/a';
+        document.getElementById('insp-title').innerHTML =
+          '<span>/</span> Session <code>' + esc((s.id || '').substring(0, 8)) + '</code> · ' + esc(s.goal || '');
+        document.getElementById('insp-meta').innerHTML =
+          'Ledger Seal: <span class="status status-' + esc(ledStatus) + '">' + esc(ledStatus) + '</span> ' +
+          '<code>head=' + esc(headShort) + '</code> · events=' + esc(d.events ? d.events.length : 0) +
+          (led.principal ? ' · principal=' + esc(led.principal) : '') +
+          (d.files_touched && d.files_touched.length ? ' · files=' + esc(d.files_touched.join(', ')) : '');
+
+        const subs = d.subtasks || [];
+        document.getElementById('insp-dag').innerHTML = subs.map(st => {
+          const m = st.meta || {};
+          const needs = (m.needs && m.needs.length) ? ' ← needs: ' + esc(m.needs.join(', ')) : '';
+          const gate = m.gate_cmd ? '<div style="font-size:0.75rem;color:var(--mint);margin-top:6px;">gate: <code>' + esc(m.gate_cmd) + '</code></div>' : '';
+          const tok = ((m.tokens_in || 0) + (m.tokens_out || 0));
+          const usd = m.exact_usd || m.usd || (m.usd_cents ? m.usd_cents / 100 : 0);
+          const costLine = (tok || usd) ? '<div style="font-size:0.74rem;color:var(--text-muted);margin-top:6px;">' + tok + ' tok' + (usd ? ' · ~$' + Number(usd).toFixed(4) : '') + '</div>' : '';
+          return '<div class="dag-node">' +
+            '<div class="dag-node-head"><code>[' + esc(st.spec_id) + '] @' + esc(st.worker || s.worker || '-') + '</code>' +
+            '<span class="status status-' + esc(st.status || 'unknown') + '">' + esc(st.status || 'unknown') + '</span></div>' +
+            '<div style="font-weight:600;font-size:0.88rem;">' + esc(st.title || st.spec_id) + '<span style="color:var(--text-muted);font-weight:400;">' + needs + '</span></div>' +
+            gate + costLine +
+            (st.result_text ? '<div style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">' + esc(st.result_text.substring(0, 220)) + '</div>' : '') +
+          '</div>';
+        }).join('') || '<div style="color:var(--text-muted);">No subtasks recorded yet.</div>';
+
+        document.getElementById('insp-answer').innerHTML = d.final_answer
+          ? '<div style="font-size:0.8rem;color:var(--mint);font-family:var(--font-mono);margin-top:6px;">Synthesized Final Output</div><div class="answer-box">' + esc(d.final_answer) + '</div>'
+          : '';
+      } catch (e) {}
+    }
+
+    async function fetchModes() {
+      try {
+        const res = await fetch('/api/modes');
+        const modes = await res.json();
+        if (!Array.isArray(modes) || modes.length === 0) return;
+        document.getElementById('modes-grid').innerHTML = modes.map((m, idx) => {
+          const allow = (m.allowed_tools && m.allowed_tools.length) ? 'allow: ' + m.allowed_tools.join(', ') : 'allow: policy default';
+          const deny = (m.denied_tools && m.denied_tools.length) ? ' · deny: ' + m.denied_tools.join(', ') : '';
+          return '<div class="mode-card">' +
+            '<div class="mode-tag">Mode 0' + (idx + 1) + ' · ' + esc((m.name || '').toUpperCase()) + '</div>' +
+            '<div class="mode-h">' + esc(m.name) + '</div>' +
+            '<div class="mode-desc">' + esc(m.description || '') + '</div>' +
+            '<div style="margin-top:10px;font-size:0.74rem;font-family:var(--font-mono);color:var(--purple);">' + esc(allow + deny) + '</div>' +
+          '</div>';
+        }).join('');
+      } catch (e) {}
+    }
+
     async function fetchDash() {
       try {
-        const res = await fetch('/api/dash');
+        const [res, sRes, pRes] = await Promise.all([
+          fetch('/api/dash'),
+          fetch('/api/sessions'),
+          fetch('/api/providers')
+        ]);
         const data = await res.json();
-        
-        let alertCount = 0;
-        let ideaCount = 0;
-        let sessionCount = 0;
+        const sessions = await sRes.json();
+        const providers = await pRes.json();
 
-        if (data.summary) {
-          sessionCount = data.summary.sessions_total || 0;
-          ideaCount = data.summary.ideas_total || 0;
-          alertCount = data.summary.alerts_24h || 0;
-        } else if (data.panes) {
-          Object.values(data.panes).forEach(pane => {
-            if (pane.sessions_total) sessionCount += pane.sessions_total;
-            if (pane.ideas_total) ideaCount += pane.ideas_total;
-          });
-        }
+        let alertCount = (data.summary && data.summary.alerts_24h) || 0;
+        let ideaCount = (data.summary && data.summary.ideas_total) || 0;
+        let sessionCount = (data.summary && data.summary.sessions_total) || (sessions ? sessions.length : 0);
 
         document.getElementById('stat-sessions').innerText = sessionCount;
         document.getElementById('stat-ideas').innerText = ideaCount;
         document.getElementById('stat-alerts').innerText = alertCount;
+        document.getElementById('stat-alerts-sub').innerText = alertCount === 0 ? 'Zero policy violations' : alertCount + ' alert(s) recorded';
 
-        const sRes = await fetch('/api/sessions');
-        const sessions = await sRes.json();
-        
         let sessionsHtml = '';
         if (sessions && sessions.length > 0) {
+          const running = sessions.filter(s => s.status === 'running').length;
+          document.getElementById('stat-sessions-sub').innerText = running > 0 ? (running + ' active · SHA-256 hash-chained') : 'SHA-256 hash-chained in SQLite';
           sessionsHtml = sessions.map(s => {
             const st = esc(s.status || 'unknown').replace(/[^a-z0-9_-]/gi, '');
             const sid = s.id ? esc(s.id.substring(0, 8)) : '-';
-            return '<tr>' +
+            return '<tr class="clickable-row" onclick="inspectSession(\'' + esc(s.id || '') + '\')">' +
               '<td><code>' + sid + '</code></td>' +
               '<td>' + esc(s.goal || '-') + '</td>' +
               '<td><code>' + esc(s.worker || '-') + '</code></td>' +
@@ -610,17 +1229,26 @@ func dashWebHTML(projectName string) string {
             '</tr>';
           }).join('');
         } else {
-          sessionsHtml = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No sessions recorded yet. Run <code>uta run</code> or <code>uta pr</code> to start.</td></tr>';
+          sessionsHtml = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No sessions recorded yet. Unleash a mission above or run <code>uta demo</code>.</td></tr>';
         }
         document.getElementById('sessions-table').innerHTML = sessionsHtml;
 
-        // Fetch Providers
-        const pRes = await fetch('/api/providers');
-        const providers = await pRes.json();
         let provCount = 0;
+        let availNames = [];
         let provHtml = '';
         if (providers && Array.isArray(providers)) {
-          provCount = providers.filter(p => p.available).length;
+          const avail = providers.filter(p => p.available);
+          provCount = avail.length;
+          availNames = avail.map(p => p.name);
+          const sel = document.getElementById('launch-worker');
+          if (sel && sel.options.length <= 1 && availNames.length > 0) {
+            availNames.forEach(n => {
+              const opt = document.createElement('option');
+              opt.value = n;
+              opt.text = 'worker: ' + n;
+              sel.appendChild(opt);
+            });
+          }
           provHtml = providers.map(p => {
             const isAvail = !!p.available;
             const caps = (p.capabilities || []).map(c => '<span class="cap-pill">' + esc(c) + '</span>').join(' ');
@@ -629,24 +1257,36 @@ func dashWebHTML(projectName string) string {
                 '<div class="prov-name">' + esc(p.name) + '</div>' +
                 '<span class="status ' + (isAvail ? 'status-completed' : 'status-failed') + '">' + (isAvail ? 'available' : 'missing') + '</span>' +
               '</div>' +
-              '<div class="prov-ver">Version: ' + esc(p.version || 'N/A') + '</div>' +
+              '<div class="prov-ver">' + esc(p.notes || ('Version: ' + (p.version || 'N/A'))) + '</div>' +
               '<div class="prov-caps">' + (caps || '<span class="cap-pill">standard</span>') + '</div>' +
             '</div>';
           }).join('');
-        } else {
-          provHtml = '<div style="color: var(--text-muted);">No provider descriptors registered.</div>';
         }
         document.getElementById('stat-providers').innerText = provCount;
+        document.getElementById('stat-providers-sub').innerText = availNames.length ? availNames.join(', ') : 'Run uta setup or export API key';
         document.getElementById('providers-grid').innerHTML = provHtml;
 
+        await fetchHITL();
+        if (activeSessionId) inspectSession(activeSessionId);
         document.getElementById('last-updated').innerText = 'Updated: ' + new Date().toLocaleTimeString();
       } catch (e) {
         console.error('Fetch error:', e);
       }
     }
 
+    function connectSSE() {
+      if (typeof EventSource === 'undefined') return;
+      const es = new EventSource('/api/events/stream');
+      const badge = document.getElementById('sse-badge');
+      es.addEventListener('ready', () => { badge.innerText = 'SSE Live'; });
+      es.addEventListener('trajectory', () => { fetchDash(); });
+      es.onerror = () => { badge.innerText = 'SSE Reconnecting...'; };
+    }
+
+    fetchModes();
     fetchDash();
-    setInterval(fetchDash, 3000);
+    connectSSE();
+    setInterval(fetchDash, 5000);
   </script>
 </body>
 </html>`, html.EscapeString(proj), html.EscapeString(ver))
