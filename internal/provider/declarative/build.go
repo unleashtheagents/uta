@@ -11,10 +11,14 @@ import (
 
 // Build turns a parsed descriptor into a runnable provider: the CLI wrapper
 // in this package for `kind: cli`, uta's own agent loop over the described
-// endpoint for `kind: openai`.
+// endpoint for `kind: openai`, or the bidirectional ACP stdio client for
+// `kind: acp`.
 func Build(desc *config.ProviderDescriptor) (provider.AgentProvider, error) {
 	if desc.IsOpenAI() {
 		return builtin.NewOpenAICompatible(OpenAIConfig(desc))
+	}
+	if desc.IsACP() {
+		return NewACP(desc)
 	}
 	return New(desc)
 }

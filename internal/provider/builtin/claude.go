@@ -107,6 +107,10 @@ func expandClaudeAllowedTools(tools []string) []string {
 }
 
 func buildClaudeArgs(opts provider.RunOptions, resumeID string) []string {
+	return buildClaudeArgsWithSettings(opts, resumeID, "")
+}
+
+func buildClaudeArgsWithSettings(opts provider.RunOptions, resumeID, settingsPath string) []string {
 	args := []string{"-p", "--output-format", "stream-json", "--verbose"}
 	if resumeID != "" {
 		args = append(args, "--resume", resumeID)
@@ -120,6 +124,9 @@ func buildClaudeArgs(opts provider.RunOptions, resumeID string) []string {
 	if opts.MCPConfigPath != "" {
 		args = append(args, "--mcp-config", opts.MCPConfigPath)
 	}
+	if settingsPath != "" {
+		args = append(args, "--settings", settingsPath)
+	}
 	if opts.Workdir != "" {
 		args = append(args, "--add-dir", opts.Workdir)
 	}
@@ -128,7 +135,18 @@ func buildClaudeArgs(opts provider.RunOptions, resumeID string) []string {
 }
 
 func (c *Claude) runHeadless(ctx context.Context, prompt, resumeID string, opts provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
-	args := buildClaudeArgs(opts, resumeID)
+	hookBundle, hookErr := prepareClaudePreToolHook(opts)
+	if hookErr != nil {
+		return provider.RunResult{}, fmt.Errorf("claude pretool hook: %w", hookErr)
+	}
+	if hookBundle != nil {
+		defer hookBundle.Cleanup()
+	}
+	settingsPath := ""
+	if hookBundle != nil {
+		settingsPath = hookBundle.SettingsPath
+	}
+	args := buildClaudeArgsWithSettings(opts, resumeID, settingsPath)
 
 	if opts.Timeout > 0 {
 		var cancel context.CancelFunc

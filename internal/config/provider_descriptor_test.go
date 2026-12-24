@@ -465,3 +465,39 @@ func TestLoadProviderDescriptor_ModelFromWorkerRole(t *testing.T) {
 		t.Errorf("descriptor = %+v", d)
 	}
 }
+
+func TestLoadProviderDescriptor_ACPKind(t *testing.T) {
+	d, err := writeDescriptor(t, `name: gemini-acp
+kind: ACP
+notes: Gemini over ACP
+binary: gemini
+args: ["--experimental-acp"]
+mode: dev
+env:
+  GEMINI_MODEL: gemini-2.5-pro
+`)
+	if err != nil {
+		t.Fatalf("LoadProviderDescriptor(acp): %v", err)
+	}
+	if !d.IsACP() || d.Kind != ProviderKindACP {
+		t.Fatalf("Kind = %q, IsACP=%v", d.Kind, d.IsACP())
+	}
+	if got := d.ACPArgs(); !equalSlices(got, []string{"--experimental-acp"}) {
+		t.Errorf("ACPArgs = %v", got)
+	}
+	if got := d.ACPEnv(); got["GEMINI_MODEL"] != "gemini-2.5-pro" {
+		t.Errorf("ACPEnv = %v", got)
+	}
+	if d.Detect.VersionRegex == "" {
+		t.Errorf("Detect.VersionRegex default should be populated for ACP")
+	}
+
+	// Missing binary is rejected for kind: acp.
+	if _, err := writeDescriptor(t, "name: broken-acp\nkind: acp\nargs: [\"acp\"]\n"); err == nil || !strings.Contains(err.Error(), "binary is required") {
+		t.Errorf("expected missing binary error, got %v", err)
+	}
+	// OpenAI fields on kind: acp are rejected.
+	if _, err := writeDescriptor(t, "name: mixed\nkind: acp\nbinary: x\nmodel: gpt-4\n"); err == nil || !strings.Contains(err.Error(), "kind: openai") {
+		t.Errorf("expected openai-only field error, got %v", err)
+	}
+}

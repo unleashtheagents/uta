@@ -511,10 +511,16 @@ func loadWorktreeInclude(workdir string) []string {
 	return out
 }
 
-// hydrateWorkspaceDeps creates fast symlinks in wsDir for heavy ignored
-// dependency directories (node_modules, .venv, venv, vendor) present in
-// mainRoot when absent in wsDir. Called right before MarkBaseline so Integrate
-// treats them as pre-existing ignored baseline entries and never merges them back.
+// hydrateWorkspaceDeps populates wsDir with heavy ignored dependency
+// directories (node_modules, .venv, venv, vendor) present in mainRoot when
+// absent in wsDir:
+//   - Default: fast zero-copy symlinks.
+//   - When UTA_ISOLATION_COW=1: true Copy-on-Write directory clones (`cp -cR`
+//     on macOS APFS, `cp -R --reflink=always` on Linux Btrfs/XFS), falling
+//     back automatically to symlinks when the filesystem does not support CoW.
+//
+// Called right before MarkBaseline so Integrate treats them as pre-existing
+// ignored baseline entries and never merges them back.
 func hydrateWorkspaceDeps(mainRoot, wsDir string, env []string) {
 	for _, kv := range env {
 		if kv == "UTA_ISOLATION_HYDRATE_DEPS=0" || kv == "UTA_ISOLATION_HYDRATE_DEPS=off" {
@@ -524,6 +530,7 @@ func hydrateWorkspaceDeps(mainRoot, wsDir string, env []string) {
 	if os.Getenv("UTA_ISOLATION_HYDRATE_DEPS") == "0" {
 		return
 	}
+	cow := cowHydrationEnabled(env)
 	for _, dep := range []string{"node_modules", ".venv", "venv", "vendor"} {
 		src := filepath.Join(mainRoot, dep)
 		st, err := os.Stat(src)
@@ -534,7 +541,7 @@ func hydrateWorkspaceDeps(mainRoot, wsDir string, env []string) {
 		if _, derr := os.Lstat(dst); derr == nil {
 			continue
 		}
-		_ = os.Symlink(src, dst)
+		hydrateSingleDepCoWOrSymlink(src, dst, cow, cowClonerFunc)
 	}
 }
 

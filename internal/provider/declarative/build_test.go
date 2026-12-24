@@ -54,6 +54,23 @@ func TestBuild_DispatchesOnKind(t *testing.T) {
 	if _, err := Build(broken); err == nil {
 		t.Error("Build accepted an endpoint without a base URL")
 	}
+
+	acpDesc := &config.ProviderDescriptor{
+		Name:   "ext-acp",
+		Kind:   config.ProviderKindACP,
+		Binary: "echo",
+		Args:   []string{"acp"},
+	}
+	p, err = Build(acpDesc)
+	if err != nil {
+		t.Fatalf("Build(acp): %v", err)
+	}
+	if _, ok := p.(*ACPProvider); !ok {
+		t.Errorf("an acp descriptor built %T, want *ACPProvider", p)
+	}
+	if _, ok := p.(provider.Resumable); !ok {
+		t.Errorf("an acp provider must implement provider.Resumable")
+	}
 }
 
 func TestOpenAIConfig_MapsEveryOption(t *testing.T) {

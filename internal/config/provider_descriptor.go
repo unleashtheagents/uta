@@ -20,19 +20,25 @@ const (
 	// ProviderKindOpenAI is an OpenAI-compatible chat-completions endpoint
 	// that uta drives with its own agent loop and tools.
 	ProviderKindOpenAI = "openai"
+	// ProviderKindACP wraps an Agent Client Protocol (ACP) JSON-RPC 2.0 stdio
+	// agent binary driven by uta's bidirectional ACP client.
+	ProviderKindACP = "acp"
 )
 
 // ProviderDescriptor is the on-disk shape of a YAML file under
 // ~/.uta/providers/. It lets users add a provider without recompiling uta:
-// an agent CLI (kind: cli, the default) or an OpenAI-compatible model
-// endpoint (kind: openai).
+// an agent CLI (kind: cli, the default), an OpenAI-compatible model
+// endpoint (kind: openai), or an ACP stdio agent (kind: acp).
 type ProviderDescriptor struct {
 	Name  string `yaml:"name"`
 	Kind  string `yaml:"kind"`
 	Notes string `yaml:"notes"`
 
-	// kind: cli
+	// kind: cli and kind: acp
 	Binary       string                       `yaml:"binary"`
+	Args         []string                     `yaml:"args,omitempty"` // kind: acp subprocess args (e.g. ["acp"] or ["--experimental-acp"])
+	Env          map[string]string            `yaml:"env,omitempty"`  // kind: acp optional environment variables
+	Mode         string                       `yaml:"mode,omitempty"` // kind: acp optional default ACP mode id
 	Detect       ProviderDescriptorDetect     `yaml:"detect"`
 	Invocation   ProviderDescriptorInvocation `yaml:"invocation"`
 	Output       ProviderDescriptorOutput     `yaml:"output"`
@@ -190,6 +196,38 @@ func (d *ProviderDescriptor) IsOpenAI() bool {
 	return strings.EqualFold(strings.TrimSpace(d.Kind), ProviderKindOpenAI)
 }
 
+// IsACP reports whether the descriptor describes an ACP JSON-RPC 2.0 stdio
+// agent subprocess (`kind: acp`).
+func (d *ProviderDescriptor) IsACP() bool {
+	return strings.EqualFold(strings.TrimSpace(d.Kind), ProviderKindACP)
+}
+
+// ACPArgs returns the subprocess argument template for a `kind: acp`
+// descriptor, honoring top-level `args:` first and falling back to
+// `invocation.argv` when provided.
+func (d *ProviderDescriptor) ACPArgs() []string {
+	if len(d.Args) > 0 {
+		return d.Args
+	}
+	return d.Invocation.Argv
+}
+
+// ACPEnv merges optional `invocation.env` and top-level `env` for a `kind: acp`
+// descriptor (top-level `env` wins on key collision).
+func (d *ProviderDescriptor) ACPEnv() map[string]string {
+	if len(d.Env) == 0 && len(d.Invocation.Env) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(d.Invocation.Env)+len(d.Env))
+	for k, v := range d.Invocation.Env {
+		out[k] = v
+	}
+	for k, v := range d.Env {
+		out[k] = v
+	}
+	return out
+}
+
 func (d *ProviderDescriptor) Validate() error {
 	if strings.TrimSpace(d.Name) == "" {
 		return errors.New("name is required")
@@ -199,8 +237,25 @@ func (d *ProviderDescriptor) Validate() error {
 		return d.validateCLI()
 	case ProviderKindOpenAI:
 		return d.validateOpenAI()
+	case ProviderKindACP:
+		return d.validateACP()
 	}
-	return fmt.Errorf("kind must be %q or %q (got %q)", ProviderKindCLI, ProviderKindOpenAI, d.Kind)
+	return fmt.Errorf("kind must be %q, %q or %q (got %q)", ProviderKindCLI, ProviderKindOpenAI, ProviderKindACP, d.Kind)
+}
+
+func (d *ProviderDescriptor) validateACP() error {
+	if d.hasOpenAIFields() {
+		return fmt.Errorf("api, model, roles, aliases, pricing and options are only valid with 'kind: %s'", ProviderKindOpenAI)
+	}
+	if strings.TrimSpace(d.Binary) == "" {
+		return errors.New("binary is required")
+	}
+	if d.Detect.VersionRegex != "" {
+		if _, err := regexp.Compile(d.Detect.VersionRegex); err != nil {
+			return fmt.Errorf("detect.version_regex invalid: %w", err)
+		}
+	}
+	return nil
 }
 
 func (d *ProviderDescriptor) validateCLI() error {
@@ -236,7 +291,8 @@ func (d *ProviderDescriptor) hasOpenAIFields() bool {
 }
 
 func (d *ProviderDescriptor) hasCLIFields() bool {
-	return d.Binary != "" || len(d.Detect.Args) > 0 || d.Detect.VersionRegex != "" ||
+	return d.Binary != "" || len(d.Args) > 0 || len(d.Env) > 0 || d.Mode != "" ||
+		len(d.Detect.Args) > 0 || d.Detect.VersionRegex != "" ||
 		len(d.Invocation.Argv) > 0 || d.Invocation.Stdin != "" || len(d.Invocation.ResumeArgv) > 0 ||
 		len(d.Invocation.MCPConfigArgv) > 0 || len(d.Invocation.Env) > 0 ||
 		d.Output.Format != "" || d.Output.SessionIDField != "" || d.Output.FinalTextField != "" ||
@@ -327,6 +383,13 @@ func maskIfSecret(v string) string {
 func (d *ProviderDescriptor) applyDefaults() {
 	if d.IsOpenAI() {
 		d.Kind = ProviderKindOpenAI
+		return
+	}
+	if d.IsACP() {
+		d.Kind = ProviderKindACP
+		if d.Detect.VersionRegex == "" {
+			d.Detect.VersionRegex = `(\d+\.\d+(?:\.\d+)?)`
+		}
 		return
 	}
 	d.Kind = ProviderKindCLI
