@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -35,9 +36,15 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 	defer st.Close()
 
+	if err := os.MkdirAll(tmp+"/blobs", 0o755); err != nil {
+		t.Fatalf("mkdir blobs: %v", err)
+	}
+	blobs := store.NewBlobs(tmp + "/blobs")
+
 	// Seed a session with a secret in the goal to verify redaction.
+	const seededSessionID = "12345678-1111-2222-3333-444444444444"
 	if err := st.CreateSession(store.Session{
-		ID:        "12345678-1111-2222-3333-444444444444",
+		ID:        seededSessionID,
 		Goal:      "deploy with token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF",
 		Worker:    "claude",
 		Status:    "completed",
@@ -46,11 +53,60 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 		t.Fatalf("create session: %v", err)
 	}
 
+	fullS1Ref, err := blobs.Put([]byte("full untruncated s1 design artifact"), "txt")
+	if err != nil {
+		t.Fatalf("put s1 blob: %v", err)
+	}
+	s1Meta, _ := json.Marshal(map[string]any{"result_ref": fullS1Ref})
+	if err := st.CreateSubtask(store.Subtask{
+		ID:        "sub-s1",
+		SessionID: seededSessionID,
+		Ord:       0,
+		SpecID:    "s1",
+		Title:     "Design schema",
+		PromptRef: "p1",
+		Worker:    "claude",
+		Status:    "pending",
+	}); err != nil {
+		t.Fatalf("create subtask s1: %v", err)
+	}
+	if err := st.UpdateSubtask(store.Subtask{
+		ID:         "sub-s1",
+		Status:     "completed",
+		ResultText: "truncated s1",
+		MetaJSON:   string(s1Meta),
+	}); err != nil {
+		t.Fatalf("update subtask s1: %v", err)
+	}
+
+	s2Meta, _ := json.Marshal(map[string]any{"needs": []string{"s1"}})
+	if err := st.CreateSubtask(store.Subtask{
+		ID:        "sub-s2",
+		SessionID: seededSessionID,
+		Ord:       1,
+		SpecID:    "s2",
+		Title:     "Implement cache",
+		PromptRef: "p2",
+		Worker:    "claude",
+		Status:    "pending",
+		MetaJSON:  string(s2Meta),
+	}); err != nil {
+		t.Fatalf("create subtask s2: %v", err)
+	}
+	if err := st.UpdateSubtask(store.Subtask{
+		ID:         "sub-s2",
+		Status:     "completed",
+		ResultText: "initial s2 result",
+	}); err != nil {
+		t.Fatalf("update subtask s2: %v", err)
+	}
+
 	app := &App{
 		StateDir:    tmp,
 		ProjectRoot: tmp,
 		ProjectName: `test-proj<script>alert(1)</script>`,
 		Store:       st,
+		Blobs:       blobs,
 		Registry:    provider.NewRegistry(),
 	}
 
@@ -90,6 +146,9 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 	if !strings.Contains(htmlStr, "&lt;script&gt;alert(1)&lt;/script&gt;") {
 		t.Errorf("HTML body missing escaped ProjectName")
+	}
+	if !strings.Contains(htmlStr, "⑂ Fork from here") || !strings.Contains(htmlStr, "forkFromNode(") {
+		t.Errorf("HTML body missing DAG node fork controls")
 	}
 
 	// 2. Test API Dash Endpoint (summary + panes)
@@ -237,5 +296,276 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 		t.Errorf("SSE initial frame = %q, want event: ready", string(buf[:n]))
 	}
 
+	// 12. Test POST /api/sessions/fork (dry_run preserving s1 full result_ref outcome, CSRF 403, 404 unknown)
+	forkDryResp, err := http.Post(
+		baseURL+"/api/sessions/fork",
+		"application/json",
+		strings.NewReader(`{"session_id":"12345678","through_spec_id":"s1","goal":"use Redis cache instead","worker":"auto","dry_run":true}`),
+	)
+	if err != nil {
+		t.Fatalf("POST /api/sessions/fork dry_run: %v", err)
+	}
+	defer forkDryResp.Body.Close()
+	if forkDryResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(forkDryResp.Body)
+		t.Fatalf("POST /api/sessions/fork dry_run status = %d, want 200: %s", forkDryResp.StatusCode, string(b))
+	}
+	var forkPreview struct {
+		ParentSessionID   string `json:"parent_session_id"`
+		RerunGoal         string `json:"rerun_goal"`
+		Worker            string `json:"worker"`
+		PreservedSubtasks []struct {
+			SpecID string `json:"spec_id"`
+			Result string `json:"result"`
+		} `json:"preserved_subtasks"`
+	}
+	if err := json.NewDecoder(forkDryResp.Body).Decode(&forkPreview); err != nil {
+		t.Fatalf("decode fork preview: %v", err)
+	}
+	if forkPreview.ParentSessionID != seededSessionID {
+		t.Errorf("parent_session_id = %q, want %q", forkPreview.ParentSessionID, seededSessionID)
+	}
+	if forkPreview.RerunGoal != "use Redis cache instead" {
+		t.Errorf("rerun_goal = %q, want %q", forkPreview.RerunGoal, "use Redis cache instead")
+	}
+	if forkPreview.Worker != "claude" {
+		t.Errorf("worker = %q, want %q", forkPreview.Worker, "claude")
+	}
+	if len(forkPreview.PreservedSubtasks) != 1 || forkPreview.PreservedSubtasks[0].SpecID != "s1" {
+		t.Fatalf("preserved_subtasks = %+v, want only s1", forkPreview.PreservedSubtasks)
+	}
+	if forkPreview.PreservedSubtasks[0].Result != "full untruncated s1 design artifact" {
+		t.Errorf("s1 preserved result = %q, want full result_ref blob", forkPreview.PreservedSubtasks[0].Result)
+	}
+
+	forkCSRFReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/sessions/fork",
+		strings.NewReader(`{"session_id":"12345678","through_spec_id":"s1","dry_run":true}`))
+	forkCSRFReq.Header.Set("Origin", "https://evil.example.com")
+	forkCSRFResp, err := http.DefaultClient.Do(forkCSRFReq)
+	if err != nil {
+		t.Fatalf("POST /api/sessions/fork csrf: %v", err)
+	}
+	_ = forkCSRFResp.Body.Close()
+	if forkCSRFResp.StatusCode != http.StatusForbidden {
+		t.Errorf("fork csrf status = %d, want 403", forkCSRFResp.StatusCode)
+	}
+
+	fork404Resp, err := http.Post(
+		baseURL+"/api/sessions/fork",
+		"application/json",
+		strings.NewReader(`{"session_id":"deadbeef9999","through_spec_id":"s1","dry_run":true}`),
+	)
+	if err != nil {
+		t.Fatalf("POST /api/sessions/fork 404: %v", err)
+	}
+	_ = fork404Resp.Body.Close()
+	if fork404Resp.StatusCode != http.StatusNotFound {
+		t.Errorf("fork unknown session status = %d, want 404", fork404Resp.StatusCode)
+	}
+
+	fork503Resp, err := http.Post(
+		baseURL+"/api/sessions/fork",
+		"application/json",
+		strings.NewReader(`{"session_id":"12345678","through_spec_id":"s1","dry_run":false}`),
+	)
+	if err != nil {
+		t.Fatalf("POST /api/sessions/fork 503: %v", err)
+	}
+	_ = fork503Resp.Body.Close()
+	if fork503Resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("fork with 0 providers status = %d, want 503", fork503Resp.StatusCode)
+	}
+
 	cancel() // shutdown web server cleanly
+}
+
+type stubForkProvider struct {
+	name string
+}
+
+func (p *stubForkProvider) Name() string { return p.name }
+
+func (p *stubForkProvider) Detect(_ context.Context) provider.Detection {
+	return provider.Detection{Available: true, Version: "stub-1.0"}
+}
+
+func (p *stubForkProvider) RunHeadless(_ context.Context, prompt string, _ provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+	if strings.Contains(prompt, `"subtasks"`) {
+		return provider.RunResult{
+			FinalText: `{"subtasks":[{"id":"s1","title":"Redis layer","prompt":"Implement Redis cache"}]}`,
+			TokensIn:  50,
+			TokensOut: 30,
+		}, nil
+	}
+	return provider.RunResult{
+		FinalText: "forked output seeing: " + fmt.Sprintf("has_s1=%v", strings.Contains(prompt, "preserved-s1-payload")),
+		TokensIn:  100,
+		TokensOut: 40,
+	}, nil
+}
+
+func TestRunWebServer_ForkLiveExecution(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(tmp + "/uta.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := os.MkdirAll(tmp+"/blobs", 0o755); err != nil {
+		t.Fatalf("mkdir blobs: %v", err)
+	}
+	blobs := store.NewBlobs(tmp + "/blobs")
+
+	const parentID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	if err := st.CreateSession(store.Session{
+		ID:        parentID,
+		Goal:      "original cache mission",
+		Worker:    "stub",
+		Status:    "completed",
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("create parent session: %v", err)
+	}
+	s1Ref, _ := blobs.Put([]byte("preserved-s1-payload"), "txt")
+	s1Meta, _ := json.Marshal(map[string]any{"result_ref": s1Ref})
+	p2Ref, _ := blobs.Put([]byte("re-execute s2 downstream step"), "txt")
+	s2Meta, _ := json.Marshal(map[string]any{"needs": []string{"s1"}})
+
+	_ = st.CreateSubtask(store.Subtask{ID: "p-s1", SessionID: parentID, Ord: 0, SpecID: "s1", Title: "Step 1", PromptRef: "p1", Worker: "stub", Status: "pending"})
+	_ = st.UpdateSubtask(store.Subtask{ID: "p-s1", Status: "completed", ResultText: "short", MetaJSON: string(s1Meta)})
+	_ = st.CreateSubtask(store.Subtask{ID: "p-s2", SessionID: parentID, Ord: 1, SpecID: "s2", Title: "Step 2", PromptRef: p2Ref, Worker: "stub", Status: "pending", MetaJSON: string(s2Meta)})
+	_ = st.UpdateSubtask(store.Subtask{ID: "p-s2", Status: "failed", Error: "timeout"})
+
+	reg := provider.NewRegistry()
+	reg.Register(&stubForkProvider{name: "stub"}, false)
+
+	app := &App{
+		StateDir:    tmp,
+		ProjectRoot: tmp,
+		ProjectName: "fork-live-test",
+		Store:       st,
+		Blobs:       blobs,
+		Registry:    reg,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	port := pickFreePort(t)
+	var errOut bytes.Buffer
+	go func() { _ = runWebServer(ctx, app, port, &errOut) }()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	for i := 0; i < 30; i++ {
+		if r, gerr := http.Get(baseURL + "/api/providers"); gerr == nil {
+			_ = r.Body.Close()
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Unknown worker returns 400.
+	badWorkerResp, err := http.Post(
+		baseURL+"/api/sessions/fork",
+		"application/json",
+		strings.NewReader(`{"session_id":"aaaaaaaa","through_spec_id":"s1","worker":"nonexistent","dry_run":false}`),
+	)
+	if err != nil {
+		t.Fatalf("POST fork unknown worker: %v", err)
+	}
+	_ = badWorkerResp.Body.Close()
+	if badWorkerResp.StatusCode != http.StatusBadRequest {
+		t.Errorf("unknown worker status = %d, want 400", badWorkerResp.StatusCode)
+	}
+
+	// Valid fork returns 202 Accepted and completes a child session linked to parentID.
+	forkResp, err := http.Post(
+		baseURL+"/api/sessions/fork",
+		"application/json",
+		strings.NewReader(`{"session_id":"aaaaaaaa","through_spec_id":"s1","worker":"stub","dry_run":false}`),
+	)
+	if err != nil {
+		t.Fatalf("POST fork live: %v", err)
+	}
+	_ = forkResp.Body.Close()
+	if forkResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("live fork status = %d, want 202", forkResp.StatusCode)
+	}
+
+	var child *store.Session
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		sessions, _ := st.ListSessions(10, 0, "")
+		for i := range sessions {
+			if sessions[i].ID != parentID && sessions[i].Status == "completed" {
+				child = &sessions[i]
+				break
+			}
+		}
+		if child != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if child == nil {
+		t.Fatal("forked child session did not complete within 5s")
+	}
+	if !strings.Contains(child.MetaJSON, parentID) {
+		t.Errorf("child session meta_json = %s, want resumed_from_session=%s", child.MetaJSON, parentID)
+	}
+	subs, _ := st.SubtaskListBySession(child.ID, 0, 0)
+	if len(subs) != 1 || subs[0].SpecID != "s2" {
+		t.Fatalf("child subtasks = %+v, want only re-executed s2", subs)
+	}
+	if !strings.Contains(subs[0].ResultText, "has_s1=true") {
+		t.Errorf("re-executed s2 did not receive preserved s1 outcome: %q", subs[0].ResultText)
+	}
+
+	// Fork with a revised goal triggers fresh planning while still injecting preserved s1 context.
+	replanResp, err := http.Post(
+		baseURL+"/api/sessions/fork",
+		"application/json",
+		strings.NewReader(`{"session_id":"aaaaaaaa","through_spec_id":"s1","goal":"migrate cache to Redis","worker":"stub","dry_run":false}`),
+	)
+	if err != nil {
+		t.Fatalf("POST fork revised goal: %v", err)
+	}
+	_ = replanResp.Body.Close()
+	if replanResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("revised-goal fork status = %d, want 202", replanResp.StatusCode)
+	}
+
+	var replanChild *store.Session
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		sessions, _ := st.ListSessions(10, 0, "")
+		for i := range sessions {
+			if sessions[i].ID != parentID && sessions[i].ID != child.ID && sessions[i].Status == "completed" {
+				replanChild = &sessions[i]
+				break
+			}
+		}
+		if replanChild != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if replanChild == nil {
+		t.Fatal("revised-goal forked session did not complete within 5s")
+	}
+	if replanChild.Goal != "migrate cache to Redis" {
+		t.Errorf("replanChild.Goal = %q, want %q", replanChild.Goal, "migrate cache to Redis")
+	}
+	replanSubs, _ := st.SubtaskListBySession(replanChild.ID, 0, 0)
+	if len(replanSubs) != 1 || replanSubs[0].SpecID != "fork-s1" {
+		t.Fatalf("replanSubs = %+v, want disambiguated fork-s1", replanSubs)
+	}
+	if !strings.Contains(replanSubs[0].ResultText, "has_s1=true") {
+		t.Errorf("replanned fork-s1 did not receive preserved s1 outcome: %q", replanSubs[0].ResultText)
+	}
+
+	// Verify parent session ledger remains 100% immutable and verified.
+	if rep, lerr := verifyStoredSession(st, parentID, ""); lerr != nil || rep.Status != "verified" {
+		t.Errorf("parent session ledger after forks = %+v, err=%v (want verified)", rep, lerr)
+	}
+	cancel()
 }

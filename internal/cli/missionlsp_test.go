@@ -8,9 +8,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/unleashtheagents/uta/internal/lsp"
+	"github.com/unleashtheagents/uta/internal/paths"
 	"github.com/unleashtheagents/uta/internal/steer"
+	"github.com/unleashtheagents/uta/internal/store"
 )
 
 // The steer program below fails Check with `unknown function "gret"` on
@@ -338,6 +341,164 @@ func TestMissionLsp_Formatting(t *testing.T) {
 	recv(&nullResp)
 	if nullResp.ID != 3 || string(nullResp.Result) != "null" {
 		t.Fatalf("formatting a broken program = %+v, want null result", nullResp)
+	}
+
+	send(map[string]any{"jsonrpc": "2.0", "method": "exit"})
+	if err := <-done; err != nil {
+		t.Fatalf("mission lsp: %v", err)
+	}
+	inW.Close()
+}
+
+func TestMissionLsp_HoverHistoricalTelemetry(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("UTA_HOME", tmp)
+
+	st, err := store.Open(paths.DB(tmp))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	sessID := "11111111-2222-3333-4444-555555555555"
+	if err := st.CreateSession(store.Session{
+		ID:        sessID,
+		Goal:      "mission m",
+		Worker:    "claude",
+		Status:    "completed",
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	base := time.Now().Add(-time.Minute)
+	rows := []struct {
+		id     string
+		specID string
+		title  string
+		status string
+		tokIn  int64
+		tokOut int64
+		usd    float64
+		durMs  int64
+	}{
+		{"sub-1", "c1-greet", `greet("a")`, "completed", 800, 200, 0.0010, 1500},
+		{"sub-2", "c1-greet", `greet("b")`, "completed", 900, 200, 0.0015, 1800},
+		{"sub-3", "c1-greet", `greet("c")`, "completed", 1000, 240, 0.0018, 2100},
+		{"sub-4", "c1-greet", `greet("d")`, "completed", 1500, 500, 0.0020, 2500},
+		{"sub-5", "c1-greet", `greet("e")`, "failed", 2500, 600, 0.0027, 3200},
+	}
+	for i, r := range rows {
+		start := base.Add(time.Duration(i) * time.Second)
+		end := start.Add(time.Duration(r.durMs) * time.Millisecond)
+		metaBytes, _ := json.Marshal(map[string]any{
+			"tokens_in":  r.tokIn,
+			"tokens_out": r.tokOut,
+			"exact_usd":  r.usd,
+		})
+		if err := st.CreateSubtask(store.Subtask{
+			ID:        r.id,
+			SessionID: sessID,
+			Ord:       i,
+			SpecID:    r.specID,
+			Title:     r.title,
+			PromptRef: "p",
+			Worker:    "claude",
+			Status:    "running",
+		}); err != nil {
+			t.Fatalf("create subtask %s: %v", r.id, err)
+		}
+		if err := st.UpdateSubtask(store.Subtask{
+			ID:          r.id,
+			Status:      r.status,
+			StartedAt:   &start,
+			CompletedAt: &end,
+			ResultText:  "ok",
+			MetaJSON:    string(metaBytes),
+		}); err != nil {
+			t.Fatalf("update subtask %s: %v", r.id, err)
+		}
+	}
+	_ = st.Close()
+
+	cmd := newMissionLspCmd()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	cmd.SetIn(inR)
+	cmd.SetOut(outW)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{})
+
+	done := make(chan error, 1)
+	go func() {
+		err := cmd.Execute()
+		outW.Close()
+		done <- err
+	}()
+	br := bufio.NewReader(outR)
+
+	send := func(v any) {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if _, err := io.WriteString(inW, lspFrame(string(b))); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	recv := func(v any) {
+		t.Helper()
+		payload, err := readLSPFrame(br)
+		if err != nil {
+			t.Fatalf("read frame: %v", err)
+		}
+		if err := json.Unmarshal(payload, v); err != nil {
+			t.Fatalf("unmarshal %s: %v", payload, err)
+		}
+	}
+
+	send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
+	var initResp struct {
+		Result struct {
+			Capabilities struct {
+				HoverProvider bool `json:"hoverProvider"`
+			} `json:"capabilities"`
+		} `json:"result"`
+	}
+	recv(&initResp)
+	if !initResp.Result.Capabilities.HoverProvider {
+		t.Fatal("initialize response does not advertise hoverProvider")
+	}
+
+	cleanSrc := strings.Replace(brokenSteerSrc, "gret", "greet", 1)
+	send(map[string]any{
+		"jsonrpc": "2.0", "method": "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri": "file:///m.steer", "languageId": "steer", "version": 1, "text": cleanSrc,
+			},
+		},
+	})
+	var pub struct {
+		Method string `json:"method"`
+	}
+	recv(&pub)
+
+	// Hover on `emit greet("world")` (line 4, character 9 -> "greet").
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": "file:///m.steer"},
+			"position":     map[string]any{"line": 4, "character": 9},
+		},
+	})
+	var hoverResp struct {
+		ID     int       `json:"id"`
+		Result lsp.Hover `json:"result"`
+	}
+	recv(&hoverResp)
+	wantFooter := "**Historical Telemetry** (5 calls): pass 80% · p50 1,240 tok / p95 3,100 tok · avg $0.0018 · p50 2.1s"
+	if !strings.Contains(hoverResp.Result.Contents.Value, wantFooter) {
+		t.Errorf("hover markdown:\n%s\nwant substring:\n%s", hoverResp.Result.Contents.Value, wantFooter)
 	}
 
 	send(map[string]any{"jsonrpc": "2.0", "method": "exit"})

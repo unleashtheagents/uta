@@ -168,6 +168,7 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 				"mcp_streamable_http": baseURL + "/mcp",
 				"sse_events":          baseURL + "/api/events/stream",
 				"run":                 baseURL + "/api/run",
+				"fork":                baseURL + "/api/sessions/fork",
 			},
 			"skills": skillsList,
 		}
@@ -431,14 +432,179 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 		}
 
 		detail := map[string]any{
-			"session":         sess,
-			"final_answer":    finalAnswer,
-			"subtasks":        subtaskItems,
-			"events":          events,
-			"files_touched":   cpFiles,
-			"ledger":          ledgerInfo,
+			"session":       sess,
+			"final_answer":  finalAnswer,
+			"subtasks":      subtaskItems,
+			"events":        events,
+			"files_touched": cpFiles,
+			"ledger":        ledgerInfo,
 		}
 		_, _ = io.WriteString(w, redactedJSONDump(detail))
+	})
+
+	mux.HandleFunc("/api/sessions/fork", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isSameOriginLocalRequest(r) {
+			http.Error(w, "cross-origin request denied", http.StatusForbidden)
+			return
+		}
+		var body struct {
+			SessionID     string `json:"session_id"`
+			ThroughSpecID string `json:"through_spec_id"`
+			Goal          string `json:"goal"`
+			Worker        string `json:"worker"`
+			Mode          string `json:"mode"`
+			DryRun        bool   `json:"dry_run"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sessionParam := strings.TrimSpace(body.SessionID)
+		if sessionParam == "" {
+			http.Error(w, "session_id is required", http.StatusBadRequest)
+			return
+		}
+		resolvedID, err := app.Store.ResolveSessionID(sessionParam)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+
+		forkPlan, statusCode, ferr := planSessionFork(app.Store, app.Blobs, resolvedID, body.ThroughSpecID, body.Goal)
+		if ferr != nil {
+			http.Error(w, ferr.Error(), statusCode)
+			return
+		}
+
+		if body.DryRun {
+			worker := strings.TrimSpace(body.Worker)
+			if worker == "" || worker == "auto" {
+				worker = firstNonEmptyStr(forkPlan.ParentSession.Worker, "auto")
+			}
+			preview := map[string]any{
+				"parent_session_id":  resolvedID,
+				"through_spec_id":    forkPlan.ThroughSpecID,
+				"preserved_subtasks": forkPlan.PreservedItems,
+				"rerun_goal":         forkPlan.EffectiveGoal,
+				"worker":             worker,
+			}
+			_, _ = io.WriteString(w, redactedJSONDump(preview))
+			return
+		}
+
+		dets := app.Registry.DetectAll(r.Context())
+		avail := availableProviders(app.Registry.Names(), dets)
+		if len(avail) == 0 {
+			http.Error(w, "no agent providers detected — run 'uta setup' or 'uta demo'", http.StatusServiceUnavailable)
+			return
+		}
+		worker := strings.TrimSpace(body.Worker)
+		if worker == "" || worker == "auto" {
+			if forkPlan.ParentSession.Worker != "" && containsString(avail, forkPlan.ParentSession.Worker) {
+				worker = forkPlan.ParentSession.Worker
+			} else {
+				worker = defaultWorker(avail)
+			}
+		} else if !containsString(avail, worker) {
+			http.Error(w, fmt.Sprintf("provider %q is not available", worker), http.StatusBadRequest)
+			return
+		}
+
+		var selectedMode *profile.MissionProfile
+		if explicitMode := strings.TrimSpace(body.Mode); explicitMode != "" && explicitMode != "none" {
+			mp, merr := resolveModeByName(app, explicitMode)
+			if merr != nil {
+				http.Error(w, merr.Error(), http.StatusBadRequest)
+				return
+			}
+			selectedMode = mp
+		} else if inheritedMode := strings.TrimSpace(forkPlan.ParentSession.ModeName); inheritedMode != "" && inheritedMode != "none" {
+			if mp, merr := resolveModeByName(app, inheritedMode); merr == nil {
+				selectedMode = mp
+			}
+		}
+
+		go func() {
+			runCtx, runCancel := context.WithTimeout(ctx, 20*time.Minute)
+			defer runCancel()
+
+			bus := trajectory.NewBus()
+			sub := bus.Subscribe(256)
+			forwardDone := make(chan struct{})
+			go func() {
+				defer close(forwardDone)
+				for ev := range sub {
+					hub.broadcast(ev)
+				}
+			}()
+
+			recorder := trajectory.NewRecorder(app.Store)
+			sent := sentinel.NewSentinel(sentinel.Config{
+				BudgetWallClock: 20 * time.Minute,
+				PublishOnBus:    bus,
+				Recorder:        recorder,
+				Cancel:          runCancel,
+			})
+			go sent.Watch(runCtx, bus)
+
+			workdir := app.ProjectRoot
+			toolGate, _ := newToolGate(app, workdir, nil, strings.NewReader(""), io.Discard)
+			sup := engine.New(engine.Deps{
+				Store:      app.Store,
+				Blobs:      app.Blobs,
+				Recorder:   recorder,
+				Bus:        bus,
+				Registry:   app.Registry,
+				Usage:      app.Usage,
+				Memory:     memory.NewFromEnv(app.Store.DB),
+				Whiteboard: whiteboard.New(app.Store.DB),
+			})
+
+			strategy := ""
+			if forkPlan.WasDAG || len(forkPlan.PriorOutcomes) > 0 {
+				strategy = "dag"
+			}
+			req := engine.RunRequest{
+				Goal:               forkPlan.EffectiveGoal,
+				WorkerName:         worker,
+				MaxParallel:        4,
+				MaxSubtasks:        6,
+				SubtaskTimeout:     10 * time.Minute,
+				RunTimeout:         20 * time.Minute,
+				Workdir:            workdir,
+				Env:                app.ProjectSubtaskEnv(),
+				HITL:               &hitl.Gate{StateDir: app.StateDir, ForceAsync: true, Stderr: io.Discard},
+				ToolGate:           toolGate,
+				Strategy:           strategy,
+				PreSetSubtasks:     forkPlan.RerunSpecs,
+				PriorOutcomes:      forkPlan.PriorOutcomes,
+				ResumedFromSession: resolvedID,
+			}
+			if len(forkPlan.RerunSpecs) == 0 && len(forkPlan.PreservedIDs) > 0 {
+				req.ApprovePlan = forkApprovePlanHook(forkPlan.PreservedIDs)
+			}
+			if selectedMode != nil {
+				engine.ApplyProfile(&req, selectedMode)
+			}
+			_, _ = sup.Run(runCtx, req)
+			bus.Shutdown()
+			<-forwardDone
+		}()
+
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, redactedJSONDump(map[string]any{
+			"accepted":           true,
+			"parent_session_id":  resolvedID,
+			"through_spec_id":    forkPlan.ThroughSpecID,
+			"preserved_subtasks": forkPlan.PreservedItems,
+			"rerun_goal":         forkPlan.EffectiveGoal,
+			"worker":             worker,
+		}))
 	})
 
 	mux.HandleFunc("/api/run", func(w http.ResponseWriter, r *http.Request) {
@@ -678,6 +844,271 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 		return err
 	}
 	return nil
+}
+
+type sessionForkMeta struct {
+	ResultRef    string       `json:"result_ref"`
+	Needs        []string     `json:"needs"`
+	FilesTouched []string     `json:"files_touched"`
+	Gate         *engine.Gate `json:"gate"`
+	Isolation    string       `json:"isolation"`
+	TimeoutNS    int64        `json:"timeout_ns"`
+}
+
+type sessionForkPlan struct {
+	ParentSession  store.Session
+	ThroughSpecID  string
+	EffectiveGoal  string
+	PriorOutcomes  []engine.SubtaskOutcome
+	PreservedItems []map[string]any
+	PreservedIDs   []string
+	RerunSpecs     []engine.SubtaskSpec
+	WasDAG         bool
+}
+
+func isCompletedSubtaskStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "ok", "done":
+		return true
+	default:
+		return false
+	}
+}
+
+func planSessionFork(st *store.Store, blobs *store.Blobs, resolvedID, throughSpecID, goalOverride string) (sessionForkPlan, int, error) {
+	var out sessionForkPlan
+	sess, err := st.GetSession(resolvedID)
+	if err != nil {
+		return out, http.StatusNotFound, err
+	}
+	subs, err := st.SubtaskListBySession(resolvedID, 0, 0)
+	if err != nil {
+		return out, http.StatusInternalServerError, err
+	}
+
+	throughSpecID = strings.TrimSpace(throughSpecID)
+	out.ParentSession = sess
+	out.ThroughSpecID = throughSpecID
+
+	specIDs := make([]string, len(subs))
+	metas := make([]sessionForkMeta, len(subs))
+	bySpec := make(map[string]int, len(subs))
+	for i, sub := range subs {
+		sid := firstNonEmptyStr(sub.SpecID, fmt.Sprintf("s%d", sub.Ord+1))
+		specIDs[i] = sid
+		bySpec[sid] = i
+		if strings.TrimSpace(sub.MetaJSON) != "" {
+			_ = json.Unmarshal([]byte(sub.MetaJSON), &metas[i])
+		}
+		if len(metas[i].Needs) > 0 || metas[i].Gate != nil {
+			out.WasDAG = true
+		}
+	}
+
+	preservedSet := make(map[string]bool, len(subs))
+	if throughSpecID != "" {
+		targetIdx, ok := bySpec[throughSpecID]
+		if !ok {
+			for i, sub := range subs {
+				if sub.ID == throughSpecID {
+					targetIdx = i
+					throughSpecID = specIDs[i]
+					out.ThroughSpecID = throughSpecID
+					ok = true
+					break
+				}
+			}
+		}
+		if !ok {
+			return out, http.StatusBadRequest, fmt.Errorf("subtask %q not found in session %s", throughSpecID, resolvedID)
+		}
+
+		// Collect transitive `needs` ancestors of throughSpecID so out-of-ord
+		// upstream dependencies are always included in the preserved closure.
+		ancestors := map[string]bool{specIDs[targetIdx]: true}
+		queue := []string{specIDs[targetIdx]}
+		for len(queue) > 0 {
+			curr := queue[0]
+			queue = queue[1:]
+			if idx, exists := bySpec[curr]; exists {
+				for _, dep := range metas[idx].Needs {
+					if !ancestors[dep] {
+						ancestors[dep] = true
+						queue = append(queue, dep)
+					}
+				}
+			}
+		}
+
+		targetOrd := subs[targetIdx].Ord
+		for i, sub := range subs {
+			if !isCompletedSubtaskStatus(sub.Status) {
+				continue
+			}
+			if sub.Ord <= targetOrd || ancestors[specIDs[i]] {
+				preservedSet[specIDs[i]] = true
+			}
+		}
+	} else {
+		for i, sub := range subs {
+			if isCompletedSubtaskStatus(sub.Status) {
+				preservedSet[specIDs[i]] = true
+			}
+		}
+	}
+
+	// Ensure dependency closure: any node depending on an unpreserved node
+	// cannot be preserved and must re-run.
+	for changed := true; changed; {
+		changed = false
+		for i := range subs {
+			sid := specIDs[i]
+			if !preservedSet[sid] {
+				continue
+			}
+			for _, dep := range metas[i].Needs {
+				if _, known := bySpec[dep]; known && !preservedSet[dep] {
+					delete(preservedSet, sid)
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	out.PriorOutcomes = make([]engine.SubtaskOutcome, 0, len(preservedSet))
+	out.PreservedItems = make([]map[string]any, 0, len(preservedSet))
+	out.PreservedIDs = make([]string, 0, len(preservedSet))
+	for i, sub := range subs {
+		sid := specIDs[i]
+		if !preservedSet[sid] {
+			continue
+		}
+		resText := sub.ResultText
+		if metas[i].ResultRef != "" && blobs != nil {
+			var buf bytes.Buffer
+			if berr := blobs.Get(metas[i].ResultRef, &buf); berr == nil && buf.Len() > 0 {
+				resText = buf.String()
+			}
+		}
+		out.PriorOutcomes = append(out.PriorOutcomes, engine.SubtaskOutcome{
+			ID:     sid,
+			Title:  sub.Title,
+			Worker: sub.Worker,
+			Result: resText,
+		})
+		out.PreservedItems = append(out.PreservedItems, map[string]any{
+			"spec_id": sid,
+			"title":   sub.Title,
+			"worker":  sub.Worker,
+			"result":  resText,
+		})
+		out.PreservedIDs = append(out.PreservedIDs, sid)
+	}
+
+	trimmedGoal := strings.TrimSpace(goalOverride)
+	out.EffectiveGoal = firstNonEmptyStr(trimmedGoal, sess.Goal)
+	goalChanged := trimmedGoal != "" && trimmedGoal != sess.Goal
+
+	// When keeping the original goal and remaining subtasks exist with stored
+	// prompt blobs, re-execute those exact remaining DAG nodes directly.
+	if !goalChanged && blobs != nil {
+		var rerun []engine.SubtaskSpec
+		rerunSet := map[string]bool{}
+		allPromptsOK := true
+		for i, sub := range subs {
+			sid := specIDs[i]
+			if preservedSet[sid] {
+				continue
+			}
+			if strings.TrimSpace(sub.PromptRef) == "" {
+				allPromptsOK = false
+				break
+			}
+			var pbuf bytes.Buffer
+			if perr := blobs.Get(sub.PromptRef, &pbuf); perr != nil || strings.TrimSpace(pbuf.String()) == "" {
+				allPromptsOK = false
+				break
+			}
+			spec := engine.SubtaskSpec{
+				ID:           sid,
+				Title:        sub.Title,
+				Prompt:       pbuf.String(),
+				Worker:       sub.Worker,
+				FilesTouched: metas[i].FilesTouched,
+				Gate:         metas[i].Gate,
+				Isolation:    metas[i].Isolation,
+				Needs:        metas[i].Needs,
+			}
+			if metas[i].TimeoutNS > 0 {
+				spec.Timeout = time.Duration(metas[i].TimeoutNS)
+			}
+			rerunSet[sid] = true
+			rerun = append(rerun, spec)
+		}
+		if allPromptsOK && len(rerun) > 0 {
+			for i := range rerun {
+				if len(rerun[i].Needs) == 0 {
+					continue
+				}
+				var activeNeeds, priorNeeds []string
+				for _, dep := range rerun[i].Needs {
+					switch {
+					case rerunSet[dep]:
+						activeNeeds = append(activeNeeds, dep)
+					case preservedSet[dep]:
+						priorNeeds = append(priorNeeds, dep)
+					}
+				}
+				rerun[i].Needs = activeNeeds
+				rerun[i].PriorNeeds = priorNeeds
+			}
+			out.RerunSpecs = rerun
+		}
+	}
+
+	return out, http.StatusOK, nil
+}
+
+func forkApprovePlanHook(preservedIDs []string) func(context.Context, engine.Plan) (engine.Plan, error) {
+	preservedSet := make(map[string]bool, len(preservedIDs))
+	for _, id := range preservedIDs {
+		preservedSet[id] = true
+	}
+	return func(_ context.Context, p engine.Plan) (engine.Plan, error) {
+		rename := map[string]string{}
+		for i := range p.Subtasks {
+			id := p.Subtasks[i].ID
+			if preservedSet[id] {
+				newID := "fork-" + id
+				rename[id] = newID
+				p.Subtasks[i].ID = newID
+			}
+		}
+		planSet := make(map[string]bool, len(p.Subtasks))
+		for _, s := range p.Subtasks {
+			planSet[s.ID] = true
+		}
+		for i := range p.Subtasks {
+			var activeNeeds, priorNeeds []string
+			priorNeeds = append(priorNeeds, p.Subtasks[i].PriorNeeds...)
+			for _, dep := range p.Subtasks[i].Needs {
+				if mapped, ok := rename[dep]; ok && planSet[mapped] {
+					activeNeeds = append(activeNeeds, mapped)
+				} else if planSet[dep] {
+					activeNeeds = append(activeNeeds, dep)
+				} else if preservedSet[dep] {
+					priorNeeds = append(priorNeeds, dep)
+				}
+			}
+			if len(activeNeeds) == 0 && len(priorNeeds) == 0 {
+				priorNeeds = append(priorNeeds, preservedIDs...)
+			}
+			p.Subtasks[i].Needs = activeNeeds
+			p.Subtasks[i].PriorNeeds = priorNeeds
+		}
+		return p, nil
+	}
 }
 
 func dashWebHTML(projectName string) string {
@@ -1132,6 +1563,33 @@ func dashWebHTML(projectName string) string {
       document.getElementById('session-inspector').classList.remove('visible');
     }
 
+    async function forkFromNode(sessionId, specId) {
+      const revised = prompt('Optional revised goal / instruction after [' + specId + '] (leave empty to keep original goal):', '');
+      if (revised === null) return;
+      const workerEl = document.getElementById('launch-worker');
+      const worker = (workerEl && workerEl.value) ? workerEl.value : 'auto';
+      try {
+        const res = await fetch('/api/sessions/fork', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            session_id: sessionId,
+            through_spec_id: specId,
+            goal: revised.trim(),
+            worker: worker,
+            dry_run: false
+          })
+        });
+        if (!res.ok) {
+          alert('Fork failed: ' + await res.text());
+          return;
+        }
+        setTimeout(fetchDash, 250);
+      } catch (e) {
+        alert('Fork error: ' + e);
+      }
+    }
+
     async function inspectSession(id) {
       activeSessionId = id;
       try {
@@ -1160,12 +1618,18 @@ func dashWebHTML(projectName string) string {
           const tok = ((m.tokens_in || 0) + (m.tokens_out || 0));
           const usd = m.exact_usd || m.usd || (m.usd_cents ? m.usd_cents / 100 : 0);
           const costLine = (tok || usd) ? '<div style="font-size:0.74rem;color:var(--text-muted);margin-top:6px;">' + tok + ' tok' + (usd ? ' · ~$' + Number(usd).toFixed(4) : '') + '</div>' : '';
+          const stLower = String(st.status || '').toLowerCase();
+          const isDone = stLower === 'completed' || stLower === 'ok' || stLower === 'done';
+          const forkBtn = isDone
+            ? '<div style="margin-top:10px;"><button class="btn" style="padding:4px 10px;font-size:0.74rem;" onclick="forkFromNode(\'' + esc(s.id || id) + '\',\'' + esc(st.spec_id) + '\')">⑂ Fork from here</button></div>'
+            : '';
           return '<div class="dag-node">' +
             '<div class="dag-node-head"><code>[' + esc(st.spec_id) + '] @' + esc(st.worker || s.worker || '-') + '</code>' +
             '<span class="status status-' + esc(st.status || 'unknown') + '">' + esc(st.status || 'unknown') + '</span></div>' +
             '<div style="font-weight:600;font-size:0.88rem;">' + esc(st.title || st.spec_id) + '<span style="color:var(--text-muted);font-weight:400;">' + needs + '</span></div>' +
             gate + costLine +
             (st.result_text ? '<div style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">' + esc(st.result_text.substring(0, 220)) + '</div>' : '') +
+            forkBtn +
           '</div>';
         }).join('') || '<div style="color:var(--text-muted);">No subtasks recorded yet.</div>';
 

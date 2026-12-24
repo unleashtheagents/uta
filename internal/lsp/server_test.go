@@ -326,3 +326,126 @@ func TestServe_OverInMemoryPipe(t *testing.T) {
 	inW.Close()
 	outW.Close()
 }
+
+func TestServe_HoverWithTelemetry(t *testing.T) {
+	s := NewServer("uta-steer", "v0.0.0-test", nil)
+	s.SetTelemetry(func(name string) *FnTelemetry {
+		if name == "greet" {
+			return &FnTelemetry{
+				Calls:         50,
+				PassRate:      0.98,
+				P50Tokens:     1240,
+				P95Tokens:     3100,
+				AvgUSD:        0.0018,
+				P50DurationMs: 2100,
+			}
+		}
+		return nil
+	})
+
+	const steerSrc = `agent fn greet(name: Text) -> Text
+  worker any(claude, gemini)
+  costs <= 4k tokens
+  prompt """Say greet("ignored") to ${name}."""
+
+agent fn quiet() -> Text
+  prompt """hello"""
+
+mission m {
+  budget 20k tokens
+  let out = greet("world")
+  emit out
+}`
+
+	msgs := serveScript(t, s,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///m.steer","text":%s}}}`, mustJSONString(t, steerSrc)),
+		// 1. Hover on `agent fn greet` declaration (line 0, char 10 -> "greet")
+		`{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///m.steer"},"position":{"line":0,"character":10}}}`,
+		// 2. Hover on `greet("world")` call site (line 10, char 13 -> "greet")
+		`{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///m.steer"},"position":{"line":10,"character":13}}}`,
+		// 3. Hover inside prompt string `greet("ignored")` (line 3, char 17) -> must answer null
+		`{"jsonrpc":"2.0","id":4,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///m.steer"},"position":{"line":3,"character":17}}}`,
+		// 4. Hover on `worker any(...)` (line 1, char 10 -> "any") -> must answer null
+		`{"jsonrpc":"2.0","id":5,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///m.steer"},"position":{"line":1,"character":10}}}`,
+		// 5. Hover on `agent fn quiet` with nil telemetry -> returns signature without telemetry footer
+		`{"jsonrpc":"2.0","id":6,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///m.steer"},"position":{"line":5,"character":10}}}`,
+		`{"jsonrpc":"2.0","method":"exit"}`,
+	)
+
+	if len(msgs) != 7 {
+		t.Fatalf("got %d frames, want 7 (init + publish + 5 hover responses)", len(msgs))
+	}
+
+	var init struct {
+		Capabilities struct {
+			HoverProvider bool `json:"hoverProvider"`
+		} `json:"capabilities"`
+	}
+	if err := json.Unmarshal(msgs[0].Result, &init); err != nil {
+		t.Fatalf("decode initialize: %v", err)
+	}
+	if !init.Capabilities.HoverProvider {
+		t.Fatal("hoverProvider not advertised when SetTelemetry is configured")
+	}
+
+	wantFooter := "**Historical Telemetry** (50 calls): pass 98% · p50 1,240 tok / p95 3,100 tok · avg $0.0018 · p50 2.1s"
+	for _, tc := range []struct {
+		label string
+		msg   message
+		line  int
+		start int
+		end   int
+	}{
+		{label: "declaration", msg: msgs[2], line: 0, start: 9, end: 14},
+		{label: "call site", msg: msgs[3], line: 10, start: 12, end: 17},
+	} {
+		if tc.msg.Error != nil {
+			t.Fatalf("%s hover error: %+v", tc.label, tc.msg.Error)
+		}
+		var h Hover
+		if err := json.Unmarshal(tc.msg.Result, &h); err != nil {
+			t.Fatalf("decode %s hover %s: %v", tc.label, tc.msg.Result, err)
+		}
+		if h.Contents.Kind != "markdown" {
+			t.Errorf("%s contents.kind = %q, want markdown", tc.label, h.Contents.Kind)
+		}
+		if !strings.Contains(h.Contents.Value, "agent fn greet(name: Text) -> Text") {
+			t.Errorf("%s hover missing signature:\n%s", tc.label, h.Contents.Value)
+		}
+		if !strings.Contains(h.Contents.Value, wantFooter) {
+			t.Errorf("%s hover missing expected telemetry footer:\ngot:  %s\nwant: %s", tc.label, h.Contents.Value, wantFooter)
+		}
+		if h.Range == nil || h.Range.Start != (Position{Line: tc.line, Character: tc.start}) || h.Range.End != (Position{Line: tc.line, Character: tc.end}) {
+			t.Errorf("%s range = %+v, want %d:%d..%d", tc.label, h.Range, tc.line, tc.start, tc.end)
+		}
+	}
+
+	// Inside triple-quoted prompt and `worker any(...)` must return null.
+	for _, m := range []message{msgs[4], msgs[5]} {
+		if string(m.Result) != "null" || m.Error != nil {
+			t.Errorf("non-fn hover id=%s = %+v, want null", m.ID, m)
+		}
+	}
+
+	// `quiet` has no telemetry -> signature card only, no telemetry footer.
+	var quietHover Hover
+	if err := json.Unmarshal(msgs[6].Result, &quietHover); err != nil {
+		t.Fatalf("decode quiet hover: %v", err)
+	}
+	if !strings.Contains(quietHover.Contents.Value, "agent fn quiet() -> Text") {
+		t.Errorf("quiet hover = %q, want signature", quietHover.Contents.Value)
+	}
+	if strings.Contains(quietHover.Contents.Value, "Historical Telemetry") {
+		t.Errorf("quiet hover unexpectedly included telemetry footer: %q", quietHover.Contents.Value)
+	}
+}
+
+func mustJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("marshal string: %v", err)
+	}
+	return string(b)
+}
