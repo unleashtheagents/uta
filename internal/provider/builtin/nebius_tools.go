@@ -294,6 +294,16 @@ func (p *chatProfile) toolSet(opts provider.RunOptions) []nebiusToolSpec {
 		}
 	}
 	if opts.Role != "" && opts.Role != provider.RoleWorker {
+		if opts.Role == provider.RolePlanner && isOn(p.setting(opts.Env, OptPlannerTools)) {
+			var scout []nebiusToolSpec
+			for _, t := range DefaultNebiusTools() {
+				switch t.Function.Name {
+				case "read_file", "list_dir", "search_files", "glob":
+					scout = append(scout, t)
+				}
+			}
+			return scout
+		}
 		return nil
 	}
 	if len(opts.PreApproveTools) > 0 || opts.ToolGate != nil {

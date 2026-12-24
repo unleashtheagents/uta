@@ -57,6 +57,7 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 		s.dbErr(sessionID, subID, "create_subtask", s.deps.Store.CreateSubtask(store.Subtask{
 			ID: subID, SessionID: sessionID, Ord: i, SpecID: spec.ID,
 			Title: spec.Title, PromptRef: promptRef, Worker: workerName, Status: "pending",
+			MetaJSON: subtaskSpecMeta(spec),
 		}))
 	}
 
@@ -162,9 +163,12 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 					defer func() { <-sem }()
 				}
 				mu.Lock()
-				snap := append([]SubtaskOutcome(nil), outcomes...)
+				snap := make([]SubtaskOutcome, 0, len(req.PriorOutcomes)+len(outcomes))
+				snap = append(snap, req.PriorOutcomes...)
+				snap = append(snap, outcomes...)
 				mu.Unlock()
-				upstreamSummary := buildUpstreamOutcomeSummary(snap, plan.Subtasks[i].Needs)
+				allNeeds := append(append([]string(nil), plan.Subtasks[i].PriorNeeds...), plan.Subtasks[i].Needs...)
+				upstreamSummary := buildUpstreamOutcomeSummary(snap, allNeeds)
 				outcome := s.runDAGSubtask(ctx, sessionID, dbIDs[i], plan.Subtasks[i], provs[i], workers[i], req, upstreamSummary)
 				mu.Lock()
 				outcomes[i] = outcome
@@ -178,6 +182,31 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 			}()
 		}
 		wg.Wait()
+
+		// Inter-wave compaction: when CompactOutputsOver is set and downstream
+		// waves remain, distill oversized wave results now so downstream
+		// workers receive crisp findings instead of raw transcripts.
+		if req.CompactOutputsOver > 0 {
+			hasDownstream := false
+			for _, spec := range plan.Subtasks {
+				if !completed[spec.ID] && !failed[spec.ID] && !skipped[spec.ID] {
+					hasDownstream = true
+					break
+				}
+			}
+			if hasDownstream {
+				synthName := firstNonEmpty(req.SynthName, req.WorkerName)
+				synthProv, _ := s.deps.Registry.Get(synthName)
+				waveOutcomes := make([]SubtaskOutcome, len(wave))
+				for k, idx := range wave {
+					waveOutcomes[k] = outcomes[idx]
+				}
+				compacted := s.compactOutcomes(ctx, sessionID, synthProv, waveOutcomes, req)
+				for k, idx := range wave {
+					outcomes[idx] = compacted[k]
+				}
+			}
+		}
 
 		if anyFailed && req.FailFast {
 			// Cascade skips for everything still pending.
@@ -250,15 +279,22 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 		}
 	}
 
+	resultRef := ""
+	if lastResult.FinalText != "" && s.deps.Blobs != nil {
+		if ref, perr := s.deps.Blobs.Put([]byte(lastResult.FinalText), "txt"); perr == nil {
+			resultRef = ref
+		}
+	}
 	s.emit(sessionID, subtaskID, trajectory.SubtaskCompleted, map[string]any{
 		"spec_id": spec.ID, "chars": len(lastResult.FinalText), "provider_session_id": lastResult.SessionID,
 		"tokens_in": lastResult.TokensIn, "tokens_out": lastResult.TokensOut, "usd_cents": lastResult.ApproxUSDCents,
+		"result_ref": resultRef,
 	})
 	s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
 		ID: subtaskID, ProviderSessionID: lastResult.SessionID, Status: "completed",
 		StartedAt: &startedAt, CompletedAt: &completedAt,
 		ResultText: Truncate(lastResult.FinalText, 8000), RawOutputRef: rawRef,
-		MetaJSON: subtaskUsageMeta(lastResult.TokensIn, lastResult.TokensOut, lastResult.ApproxUSDCents),
+		MetaJSON: subtaskFullMeta(spec, lastResult.TokensIn, lastResult.TokensOut, lastResult.ApproxUSDCents, lastResult.ExactUSD, resultRef),
 	}))
 	return SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: workerName, Result: lastResult.FinalText}
 }

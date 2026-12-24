@@ -10,17 +10,29 @@ import (
 
 // SubtaskSpec is one decomposed unit of work.
 type SubtaskSpec struct {
-	ID      string        `json:"id"`
-	Title   string        `json:"title"`
-	Prompt  string        `json:"prompt"`
-	Worker  string        `json:"worker,omitempty"`  // optional per-subtask override (YAML workflows)
-	Needs   []string      `json:"needs,omitempty"`   // DAG dependencies — subtask IDs that must complete first
-	Gate    *Gate         `json:"gate,omitempty"`    // optional verification gate run after the subtask
-	Timeout time.Duration `json:"timeout,omitempty"` // per-subtask override of RunRequest.SubtaskTimeout
+	ID           string        `json:"id"`
+	Title        string        `json:"title"`
+	Prompt       string        `json:"prompt"`
+	Worker       string        `json:"worker,omitempty"`        // optional per-subtask specialist override
+	Needs        []string      `json:"needs,omitempty"`         // DAG dependencies — subtask IDs that must complete first
+	FilesTouched []string      `json:"files_touched,omitempty"` // expected paths mutated by this subtask (for conflict & auto-isolation analysis)
+	Gate         *Gate         `json:"gate,omitempty"`          // optional verification gate run after the subtask
+	Timeout      time.Duration `json:"timeout,omitempty"`       // per-subtask override of RunRequest.SubtaskTimeout
 	// Isolation overrides RunRequest.Isolation.Mode for this subtask:
 	// "none" runs it in the shared working directory, "worktree" in its own
 	// workspace. Empty inherits the run's setting.
 	Isolation string `json:"isolation,omitempty"`
+	// PriorNeeds carries dependency IDs that already completed in an earlier
+	// crashed session (populated by BuildResumeRunRequest so upstream context
+	// is injected without tripping intra-plan DAG validation).
+	PriorNeeds []string `json:"-"`
+}
+
+// WorkerSpecialist describes an available provider to the AI Director planner
+// when heterogeneous multi-agent routing is enabled.
+type WorkerSpecialist struct {
+	Name      string
+	Strengths string
 }
 
 // Gate is a verification step that runs after a subtask completes. A non-zero
@@ -76,11 +88,15 @@ func RenderPlannerPrompt(goal string, maxSubtasks int) string {
 	return fmt.Sprintf(plannerPromptTmpl, maxSubtasks, strings.TrimSpace(goal))
 }
 
-const dagPlannerPromptTmpl = `You are the planning step of an agent orchestrator called uta.
+const dagPlannerPromptTmpl = `You are the AI Director planning step of an agent orchestrator called uta.
 
-Your job: decompose the user's goal into between 1 and %d subtasks organized as a Directed Acyclic Graph (DAG). Subtasks can run sequentially or in parallel based on their declared dependencies ("needs").
+Your job: decompose the user's goal into between 1 and %d subtasks organized as a Directed Acyclic Graph (DAG). Subtasks can run in parallel (empty "needs": []) or sequentially based on declared dependencies ("needs": ["s1"]).
 
-Subtasks that depend on earlier subtasks must list their IDs in the "needs" array. Upstream outputs will automatically be made available to downstream subtasks.
+Rules for high-reliability orchestration:
+1. Assign disjoint file ownership ("files_touched") across parallel subtasks in the same wave so concurrent workers do not edit the same file.
+2. Subtasks that depend on earlier subtasks must list their IDs in "needs". Upstream outputs will automatically be distilled and passed to downstream subtasks.
+3. For code-modifying subtasks when a project test/build command is known, you may attach an optional deterministic verification "gate" ({"cmd": "<test cmd>", "retry_producer": true}).
+4. If the goal is small enough that decomposition would only add overhead, return exactly one subtask with "needs": [].
 
 Respond with ONLY a single JSON object, no prose, no markdown, no code fences.
 The object MUST match this shape:
@@ -90,20 +106,20 @@ The object MUST match this shape:
     {
       "id": "s1",
       "title": "<short label>",
-      "prompt": "<full instructions for the worker>",
-      "needs": []
+      "prompt": "<full self-contained instructions naming exact files/packages>",
+      "needs": [],
+      "files_touched": ["path/to/file.go"]
     },
     {
       "id": "s2",
       "title": "<short label>",
-      "prompt": "<full instructions for the worker>",
-      "needs": ["s1"]
+      "prompt": "<full instructions building on s1>",
+      "needs": ["s1"],
+      "files_touched": ["path/to/file_test.go"],
+      "gate": {"cmd": "go test ./...", "retry_producer": true}
     }
   ]
 }
-
-If the goal is small enough that decomposition would just add overhead, return
-exactly one subtask that restates the goal.
 
 Goal:
 %s`
@@ -116,12 +132,35 @@ func RenderDAGPlannerPrompt(goal string, maxSubtasks int) string {
 	return fmt.Sprintf(dagPlannerPromptTmpl, maxSubtasks, strings.TrimSpace(goal))
 }
 
-// RenderPlannerPromptForStrategy returns the appropriate planner prompt based on strategy.
+// RenderPlannerPromptForStrategy returns the appropriate planner prompt based
+// on strategy. Both "" (auto-director default) and "dag" use the DAG-capable
+// prompt because flat parallel fan-out is simply a DAG with empty `needs: []`,
+// while explicit "fanout" renders the legacy flat-fanout prompt.
 func RenderPlannerPromptForStrategy(goal string, maxSubtasks int, strategy string) string {
-	if strings.EqualFold(strategy, "dag") {
-		return RenderDAGPlannerPrompt(goal, maxSubtasks)
+	if strings.EqualFold(strategy, "fanout") || strings.EqualFold(strategy, "race") {
+		return RenderPlannerPrompt(goal, maxSubtasks)
 	}
-	return RenderPlannerPrompt(goal, maxSubtasks)
+	return RenderDAGPlannerPrompt(goal, maxSubtasks)
+}
+
+// RenderDirectorPlannerPrompt enriches the planner prompt with the repository's
+// structural map and, when heterogeneous multi-agent routing is enabled across
+// >=2 available providers, the specialist roster so the AI Director can cast
+// each subtask's "worker" field to the best agent.
+func RenderDirectorPlannerPrompt(goal string, maxSubtasks int, strategy string, repoMap RepoMap, specialists []WorkerSpecialist) string {
+	var prefix strings.Builder
+	if rm := repoMap.Render(); rm != "" {
+		prefix.WriteString(rm)
+	}
+	if len(specialists) >= 2 {
+		prefix.WriteString("## Available Specialist Worker Agents\n")
+		prefix.WriteString("You may optionally set `\"worker\": \"<name>\"` on any subtask to route it to the best specialist:\n")
+		for _, sp := range specialists {
+			fmt.Fprintf(&prefix, "- `%s`: %s\n", sp.Name, sp.Strengths)
+		}
+		prefix.WriteString("\n")
+	}
+	return prefix.String() + RenderPlannerPromptForStrategy(goal, maxSubtasks, strategy)
 }
 
 // ParsePlan extracts a Plan from a planner's free-form output. It's

@@ -68,6 +68,8 @@ func newRunCmd() *cobra.Command {
 		verifyRetries  int
 		budgetUSD      float64
 		budgetTokens   int64
+		plannerScout   bool
+		heterogeneous  bool
 		guardFlags     verifyGuardFlags
 		isoFlags       isolationFlags
 	)
@@ -225,6 +227,9 @@ func newRunCmd() *cobra.Command {
 				if plannerName == "" {
 					plannerName = recovered.PlannerName
 				}
+				if strategyFlag == "" && recovered.Strategy != "" {
+					strategyFlag = recovered.Strategy
+				}
 				preSet = recovered.PreSetSubtasks
 				priorOutcomes = recovered.PriorOutcomes
 				fmt.Fprintf(cmd.ErrOrStderr(),
@@ -331,28 +336,35 @@ func newRunCmd() *cobra.Command {
 				Query: goal,
 			})
 
+			var specialists []engine.WorkerSpecialist
+			if heterogeneous && len(available) >= 2 {
+				specialists = buildSpecialistRoster(available, detections)
+			}
+
 			req := engine.RunRequest{
-				Goal:               goal,
-				WorkerName:         workerName,
-				PlannerName:        plannerName,
-				SynthName:          synthName,
-				MaxParallel:        maxParallel,
-				MaxSubtasks:        maxSubtasks,
-				SubtaskTimeout:     subtaskTimeout,
-				RunTimeout:         runTimeout,
-				FailFast:           failFast,
-				PreApproveTools:    preApprove,
-				Workdir:            workdir,
-				WorkflowPath:       workflowFile,
-				PreSetSubtasks:     preSet,
-				PriorOutcomes:      priorOutcomes,
-				ResumedFromSession: resumeSession,
-				SkipSynthesis:      skipSynth,
-				CompactOutputsOver: compactOver,
-				Strategy:           strategyFlag,
-				Env:                subtaskEnv,
-				MaxWallSeconds:     maxWallSeconds,
-				Isolation:          isoFlags.resolve(cmd, app, workflowIsolation),
+				Goal:                 goal,
+				WorkerName:           workerName,
+				PlannerName:          plannerName,
+				SynthName:            synthName,
+				MaxParallel:          maxParallel,
+				MaxSubtasks:          maxSubtasks,
+				SubtaskTimeout:       subtaskTimeout,
+				RunTimeout:           runTimeout,
+				FailFast:             failFast,
+				PreApproveTools:      preApprove,
+				Workdir:              workdir,
+				WorkflowPath:         workflowFile,
+				PreSetSubtasks:       preSet,
+				PriorOutcomes:        priorOutcomes,
+				ResumedFromSession:   resumeSession,
+				SkipSynthesis:        skipSynth,
+				CompactOutputsOver:   compactOver,
+				Strategy:             strategyFlag,
+				Env:                  subtaskEnv,
+				MaxWallSeconds:       maxWallSeconds,
+				PlannerScout:         plannerScout,
+				AvailableSpecialists: specialists,
+				Isolation:            isoFlags.resolve(cmd, app, workflowIsolation),
 				HITL: &hitl.Gate{
 					StateDir: app.StateDir,
 					Stdin:    cmd.InOrStdin(),
@@ -552,6 +564,8 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "auto-approve interactive tool prompts (explicit deny rules, sentinel, and sandbox still enforce)")
 	cmd.Flags().Float64Var(&budgetUSD, "budget-usd", 0, "hard dollar ceiling for this run in USD (e.g. 0.50); 0 = uncapped")
 	cmd.Flags().Int64Var(&budgetTokens, "budget-tokens", 0, "hard cumulative input+output token ceiling for this run; 0 = uncapped")
+	cmd.Flags().BoolVar(&plannerScout, "scout", false, "grant the planner read-only repository exploration tools before DAG decomposition")
+	cmd.Flags().BoolVar(&heterogeneous, "heterogeneous", false, "let the AI Director route subtasks across all detected specialist providers")
 	cmd.Flags().BoolVar(&direct, "direct", false, "no planner, no synthesis: the goal goes to one worker with tools (resume the session to continue the conversation)")
 	cmd.Flags().BoolVar(&printAnswer, "print", false, "print the final answer to stdout (default if no other --print* is set)")
 	cmd.Flags().BoolVar(&printJSONL, "print-jsonl", false, "stream every trajectory event to stdout as JSONL")
@@ -651,6 +665,27 @@ func usageSummary(subs []store.Subtask) string {
 		s += fmt.Sprintf(" cost=$%.2f", float64(cents)/100)
 	}
 	return s
+}
+
+func buildSpecialistRoster(available []string, detections map[string]provider.Detection) []engine.WorkerSpecialist {
+	strengths := map[string]string{
+		"agy":       "Google Antigravity CLI — 1M-context repo-wide architectural analysis, deep code understanding, and cross-package design",
+		"claude":    "Claude Code CLI — complex multi-file implementation, surgical refactoring, and subtle edge-case handling",
+		"codex":     "OpenAI Codex CLI — fast terminal execution, build/test debugging, and iterative shell workflows",
+		"nebius":    "Nebius Token Factory (NVIDIA Nemotron Super 120B) — high-throughput 148 tok/s parallel coding, unit tests, and boilerplate generation",
+		"openai":    "OpenAI API — general-purpose coding and structured tool execution",
+		"anthropic": "Anthropic API — deep reasoning and precise code editing",
+		"gemini":    "Google Gemini CLI — broad context scanning and documentation synthesis",
+	}
+	out := make([]engine.WorkerSpecialist, 0, len(available))
+	for _, name := range available {
+		desc := strengths[name]
+		if desc == "" {
+			desc = firstNonEmptyStr(detections[name].Notes, "general-purpose coding agent")
+		}
+		out = append(out, engine.WorkerSpecialist{Name: name, Strengths: desc})
+	}
+	return out
 }
 
 func availableProviders(names []string, detections map[string]provider.Detection) []string {

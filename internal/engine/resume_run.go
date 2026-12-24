@@ -1,24 +1,21 @@
 // resume_run.go — re-enter a crashed or cancelled run.
 //
 // A multi-subtask run that dies 4 subtasks into 6 has already paid for
-// those 4 results; they're persisted (subtask rows + prompt blobs).
-// BuildResumeRunRequest recovers that state into a RunRequest that
-// re-executes ONLY the unfinished subtasks while feeding the completed
-// outcomes into synthesis — so the final answer covers the whole
-// original plan without re-paying for finished work.
-//
-// The re-entry runs as a NEW session (clean trajectory, clean budget)
-// linked back via meta_json.resumed_from_session. This is distinct from
-// Supervisor.Resume, which is a conversational follow-up turn on a
-// COMPLETED session; resume-run is crash recovery for an UNFINISHED one.
+// those 4 results; they're persisted (subtask rows + prompt/result blobs +
+// DAG spec metadata). BuildResumeRunRequest recovers that state into a
+// RunRequest that re-executes ONLY the unfinished subtasks while preserving
+// remaining DAG dependencies, upstream dependency context, verification
+// gates, and untruncated completed outcomes for synthesis.
 package engine
 
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/unleashtheagents/uta/internal/store"
 )
@@ -32,19 +29,27 @@ type ResumeRunInfo struct {
 	Rerun          int // subtasks that will execute again
 }
 
+type persistedSubtaskMeta struct {
+	ResultRef    string   `json:"result_ref"`
+	Needs        []string `json:"needs"`
+	FilesTouched []string `json:"files_touched"`
+	Gate         *Gate    `json:"gate"`
+	Isolation    string   `json:"isolation"`
+	TimeoutNS    int64    `json:"timeout_ns"`
+}
+
+func parsePersistedSubtaskMeta(raw string) persistedSubtaskMeta {
+	var m persistedSubtaskMeta
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &m)
+	}
+	return m
+}
+
 // BuildResumeRunRequest reads the prior session's plan back out of the
-// store and splits it: completed subtasks become PriorOutcomes,
-// everything else (pending / running-at-crash / failed) becomes
-// PreSetSubtasks for re-execution. Prompts are recovered from the
-// prompt_ref blobs.
-//
-// Returns an error when the session doesn't exist, is already
-// completed (use `uta resume` for follow-up turns), or has no
-// recoverable subtasks.
-//
-// The returned request carries the prior session's goal, worker, and
-// mode; callers layer their own flags and profile preamble on top
-// exactly as they would for a fresh run.
+// store and splits it: completed subtasks become PriorOutcomes (reading full
+// untruncated result_ref blobs when available), and unfinished subtasks
+// become PreSetSubtasks with intact DAG dependencies and verification gates.
 func BuildResumeRunRequest(st *store.Store, blobs *store.Blobs, sessionID string) (RunRequest, ResumeRunInfo, error) {
 	var info ResumeRunInfo
 	sess, err := st.GetSession(sessionID)
@@ -72,30 +77,52 @@ func BuildResumeRunRequest(st *store.Store, blobs *store.Blobs, sessionID string
 	info.PriorSessionID = sessionID
 	info.PriorStatus = sess.Status
 
-	var prior []SubtaskOutcome
-	var rerun []SubtaskSpec
-	for _, sub := range subs {
-		// "resume turn" rows (from Supervisor.Resume) and synthesis rows
-		// have no spec id and aren't plan members; skip defensively.
+	completedIDs := map[string]bool{}
+	wasDAG := false
+	metas := make([]persistedSubtaskMeta, len(subs))
+	for i, sub := range subs {
+		metas[i] = parsePersistedSubtaskMeta(sub.MetaJSON)
+		if len(metas[i].Needs) > 0 || metas[i].Gate != nil {
+			wasDAG = true
+		}
 		specID := sub.SpecID
 		if specID == "" {
 			specID = sub.ID
 		}
 		switch sub.Status {
 		case "completed", "ok", "done":
+			completedIDs[specID] = true
+		}
+	}
+
+	var prior []SubtaskOutcome
+	var rerun []SubtaskSpec
+	rerunSet := map[string]bool{}
+
+	for i, sub := range subs {
+		specID := sub.SpecID
+		if specID == "" {
+			specID = sub.ID
+		}
+		m := metas[i]
+		switch sub.Status {
+		case "completed", "ok", "done":
+			resText := sub.ResultText
+			if m.ResultRef != "" && blobs != nil {
+				if full, berr := readPromptBlob(blobs, m.ResultRef); berr == nil && full != "" {
+					resText = full
+				}
+			}
 			prior = append(prior, SubtaskOutcome{
 				ID:     specID,
 				Title:  sub.Title,
 				Worker: sub.Worker,
-				Result: sub.ResultText,
+				Result: resText,
 			})
 			info.Completed++
 		default:
 			prompt, perr := readPromptBlob(blobs, sub.PromptRef)
 			if perr != nil || strings.TrimSpace(prompt) == "" {
-				// Prompt blob lost — cannot re-run this one faithfully.
-				// Surface it as a failed prior outcome so synthesis at
-				// least knows the gap exists.
 				prior = append(prior, SubtaskOutcome{
 					ID:     specID,
 					Title:  sub.Title,
@@ -105,12 +132,21 @@ func BuildResumeRunRequest(st *store.Store, blobs *store.Blobs, sessionID string
 				})
 				continue
 			}
-			rerun = append(rerun, SubtaskSpec{
-				ID:     specID,
-				Title:  sub.Title,
-				Prompt: prompt,
-				Worker: sub.Worker,
-			})
+			spec := SubtaskSpec{
+				ID:           specID,
+				Title:        sub.Title,
+				Prompt:       prompt,
+				Worker:       sub.Worker,
+				FilesTouched: m.FilesTouched,
+				Gate:         m.Gate,
+				Isolation:    m.Isolation,
+				Needs:        m.Needs,
+			}
+			if m.TimeoutNS > 0 {
+				spec.Timeout = time.Duration(m.TimeoutNS)
+			}
+			rerunSet[specID] = true
+			rerun = append(rerun, spec)
 			info.Rerun++
 		}
 	}
@@ -120,11 +156,37 @@ func BuildResumeRunRequest(st *store.Store, blobs *store.Blobs, sessionID string
 			sessionID, info.Completed)
 	}
 
+	// Partition each re-run subtask's dependencies: completed dependencies go
+	// into PriorNeeds (so runDAG injects their PriorOutcomes upstream summary
+	// without failing validateDAG), while still-unrun dependencies remain in Needs.
+	for i := range rerun {
+		if len(rerun[i].Needs) == 0 {
+			continue
+		}
+		var activeNeeds, priorNeeds []string
+		for _, dep := range rerun[i].Needs {
+			switch {
+			case rerunSet[dep]:
+				activeNeeds = append(activeNeeds, dep)
+			case completedIDs[dep]:
+				priorNeeds = append(priorNeeds, dep)
+			}
+		}
+		rerun[i].Needs = activeNeeds
+		rerun[i].PriorNeeds = priorNeeds
+	}
+
+	strategy := ""
+	if wasDAG {
+		strategy = "dag"
+	}
+
 	req := RunRequest{
 		Goal:               sess.Goal,
 		WorkerName:         sess.Worker,
 		PlannerName:        sess.Planner,
 		ModeName:           sess.ModeName,
+		Strategy:           strategy,
 		PreSetSubtasks:     rerun,
 		PriorOutcomes:      prior,
 		ResumedFromSession: sessionID,
@@ -132,8 +194,8 @@ func BuildResumeRunRequest(st *store.Store, blobs *store.Blobs, sessionID string
 	return req, info, nil
 }
 
-// readPromptBlob loads a prompt blob's text by ref. Empty ref is not an
-// error here — the caller decides what a missing prompt means.
+// readPromptBlob loads a blob's text by ref. Empty ref is not an error here —
+// the caller decides what a missing blob means.
 func readPromptBlob(blobs *store.Blobs, ref string) (string, error) {
 	if strings.TrimSpace(ref) == "" {
 		return "", errors.New("empty prompt ref")

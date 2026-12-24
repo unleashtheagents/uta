@@ -97,6 +97,8 @@ func (s *Store) CreateSubtask(t Subtask) error {
 }
 
 // UpdateSubtask applies the terminal-state fields after a subtask finishes.
+// When t.MetaJSON is empty, any previously stored meta_json (such as DAG spec
+// metadata recorded at CreateSubtask time) is preserved.
 func (s *Store) UpdateSubtask(t Subtask) error {
 	var started, completed any
 	if t.StartedAt != nil {
@@ -107,10 +109,11 @@ func (s *Store) UpdateSubtask(t Subtask) error {
 	}
 	_, err := s.DB.Exec(
 		`UPDATE subtasks SET provider_session_id = ?, status = ?, started_at = ?, completed_at = ?,
-		 result_text = ?, raw_output_ref = ?, error = ?, error_kind = ?, meta_json = ? WHERE id = ?`,
+		 result_text = ?, raw_output_ref = ?, error = ?, error_kind = ?,
+		 meta_json = CASE WHEN ? = '' THEN meta_json ELSE ? END WHERE id = ?`,
 		nullable(t.ProviderSessionID), t.Status, started, completed,
 		nullable(t.ResultText), nullable(t.RawOutputRef), nullable(t.Error), nullable(t.ErrorKind),
-		nonEmpty(t.MetaJSON, "{}"),
+		t.MetaJSON, t.MetaJSON,
 		t.ID,
 	)
 	return err

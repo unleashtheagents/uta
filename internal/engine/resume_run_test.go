@@ -65,6 +65,62 @@ func seedCrashedRun(t *testing.T, deps Deps) string {
 	return sessionID
 }
 
+func TestBuildResumeRunRequest_PreservesDAGTopologyGatesAndUntruncatedBlobs(t *testing.T) {
+	deps := newTestDeps(t)
+	const sessionID = "crashed-dag-1"
+	if err := deps.Store.CreateSession(store.Session{
+		ID: sessionID, Goal: "ship feature", Worker: "worker",
+		Planner: "worker", Status: "failed", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	longOut := strings.Repeat("A", 12000) // exceeds 8,000-char ResultText truncation
+	resRef, _ := deps.Blobs.Put([]byte(longOut), "txt")
+	p1, _ := deps.Blobs.Put([]byte("step 1"), "txt")
+	p2, _ := deps.Blobs.Put([]byte("step 2"), "txt")
+	p3, _ := deps.Blobs.Put([]byte("step 3"), "txt")
+
+	spec1 := SubtaskSpec{ID: "s1", Title: "design", Prompt: "step 1"}
+	spec2 := SubtaskSpec{ID: "s2", Title: "code", Prompt: "step 2", Needs: []string{"s1"}, Gate: &Gate{Cmd: "go test ./...", RetryProducer: true}}
+	spec3 := SubtaskSpec{ID: "s3", Title: "docs", Prompt: "step 3", Needs: []string{"s2"}}
+
+	now := time.Now()
+	_ = deps.Store.CreateSubtask(store.Subtask{ID: "id1", SessionID: sessionID, Ord: 0, SpecID: "s1", Title: "design", PromptRef: p1, Worker: "worker", Status: "pending", MetaJSON: subtaskSpecMeta(spec1)})
+	_ = deps.Store.UpdateSubtask(store.Subtask{ID: "id1", Status: "completed", StartedAt: &now, CompletedAt: &now, ResultText: Truncate(longOut, 8000), MetaJSON: subtaskFullMeta(spec1, 10, 20, 0, 0, resRef)})
+
+	_ = deps.Store.CreateSubtask(store.Subtask{ID: "id2", SessionID: sessionID, Ord: 1, SpecID: "s2", Title: "code", PromptRef: p2, Worker: "worker", Status: "pending", MetaJSON: subtaskSpecMeta(spec2)})
+	// Simulate crash after marking s2 running (with empty MetaJSON on UpdateSubtask!).
+	_ = deps.Store.UpdateSubtask(store.Subtask{ID: "id2", Status: "running", StartedAt: &now})
+
+	_ = deps.Store.CreateSubtask(store.Subtask{ID: "id3", SessionID: sessionID, Ord: 2, SpecID: "s3", Title: "docs", PromptRef: p3, Worker: "worker", Status: "pending", MetaJSON: subtaskSpecMeta(spec3)})
+
+	req, info, err := BuildResumeRunRequest(deps.Store, deps.Blobs, sessionID)
+	if err != nil {
+		t.Fatalf("BuildResumeRunRequest: %v", err)
+	}
+	if info.Completed != 1 || info.Rerun != 2 {
+		t.Fatalf("info = %+v", info)
+	}
+	if req.Strategy != "dag" {
+		t.Errorf("Strategy = %q, want dag", req.Strategy)
+	}
+	if len(req.PriorOutcomes) != 1 || len(req.PriorOutcomes[0].Result) != 12000 {
+		t.Errorf("expected untruncated 12000-char PriorOutcome from result_ref blob, got len=%d", len(req.PriorOutcomes[0].Result))
+	}
+	// s2 depended on completed s1 -> Needs=[], PriorNeeds=["s1"], Gate preserved!
+	if len(req.PreSetSubtasks[0].Needs) != 0 || len(req.PreSetSubtasks[0].PriorNeeds) != 1 || req.PreSetSubtasks[0].PriorNeeds[0] != "s1" {
+		t.Errorf("s2 needs/priorNeeds wrong: %+v", req.PreSetSubtasks[0])
+	}
+	if req.PreSetSubtasks[0].Gate == nil || req.PreSetSubtasks[0].Gate.Cmd != "go test ./..." {
+		t.Errorf("s2 gate lost after running update: %+v", req.PreSetSubtasks[0].Gate)
+	}
+	// s3 still depends on uncompleted s2 -> Needs=["s2"]!
+	if len(req.PreSetSubtasks[1].Needs) != 1 || req.PreSetSubtasks[1].Needs[0] != "s2" {
+		t.Errorf("s3 needs wrong: %+v", req.PreSetSubtasks[1].Needs)
+	}
+}
+
 func TestBuildResumeRunRequest_SplitsCompletedAndRemainder(t *testing.T) {
 	deps := newTestDeps(t)
 	sessionID := seedCrashedRun(t, deps)

@@ -52,6 +52,7 @@ const (
 	OptRouting              = "ROUTING"                // "0" ignores per-role models
 	OptPricing              = "PRICING"                // "off" disables cost accounting
 	OptTextToolCalls        = "TEXT_TOOL_CALLS"        // "0": never read tool calls out of an answer's text
+	OptPlannerTools         = "PLANNER_TOOLS"          // "1": grant RolePlanner read-only scout tools
 )
 
 // OpenAIConfig describes one OpenAI-compatible chat-completions endpoint

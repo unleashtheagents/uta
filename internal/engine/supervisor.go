@@ -276,6 +276,19 @@ type RunRequest struct {
 	// a pass. Nil switches the guard off.
 	GateGuard *verifyguard.Rules
 
+	// PlannerScout grants RolePlanner read-only repository exploration tools
+	// (read_file, list_dir, search_files, glob) before emitting the DAG plan.
+	PlannerScout bool
+
+	// AvailableSpecialists, when len >= 2, lets the AI Director planner route
+	// individual subtasks across distinct available providers.
+	AvailableSpecialists []WorkerSpecialist
+
+	// ApprovePlan, when non-nil, gives the interactive AI Director Plan Studio
+	// (or Web Control Plane) a two-phase steering checkpoint right after plan
+	// proposal and before worker fan-out. Returning an error aborts the run.
+	ApprovePlan func(ctx context.Context, plan Plan) (Plan, error)
+
 	// isolated marks a copy of the request whose Workdir is a subtask's
 	// private workspace. Set by runInWorkspace, read by callProvider.
 	isolated bool
@@ -627,6 +640,17 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		})
 	}
 
+	// ----- Interactive Director Plan Gate (optional) -----
+	if req.ApprovePlan != nil {
+		approved, aerr := req.ApprovePlan(ctx, plan)
+		if aerr != nil {
+			s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": aerr.Error()})
+			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
+			return RunResult{SessionID: sessionID, Status: "cancelled"}, aerr
+		}
+		plan = approved
+	}
+
 	// ----- Workspace isolation -----
 	// Opened once the plan is known: a run whose subtasks all share the
 	// working directory never touches git.
@@ -760,7 +784,8 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 
 // runPlanner calls the planner and parses its output into a Plan.
 func (s *Supervisor) runPlanner(ctx context.Context, sessionID string, planner provider.AgentProvider, req RunRequest) (Plan, error) {
-	prompt := RenderPlannerPromptForStrategy(req.Goal, req.MaxSubtasks, req.Strategy)
+	repoMap := BuildRepoMap(req.Workdir, 100)
+	prompt := RenderDirectorPlannerPrompt(req.Goal, req.MaxSubtasks, req.Strategy, repoMap, req.AvailableSpecialists)
 	if mem := s.relevantMemoryBlock(sessionID, req.Goal, req.MemoryTopK); mem != "" {
 		prompt = mem + prompt
 	}
@@ -769,14 +794,41 @@ func (s *Supervisor) runPlanner(ctx context.Context, sessionID string, planner p
 	}
 	s.emit(sessionID, "", trajectory.PlanRequested, map[string]any{"planner": planner.Name(), "chars": len(prompt)})
 
+	plannerReq := req
+	if req.PlannerScout {
+		upper := strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(planner.Name()))
+		plannerReq.Env = append(append([]string(nil), req.Env...), "UTA_"+upper+"_PLANNER_TOOLS=1")
+	}
+
 	plannerCtx, cancel := context.WithTimeout(withRole(ctx, provider.RolePlanner), req.SubtaskTimeout)
 	defer cancel()
 
-	result, err := s.callProvider(plannerCtx, sessionID, "", planner, prompt, req)
+	result, err := s.callProvider(plannerCtx, sessionID, "", planner, prompt, plannerReq)
 	if err != nil {
 		return Plan{}, err
 	}
-	return ParsePlan(result.FinalText)
+	plan, err := ParsePlan(result.FinalText)
+	if err != nil {
+		return Plan{}, err
+	}
+	allowedSpecialists := map[string]bool{}
+	for _, sp := range req.AvailableSpecialists {
+		allowedSpecialists[sp.Name] = true
+	}
+	for i := range plan.Subtasks {
+		w := strings.TrimSpace(plan.Subtasks[i].Worker)
+		if w == "" {
+			continue
+		}
+		if len(allowedSpecialists) > 0 && !allowedSpecialists[w] {
+			plan.Subtasks[i].Worker = ""
+			continue
+		}
+		if _, ok := s.deps.Registry.Get(w); !ok {
+			plan.Subtasks[i].Worker = ""
+		}
+	}
+	return plan, nil
 }
 
 // runSubtask runs one subtask and returns its SubtaskOutcome. It records all
@@ -855,9 +907,18 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 		}
 	}
 
+	resultRef := ""
+	if result.FinalText != "" && s.deps.Blobs != nil {
+		if ref, perr := s.deps.Blobs.Put([]byte(result.FinalText), "txt"); perr == nil {
+			resultRef = ref
+		}
+	}
 	completed := map[string]any{
 		"spec_id": spec.ID, "chars": len(result.FinalText), "provider_session_id": result.SessionID,
 		"tokens_in": result.TokensIn, "tokens_out": result.TokensOut, "usd_cents": result.ApproxUSDCents,
+	}
+	if resultRef != "" {
+		completed["result_ref"] = resultRef
 	}
 	if result.Sandbox != "" {
 		// How the provider's CLI ran, for the record (docs/sandbox.md).
@@ -872,7 +933,7 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 		CompletedAt:       &completedAt,
 		ResultText:        Truncate(result.FinalText, 8000),
 		RawOutputRef:      rawRef,
-		MetaJSON:          subtaskUsageMeta(result.TokensIn, result.TokensOut, result.ApproxUSDCents),
+		MetaJSON:          subtaskFullMeta(spec, result.TokensIn, result.TokensOut, result.ApproxUSDCents, result.ExactUSD, resultRef),
 	}))
 	return SubtaskOutcome{
 		ID:     spec.ID,
@@ -880,6 +941,67 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 		Worker: workerName,
 		Result: result.FinalText,
 	}
+}
+
+func subtaskSpecMeta(spec SubtaskSpec) string {
+	meta := map[string]any{}
+	if len(spec.Needs) > 0 {
+		meta["needs"] = spec.Needs
+	}
+	if len(spec.FilesTouched) > 0 {
+		meta["files_touched"] = spec.FilesTouched
+	}
+	if spec.Gate != nil {
+		meta["gate"] = spec.Gate
+	}
+	if spec.Isolation != "" {
+		meta["isolation"] = spec.Isolation
+	}
+	if spec.Timeout > 0 {
+		meta["timeout_ns"] = int64(spec.Timeout)
+	}
+	if len(meta) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func subtaskFullMeta(spec SubtaskSpec, tokensIn, tokensOut, usdCents int64, exactUSD float64, resultRef string) string {
+	meta := map[string]any{
+		"tokens_in":  tokensIn,
+		"tokens_out": tokensOut,
+		"usd_cents":  usdCents,
+	}
+	if exactUSD > 0 {
+		meta["usd"] = exactUSD
+	}
+	if resultRef != "" {
+		meta["result_ref"] = resultRef
+	}
+	if len(spec.Needs) > 0 {
+		meta["needs"] = spec.Needs
+	}
+	if len(spec.FilesTouched) > 0 {
+		meta["files_touched"] = spec.FilesTouched
+	}
+	if spec.Gate != nil {
+		meta["gate"] = spec.Gate
+	}
+	if spec.Isolation != "" {
+		meta["isolation"] = spec.Isolation
+	}
+	if spec.Timeout > 0 {
+		meta["timeout_ns"] = int64(spec.Timeout)
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }
 
 // subtaskUsageMeta encodes per-call usage into the subtask meta_json so
@@ -1440,6 +1562,7 @@ func (s *Supervisor) runRace(ctx context.Context, sessionID string, plan Plan, r
 			PromptRef: promptRef,
 			Worker:    subtaskWorkerName,
 			Status:    "pending",
+			MetaJSON:  subtaskSpecMeta(spec),
 		}); err != nil {
 			outcomes[i] = SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: subtaskWorkerName, Result: "subtask create failed: " + err.Error(), Failed: true}
 			anyFailed = true
@@ -1536,6 +1659,7 @@ func (s *Supervisor) runFanout(ctx context.Context, sessionID string, plan Plan,
 			PromptRef: promptRef,
 			Worker:    subtaskWorkerName,
 			Status:    "pending",
+			MetaJSON:  subtaskSpecMeta(spec),
 		}); err != nil {
 			outcomes[i] = SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: subtaskWorkerName, Result: "subtask create failed: " + err.Error(), Failed: true}
 			continue
