@@ -125,6 +125,7 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 	if err := validateDAG(plan); err != nil {
 		return nil, true, true, fmt.Errorf("invalid DAG: %w", err)
 	}
+	defer s.clearLiveSteerSession(sessionID)
 
 	plan.Subtasks = append([]SubtaskSpec(nil), plan.Subtasks...)
 	n := len(plan.Subtasks)
@@ -176,6 +177,10 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 	if req.MaxParallel > 0 {
 		sem = make(chan struct{}, req.MaxParallel)
 	}
+
+	var liveSteerNotes []string
+	wavesCompleted := 0
+	pausedByOperator := false
 
 	for {
 		// Find all runnable in this wave; mark skips for tasks with failed deps.
@@ -232,6 +237,44 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 			return outcomes, true, false, fmt.Errorf("DAG execution stuck: no runnable subtasks remain")
 		}
 
+		if wavesCompleted > 0 {
+			moreNotes, morePause := s.drainLiveSteer(sessionID)
+			if len(moreNotes) > 0 {
+				liveSteerNotes = append(liveSteerNotes, moreNotes...)
+			}
+			if pausedByOperator || morePause {
+				pauseMsg := fmt.Sprintf("paused after wave by operator — resume with: uta run --resume-session %s", sessionID)
+				now := time.Now()
+				for i, spec := range plan.Subtasks {
+					if completed[spec.ID] || failed[spec.ID] || skipped[spec.ID] {
+						continue
+					}
+					skipped[spec.ID] = true
+					outcomes[i] = SubtaskOutcome{
+						ID: spec.ID, Title: spec.Title, Worker: workers[i], Skipped: true,
+						Result: "cancelled: " + pauseMsg,
+					}
+					s.emit(sessionID, dbIDs[i], trajectory.SubtaskSkipped, map[string]any{
+						"spec_id": spec.ID, "reason": "operator_pause",
+					})
+					s.dbErr(sessionID, dbIDs[i], "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+						ID: dbIDs[i], Status: "cancelled", CompletedAt: &now,
+						Error: pauseMsg, ErrorKind: "cancelled",
+					}))
+				}
+				s.emit(sessionID, "", trajectory.SubtaskStdout, map[string]any{
+					"type": "operator_pause", "message": pauseMsg,
+				})
+				return outcomes, anyFailed, false, fmt.Errorf("%s: %w", pauseMsg, context.Canceled)
+			}
+		} else {
+			if preNotes, _ := s.drainLiveSteer(sessionID); len(preNotes) > 0 {
+				liveSteerNotes = append(liveSteerNotes, preNotes...)
+			}
+		}
+
+		waveSteerCtx := formatLiveSteerContext(liveSteerNotes)
+
 		// Execute the wave concurrently.
 		var wg sync.WaitGroup
 		var mu sync.Mutex
@@ -274,7 +317,7 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 				snap = append(snap, outcomes...)
 				mu.Unlock()
 				allNeeds := append(append([]string(nil), plan.Subtasks[i].PriorNeeds...), plan.Subtasks[i].Needs...)
-				upstreamSummary := buildUpstreamOutcomeSummary(snap, allNeeds)
+				upstreamSummary := buildUpstreamOutcomeSummary(snap, allNeeds) + waveSteerCtx
 				outcome := s.runDAGSubtask(ctx, sessionID, dbIDs[i], plan.Subtasks[i], provs[i], workers[i], req, upstreamSummary)
 				mu.Lock()
 				outcomes[i] = outcome
@@ -288,6 +331,7 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 			}()
 		}
 		wg.Wait()
+		wavesCompleted++
 
 		// Mid-wave dynamic DAG replanning: inspect completed subtasks in this
 		// wave for explicit `UTA_REPLAN:` directives before compaction so
@@ -431,10 +475,18 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 			}
 		}
 
+		drainedNotes, pauseAfterWave := s.drainLiveSteer(sessionID)
+		if len(drainedNotes) > 0 {
+			liveSteerNotes = append(liveSteerNotes, drainedNotes...)
+		}
+		if pauseAfterWave {
+			pausedByOperator = true
+		}
+
 		// Inter-wave compaction: when CompactOutputsOver is set and downstream
 		// waves remain, distill oversized wave results now so downstream
 		// workers receive crisp findings instead of raw transcripts.
-		if req.CompactOutputsOver > 0 {
+		if req.CompactOutputsOver > 0 && !pausedByOperator {
 			hasDownstream := false
 			for _, spec := range plan.Subtasks {
 				if !completed[spec.ID] && !failed[spec.ID] && !skipped[spec.ID] {
@@ -476,6 +528,14 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 			}
 			return outcomes, anyFailed, true, nil
 		}
+	}
+
+	if len(liveSteerNotes) > 0 && !req.SkipSynthesis {
+		outcomes = append(outcomes, SubtaskOutcome{
+			ID:     "operator-steer",
+			Title:  "Live Operator Steering",
+			Result: formatLiveSteerContext(liveSteerNotes),
+		})
 	}
 
 	return outcomes, anyFailed, false, nil

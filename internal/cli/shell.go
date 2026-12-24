@@ -92,6 +92,9 @@ type shellBackend interface {
 	Direct() bool
 	SetDirect(on bool)
 	ExecFanout(ctx context.Context, goal string) error
+	// Steer posts a live mid-flight steering note (or pause-after-wave signal)
+	// to the active/most-recent session via the SQLite Whiteboard.
+	Steer(w io.Writer, note string, pause bool) error
 }
 
 func newShellCmd() *cobra.Command {
@@ -492,6 +495,21 @@ func handleShellCommand(ctx context.Context, line string, b shellBackend, out, e
 		if err := b.ExecFanout(ctx, strings.Join(args, " ")); err != nil {
 			fmt.Fprintln(errw, "turn failed:", err)
 		}
+	case "steer":
+		rawArg := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), fields[0]))
+		if rawArg == "" {
+			fmt.Fprintln(errw, "usage: /steer <note> | /steer pause")
+			return
+		}
+		if strings.EqualFold(rawArg, "pause") {
+			if err := b.Steer(out, "", true); err != nil {
+				fmt.Fprintln(errw, "steer:", err)
+			}
+			return
+		}
+		if err := b.Steer(out, rawArg, false); err != nil {
+			fmt.Fprintln(errw, "steer:", err)
+		}
 	case "diff":
 		if err := b.Diff(out); err != nil {
 			fmt.Fprintln(errw, "diff:", err)
@@ -634,6 +652,7 @@ agent control
                       (ultra | super | lightning | vl | route <goal>)
   /plan [on|off|goal] toggle interactive Director Plan Studio (or preview routing for <goal>)
   /studio [on|off]    toggle interactive Director Plan Studio before fan-out runs
+  /steer <note|pause> send live mid-flight guidance (or pause after current wave) to active session
   /skills             list discovered workspace rules (AGENTS.md, CLAUDE.md) & skills
   /tools [t,...|none] show or set tools pre-approved for every turn
   /mode [name|none]   show, switch, or clear the active mission profile
@@ -895,6 +914,53 @@ type planStudioBackend interface {
 func (s *utaShell) PlanStudio() bool      { return s.planStudio }
 func (s *utaShell) SetPlanStudio(on bool) { s.planStudio = on }
 
+func (s *utaShell) resolveSteerSessionID() (string, error) {
+	if s.app == nil || s.app.Store == nil {
+		return "", errors.New("session store is not configured")
+	}
+	if strings.TrimSpace(s.sessionID) != "" {
+		return s.app.Store.ResolveSessionID(strings.TrimSpace(s.sessionID))
+	}
+	if running, err := s.app.Store.ListSessions(1, 0, "running"); err == nil && len(running) > 0 {
+		return running[0].ID, nil
+	}
+	if strings.TrimSpace(s.lastSession) != "" {
+		return s.app.Store.ResolveSessionID(strings.TrimSpace(s.lastSession))
+	}
+	if idx, err := state.Load(s.app.StateDir); err == nil && idx != nil {
+		if t := idx.Active(); t != nil && strings.TrimSpace(t.ActiveSessionID) != "" {
+			if resolved, rerr := s.app.Store.ResolveSessionID(strings.TrimSpace(t.ActiveSessionID)); rerr == nil {
+				return resolved, nil
+			}
+		}
+	}
+	if recent, err := s.app.Store.ListSessions(1, 0, ""); err == nil && len(recent) > 0 {
+		return recent[0].ID, nil
+	}
+	return "", errors.New("no active or recent session found to steer")
+}
+
+func (s *utaShell) Steer(w io.Writer, note string, pause bool) error {
+	targetID, err := s.resolveSteerSessionID()
+	if err != nil {
+		return err
+	}
+	wb := whiteboard.New(s.app.Store.DB)
+	if pause {
+		if err := engine.RequestPauseAfterWave(wb, targetID); err != nil {
+			return err
+		}
+		fmt.Fprintf(w, "steer [%s]: pause requested after current wave (resume with: uta run --resume-session %s).\n",
+			shortID(targetID), shortID(targetID))
+		return nil
+	}
+	if err := engine.PostLiveSteerNote(wb, targetID, note); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "steer [%s]: queued live guidance for upcoming waves & synthesis.\n", shortID(targetID))
+	return nil
+}
+
 // shouldAutoDirect routes short conversational queries directly to the active
 // worker instead of paying a 3-call planner+worker+synthesizer round-trip,
 // while leaving multi-step engineering goals on the full AI Director path.
@@ -974,6 +1040,21 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 	bus := trajectory.NewBus()
 	rdr := NewRenderer(s.errw, s.noColor)
 	rdr.ShowGoal(shown, worker)
+
+	autoDirect := s.sessionID == "" && !s.direct && !s.forceFanout && !s.planStudio && len(attached) == 0 && shouldAutoDirect(shown)
+	if s.sessionID == "" {
+		switch {
+		case s.direct:
+			fmt.Fprintln(s.errw, rdr.dim("  [uta] route: direct turn (/direct on — use /fanout <goal> to orchestrate)"))
+		case autoDirect:
+			fmt.Fprintln(s.errw, rdr.dim("  [uta] route: direct turn (auto — use /fanout <goal> to orchestrate)"))
+		case s.forceFanout:
+			fmt.Fprintln(s.errw, rdr.dim("  [uta] route: director dag (/fanout override)"))
+		default:
+			fmt.Fprintln(s.errw, rdr.dim("  [uta] route: director dag (use /direct on for single-worker chat)"))
+		}
+	}
+
 	renderDone := rdr.Subscribe(bus)
 
 	recorder := trajectory.NewRecorder(s.app.Store)
@@ -1023,7 +1104,6 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 			HITL:            gate,
 			ToolGate:        toolGate,
 		}
-		autoDirect := !s.direct && !s.forceFanout && !s.planStudio && len(attached) == 0 && shouldAutoDirect(shown)
 		if s.direct || autoDirect {
 			applyDirectMode(&req)
 		} else {

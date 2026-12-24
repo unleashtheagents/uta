@@ -4,10 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/unleashtheagents/uta/internal/engine"
 	"io"
+	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/unleashtheagents/uta/internal/engine"
+	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/store"
+	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
 // fakeShellBackend records every dispatch so tests can assert routing
@@ -21,19 +27,21 @@ type fakeShellBackend struct {
 	workerErr error       // returned from SetWorker
 	modelErr  error       // returned from SetModel
 
-	worker   string
-	session  string
-	mode     string
-	model    string
-	tools    []string
-	workdir  string
-	newCalls int
-	missions []string        // RunMissionFile calls as "run:path" / "check:path"
-	agents   map[string]bool // HasAgent answers; nil means every name is an agent
+	worker     string
+	session    string
+	mode       string
+	model      string
+	tools      []string
+	workdir    string
+	newCalls   int
+	missions   []string        // RunMissionFile calls as "run:path" / "check:path"
+	agents     map[string]bool // HasAgent answers; nil means every name is an agent
 	direct     bool
 	planStudio bool
 	fanouts    []string
-	images   []string // Vision calls as "path|prompt"
+	images     []string // Vision calls as "path|prompt"
+	steers     []string // Steer calls as "note:<text>" or "pause"
+	steerErr   error
 }
 
 func (f *fakeShellBackend) Direct() bool          { return f.direct }
@@ -43,6 +51,19 @@ func (f *fakeShellBackend) SetPlanStudio(on bool) { f.planStudio = on }
 func (f *fakeShellBackend) ExecFanout(_ context.Context, goal string) error {
 	f.fanouts = append(f.fanouts, goal)
 	return f.turnErr
+}
+func (f *fakeShellBackend) Steer(w io.Writer, note string, pause bool) error {
+	if f.steerErr != nil {
+		return f.steerErr
+	}
+	if pause {
+		f.steers = append(f.steers, "pause")
+		fmt.Fprintln(w, "steer pause ok")
+		return nil
+	}
+	f.steers = append(f.steers, "note:"+note)
+	fmt.Fprintln(w, "steer note ok")
+	return nil
 }
 
 func (f *fakeShellBackend) HasAgent(name string) bool {
@@ -374,7 +395,7 @@ func TestDispatch_UnknownCommandHintsHelp(t *testing.T) {
 func TestDispatch_HelpMentionsEveryCommand(t *testing.T) {
 	f := &fakeShellBackend{}
 	out, _, _ := dispatch(t, f, "/help")
-	for _, want := range []string{"@<agent>", "/new", "/use", "/sessions", "/agents", "/worker", "/model", "/tools", "/mode", "/status", "/cd", "/exit", "!<command>"} {
+	for _, want := range []string{"@<agent>", "/new", "/use", "/sessions", "/agents", "/worker", "/model", "/tools", "/mode", "/steer", "/status", "/cd", "/exit", "!<command>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help is missing %q", want)
 		}
@@ -596,5 +617,123 @@ func TestDispatch_PlanStudioToggleAndShouldAutoDirect(t *testing.T) {
 	}
 	if shouldAutoDirect("audit all packages under internal/ and implement regression tests") {
 		t.Error("multi-package engineering goal must stay on Director DAG path")
+	}
+}
+
+func TestDispatch_SteerCommandAndWhiteboardPersistence(t *testing.T) {
+	f := &fakeShellBackend{}
+	_, errw, _ := dispatch(t, f, "/steer")
+	if !strings.Contains(errw, "usage: /steer") {
+		t.Fatalf("expected /steer usage error, got %q", errw)
+	}
+	out, errw, _ := dispatch(t, f, "/steer prefer table-driven unit tests")
+	if errw != "" || !strings.Contains(out, "steer note ok") {
+		t.Fatalf("/steer note failed: out=%q errw=%q", out, errw)
+	}
+	out, errw, _ = dispatch(t, f, "/steer pause")
+	if errw != "" || !strings.Contains(out, "steer pause ok") {
+		t.Fatalf("/steer pause failed: out=%q errw=%q", out, errw)
+	}
+	if len(f.steers) != 2 || f.steers[0] != "note:prefer table-driven unit tests" || f.steers[1] != "pause" {
+		t.Fatalf("steers = %v", f.steers)
+	}
+
+	// Verify production utaShell.Steer writes notes and pause signals against
+	// the active/most-recent session in app.Store.DB via whiteboard.New.
+	tmp := t.TempDir()
+	st, err := store.Open(tmp + "/shell_steer.db")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	const activeSessID = "abcdef12-3333-4444-5555-666666666666"
+	if err := st.CreateSession(store.Session{
+		ID:        activeSessID,
+		Goal:      "active dag run",
+		Worker:    "stub",
+		Status:    "running",
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	sh := &utaShell{
+		app:    &App{StateDir: tmp, Store: st},
+		models: map[string]string{},
+	}
+	var sb strings.Builder
+	if err := sh.Steer(&sb, "focus on race safety", false); err != nil {
+		t.Fatalf("utaShell.Steer note: %v", err)
+	}
+	if err := sh.Steer(&sb, "", true); err != nil {
+		t.Fatalf("utaShell.Steer pause: %v", err)
+	}
+
+	wb := whiteboard.New(st.DB)
+	noteEntry, ok, err := wb.Get(engine.LiveSteerNotesKey(activeSessID))
+	if err != nil || !ok || !strings.Contains(noteEntry.ValueJSON, "focus on race safety") {
+		t.Fatalf("whiteboard note entry = (%+v, ok=%v, err=%v)", noteEntry, ok, err)
+	}
+	pauseEntry, ok, err := wb.Get(engine.LiveSteerPauseKey(activeSessID))
+	if err != nil || !ok || !strings.Contains(pauseEntry.ValueJSON, `"pause_after_wave":true`) {
+		t.Fatalf("whiteboard pause entry = (%+v, ok=%v, err=%v)", pauseEntry, ok, err)
+	}
+}
+
+func TestUtaShell_ExecTurnRoutingIndicator(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(tmp + "/shell_route.db")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := os.MkdirAll(tmp+"/blobs", 0o755); err != nil {
+		t.Fatalf("mkdir blobs: %v", err)
+	}
+	blobs := store.NewBlobs(tmp + "/blobs")
+	reg := provider.NewRegistry()
+	reg.Register(&stubForkProvider{name: "stub"}, false)
+
+	app := &App{
+		StateDir:    tmp,
+		GlobalHome:  tmp,
+		ProjectRoot: tmp,
+		Store:       st,
+		Blobs:       blobs,
+		Registry:    reg,
+	}
+
+	// 1. Short conversational prompt triggers auto-direct indicator.
+	var outBuf, errBuf strings.Builder
+	sh := &utaShell{
+		app:            app,
+		out:            &outBuf,
+		errw:           &errBuf,
+		stdin:          strings.NewReader(""),
+		noColor:        true,
+		worker:         "stub",
+		workdir:        tmp,
+		models:         map[string]string{},
+		maxParallel:    2,
+		maxSubtasks:    4,
+		subtaskTimeout: 10 * time.Second,
+		runTimeout:     30 * time.Second,
+	}
+	if err := sh.ExecTurn(context.Background(), "what version of go is this?"); err != nil {
+		t.Fatalf("ExecTurn auto-direct: %v", err)
+	}
+	if !strings.Contains(errBuf.String(), "[uta] route: direct turn") {
+		t.Errorf("expected '[uta] route: direct turn' in stderr, got:\n%s", errBuf.String())
+	}
+
+	// 2. Fresh conversation with multi-step engineering goal triggers director dag indicator.
+	sh.NewConversation()
+	errBuf.Reset()
+	if err := sh.ExecTurn(context.Background(), "audit all packages under internal/ and implement regression tests"); err != nil {
+		t.Fatalf("ExecTurn director dag: %v", err)
+	}
+	if !strings.Contains(errBuf.String(), "[uta] route: director dag") {
+		t.Errorf("expected '[uta] route: director dag' in stderr, got:\n%s", errBuf.String())
 	}
 }

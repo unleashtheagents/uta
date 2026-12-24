@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
+	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
 func pickFreePort(t *testing.T) int {
@@ -149,6 +151,11 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 	if !strings.Contains(htmlStr, "⑂ Fork from here") || !strings.Contains(htmlStr, "forkFromNode(") {
 		t.Errorf("HTML body missing DAG node fork controls")
+	}
+	for _, steerUI := range []string{"Live Director Steer", `id="steer-note"`, "Send Guidance", "Pause Next Wave", "sendLiveSteer("} {
+		if !strings.Contains(htmlStr, steerUI) {
+			t.Errorf("HTML body missing Live Director Steer UI element %q", steerUI)
+		}
 	}
 
 	// 2. Test API Dash Endpoint (summary + panes)
@@ -374,6 +381,88 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	_ = fork503Resp.Body.Close()
 	if fork503Resp.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("fork with 0 providers status = %d, want 503", fork503Resp.StatusCode)
+	}
+
+	// 13. Test POST /api/sessions/steer (note + pause persistence in whiteboard, SSE broadcast, CSRF 403, 404 unknown)
+	steerSSEtransformCtx, steerSSECancel := context.WithTimeout(ctx, 2*time.Second)
+	defer steerSSECancel()
+	steerSSEReq, _ := http.NewRequestWithContext(steerSSEtransformCtx, http.MethodGet, baseURL+"/api/events/stream", nil)
+	steerSSEResp, err := http.DefaultClient.Do(steerSSEReq)
+	if err != nil {
+		t.Fatalf("GET /api/events/stream for steer: %v", err)
+	}
+	defer steerSSEResp.Body.Close()
+
+	steerResp, err := http.Post(
+		baseURL+"/api/sessions/steer",
+		"application/json",
+		strings.NewReader(`{"session_id":"12345678","note":"prefer table-driven tests and Redis","pause_after_wave":true}`),
+	)
+	if err != nil {
+		t.Fatalf("POST /api/sessions/steer: %v", err)
+	}
+	defer steerResp.Body.Close()
+	if steerResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(steerResp.Body)
+		t.Fatalf("POST /api/sessions/steer status = %d, want 200: %s", steerResp.StatusCode, string(b))
+	}
+	var steerOut struct {
+		OK        bool   `json:"ok"`
+		SessionID string `json:"session_id"`
+	}
+	if err := json.NewDecoder(steerResp.Body).Decode(&steerOut); err != nil {
+		t.Fatalf("decode steer response: %v", err)
+	}
+	if !steerOut.OK || steerOut.SessionID != seededSessionID {
+		t.Errorf("steer response = %+v, want ok=true session_id=%s", steerOut, seededSessionID)
+	}
+
+	wb := whiteboard.New(st.DB)
+	noteEntry, ok, err := wb.Get(engine.LiveSteerNotesKey(seededSessionID))
+	if err != nil || !ok || !strings.Contains(noteEntry.ValueJSON, "prefer table-driven tests and Redis") {
+		t.Errorf("whiteboard steer note not persisted: entry=%+v ok=%v err=%v", noteEntry, ok, err)
+	}
+	pauseEntry, ok, err := wb.Get(engine.LiveSteerPauseKey(seededSessionID))
+	if err != nil || !ok || !strings.Contains(pauseEntry.ValueJSON, `"pause_after_wave":true`) {
+		t.Errorf("whiteboard steer pause not persisted: entry=%+v ok=%v err=%v", pauseEntry, ok, err)
+	}
+
+	sseChunk := make([]byte, 1024)
+	sawSteerSSE := false
+	for attempt := 0; attempt < 4; attempt++ {
+		nr, _ := steerSSEResp.Body.Read(sseChunk)
+		if strings.Contains(string(sseChunk[:nr]), "operator_steer") {
+			sawSteerSSE = true
+			break
+		}
+	}
+	if !sawSteerSSE {
+		t.Errorf("expected live SSE operator_steer broadcast after POST /api/sessions/steer")
+	}
+
+	steerCSRFReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/sessions/steer",
+		strings.NewReader(`{"session_id":"12345678","note":"hijack"}`))
+	steerCSRFReq.Header.Set("Origin", "https://evil.example.com")
+	steerCSRFResp, err := http.DefaultClient.Do(steerCSRFReq)
+	if err != nil {
+		t.Fatalf("POST /api/sessions/steer csrf: %v", err)
+	}
+	_ = steerCSRFResp.Body.Close()
+	if steerCSRFResp.StatusCode != http.StatusForbidden {
+		t.Errorf("steer csrf status = %d, want 403", steerCSRFResp.StatusCode)
+	}
+
+	steer404Resp, err := http.Post(
+		baseURL+"/api/sessions/steer",
+		"application/json",
+		strings.NewReader(`{"session_id":"deadbeef9999","note":"missing"}`),
+	)
+	if err != nil {
+		t.Fatalf("POST /api/sessions/steer 404: %v", err)
+	}
+	_ = steer404Resp.Body.Close()
+	if steer404Resp.StatusCode != http.StatusNotFound {
+		t.Errorf("steer unknown session status = %d, want 404", steer404Resp.StatusCode)
 	}
 
 	cancel() // shutdown web server cleanly

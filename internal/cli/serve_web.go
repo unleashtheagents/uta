@@ -169,6 +169,7 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 				"sse_events":          baseURL + "/api/events/stream",
 				"run":                 baseURL + "/api/run",
 				"fork":                baseURL + "/api/sessions/fork",
+				"steer":               baseURL + "/api/sessions/steer",
 			},
 			"skills": skillsList,
 		}
@@ -605,6 +606,71 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 			"rerun_goal":         forkPlan.EffectiveGoal,
 			"worker":             worker,
 		}))
+	})
+
+	mux.HandleFunc("/api/sessions/steer", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isSameOriginLocalRequest(r) {
+			http.Error(w, "cross-origin request denied", http.StatusForbidden)
+			return
+		}
+		var body struct {
+			SessionID      string `json:"session_id"`
+			Note           string `json:"note"`
+			PauseAfterWave bool   `json:"pause_after_wave"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sessionParam := strings.TrimSpace(body.SessionID)
+		if sessionParam == "" {
+			http.Error(w, "session_id is required", http.StatusBadRequest)
+			return
+		}
+		note := strings.TrimSpace(body.Note)
+		if note == "" && !body.PauseAfterWave {
+			http.Error(w, "note or pause_after_wave is required", http.StatusBadRequest)
+			return
+		}
+		resolvedID, err := app.Store.ResolveSessionID(sessionParam)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		wb := whiteboard.New(app.Store.DB)
+		if note != "" {
+			if err := engine.PostLiveSteerNote(wb, resolvedID, note); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		if body.PauseAfterWave {
+			if err := engine.RequestPauseAfterWave(wb, resolvedID); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		steerPayload, _ := json.Marshal(map[string]any{
+			"type":             "operator_steer",
+			"note":             note,
+			"pause_after_wave": body.PauseAfterWave,
+		})
+		hub.broadcast(trajectory.Event{
+			SessionID: resolvedID,
+			Ts:        time.Now(),
+			Kind:      trajectory.SubtaskStdout,
+			Payload:   steerPayload,
+		})
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":         true,
+			"session_id": resolvedID,
+		})
 	})
 
 	mux.HandleFunc("/api/run", func(w http.ResponseWriter, r *http.Request) {
@@ -1369,6 +1435,13 @@ func dashWebHTML(projectName string) string {
       <button class="tab-btn" onclick="closeInspector()">Close ✕</button>
     </div>
     <div id="insp-meta" style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 10px;"></div>
+    <div class="launch-bar" style="margin-bottom: 14px; padding: 10px 12px;">
+      <span style="font-family: var(--font-mono); font-size: 0.78rem; color: var(--mint); font-weight: 600;">Live Director Steer</span>
+      <input id="steer-note" class="launch-input" type="text" placeholder="Inject mid-flight guidance into upcoming DAG waves &amp; synthesis..." />
+      <button class="btn" onclick="sendLiveSteer(false)">Send Guidance</button>
+      <button class="btn btn-danger" onclick="sendLiveSteer(true)">Pause Next Wave</button>
+      <span id="steer-status" style="font-family: var(--font-mono); font-size: 0.76rem; color: var(--text-muted);"></span>
+    </div>
     <div id="insp-dag" class="dag-lanes"></div>
     <div id="insp-answer"></div>
   </div>
@@ -1560,7 +1633,38 @@ func dashWebHTML(projectName string) string {
 
     function closeInspector() {
       activeSessionId = null;
+      const st = document.getElementById('steer-status');
+      if (st) st.innerText = '';
       document.getElementById('session-inspector').classList.remove('visible');
+    }
+
+    async function sendLiveSteer(pauseAfterWave) {
+      if (!activeSessionId) return;
+      const input = document.getElementById('steer-note');
+      const statusEl = document.getElementById('steer-status');
+      const note = input ? (input.value || '').trim() : '';
+      if (!pauseAfterWave && !note) return;
+      try {
+        const res = await fetch('/api/sessions/steer', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            session_id: activeSessionId,
+            note: note,
+            pause_after_wave: !!pauseAfterWave
+          })
+        });
+        if (!res.ok) {
+          if (statusEl) statusEl.innerText = 'Error: ' + (await res.text()).trim();
+          return;
+        }
+        if (input && note) input.value = '';
+        if (statusEl) {
+          statusEl.innerText = pauseAfterWave ? 'Pause queued for next wave boundary' : 'Guidance queued for next wave';
+        }
+      } catch (e) {
+        if (statusEl) statusEl.innerText = 'Steer error: ' + e;
+      }
     }
 
     async function forkFromNode(sessionId, specId) {
@@ -1591,6 +1695,10 @@ func dashWebHTML(projectName string) string {
     }
 
     async function inspectSession(id) {
+      if (activeSessionId !== id) {
+        const st = document.getElementById('steer-status');
+        if (st) st.innerText = '';
+      }
       activeSessionId = id;
       try {
         const res = await fetch('/api/sessions/detail?session=' + encodeURIComponent(id));
