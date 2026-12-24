@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -18,9 +19,15 @@ import (
 // the prompt: the shell clears the line and re-prompts instead of dying.
 var errInterrupted = errors.New("interrupted")
 
+// LineCompleter inspects the current buffer and rune cursor position and
+// returns candidate replacements for the token ending at cursor, along with
+// the rune start offset of that token.
+type LineCompleter func(buf []rune, cur int) (tokStart int, candidates []string)
+
 // lineReader is the shell's input seam. The interactive implementation is
-// a raw-mode line editor with history; the fallback wraps a bufio.Scanner
-// so pipes, scripts, and tests keep byte-identical behavior.
+// a raw-mode line editor with history, tab completion, and bracketed paste;
+// the fallback wraps a bufio.Scanner so pipes, scripts, and tests keep
+// byte-identical behavior.
 type lineReader interface {
 	// ReadLine displays prompt and returns one line without the trailing
 	// newline. io.EOF ends the shell; errInterrupted re-prompts.
@@ -70,13 +77,15 @@ func (s *scannerLineReader) Remember(string) {}
 func (s *scannerLineReader) Close()          {}
 
 // termLineReader is the interactive path: per ReadLine it puts the
-// terminal into raw mode, runs the editor, and restores cooked mode before
-// returning — so everything the turn prints afterwards behaves normally.
+// terminal into raw mode, enables bracketed paste, runs the editor, and
+// restores cooked mode before returning — so everything the turn prints
+// afterwards behaves normally.
 type termLineReader struct {
 	in          *os.File
 	out         *os.File
 	history     []string
 	historyPath string
+	completer   LineCompleter
 }
 
 // maxHistory bounds both the in-memory ring and the persisted file.
@@ -110,13 +119,18 @@ func (r *termLineReader) ReadLine(prompt string) (string, error) {
 		}
 		return sc.Text(), nil
 	}
-	defer term.Restore(int(r.in.Fd()), old)
+	// Enable xterm bracketed paste so multi-line code/stack-trace pastes
+	// arrive inside ESC[200~ ... ESC[201~ instead of submitting mid-paste.
+	fmt.Fprint(r.out, "\x1b[?2004h")
+	defer func() {
+		fmt.Fprint(r.out, "\x1b[?2004l")
+		_ = term.Restore(int(r.in.Fd()), old)
+	}()
 	width := 0
 	if cols, _, werr := term.GetSize(int(r.out.Fd())); werr == nil && cols > 0 {
 		width = cols
 	}
-	line, rerr := editLineWidth(r.in, r.out, prompt, r.history, width)
-	return line, rerr
+	return editLineFull(r.in, r.out, prompt, r.history, width, r.completer)
 }
 
 func (r *termLineReader) Remember(line string) {
@@ -124,6 +138,9 @@ func (r *termLineReader) Remember(line string) {
 	if line == "" {
 		return
 	}
+	// Collapse multi-line pasted entries to single-line history records so
+	// the line-oriented shell_history file stays cleanly reloadable.
+	line = strings.ReplaceAll(line, "\n", " ")
 	if n := len(r.history); n > 0 && r.history[n-1] == line {
 		return // collapse consecutive duplicates
 	}
@@ -147,12 +164,8 @@ func (r *termLineReader) Close() {
 // (which must be in raw mode when w is a real terminal), and returns the
 // finished line. It is deliberately io-only — tests drive it with byte
 // slices and assert results without a TTY.
-//
-// Supported keys: printable runes (UTF-8), Enter, Backspace, Delete,
-// ←/→/Home/End (and Ctrl-B/F/A/E), ↑/↓ history (Ctrl-P/N), Ctrl-K/U/W
-// kills, Ctrl-L clear screen, Ctrl-C interrupt, Ctrl-D EOF on empty line.
 func editLine(r io.Reader, w io.Writer, prompt string, history []string) (string, error) {
-	return editLineWidth(r, w, prompt, history, 0)
+	return editLineFull(r, w, prompt, history, 0, nil)
 }
 
 // editLineWidth is editLine with a known terminal width, so a line longer
@@ -160,6 +173,25 @@ func editLine(r io.Reader, w io.Writer, prompt string, history []string) (string
 // leaving one stale row per keystroke behind. width <= 0 disables wrap
 // handling (tests, unknown terminals).
 func editLineWidth(r io.Reader, w io.Writer, prompt string, history []string, width int) (string, error) {
+	return editLineFull(r, w, prompt, history, width, nil)
+}
+
+// displayRunes renders internal pasted newlines as '↵' (1 column) so row-wrap
+// math stays exact while buf preserves real '\n' characters for the caller.
+func displayRunes(buf []rune) string {
+	var sb strings.Builder
+	sb.Grow(len(buf))
+	for _, r := range buf {
+		if r == '\n' {
+			sb.WriteRune('↵')
+		} else {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+func editLineFull(r io.Reader, w io.Writer, prompt string, history []string, width int, completer LineCompleter) (string, error) {
 	br := bufio.NewReader(r)
 	var buf []rune
 	cur := 0
@@ -169,24 +201,21 @@ func editLineWidth(r io.Reader, w io.Writer, prompt string, history []string, wi
 	curRow := 0 // row (within the wrapped line) the cursor was left on by the last redraw
 
 	redraw := func() {
+		shown := displayRunes(buf)
 		if width <= 0 {
-			fmt.Fprintf(w, "\r%s%s\x1b[K", prompt, string(buf))
+			fmt.Fprintf(w, "\r%s%s\x1b[K", prompt, shown)
 			if back := len(buf) - cur; back > 0 {
 				fmt.Fprintf(w, "\x1b[%dD", back)
 			}
 			return
 		}
-		// Go back to the first row of the line, clear everything below,
-		// and paint prompt+buffer; the terminal wraps for us.
 		if curRow > 0 {
 			fmt.Fprintf(w, "\x1b[%dA", curRow)
 		}
-		fmt.Fprintf(w, "\r\x1b[J%s%s", prompt, string(buf))
+		fmt.Fprintf(w, "\r\x1b[J%s%s", prompt, shown)
 		end := promptLen + len(buf)
 		endRow := end / width
 		if end > 0 && end%width == 0 {
-			// The cursor is parked at the end of the previous row (pending
-			// wrap); force the wrap so row arithmetic stays exact.
 			fmt.Fprint(w, "\r\n")
 		}
 		pos := promptLen + cur
@@ -200,8 +229,6 @@ func editLineWidth(r io.Reader, w io.Writer, prompt string, history []string, wi
 		}
 		curRow = targetRow
 	}
-	// finishLine moves the cursor below the whole wrapped line before the
-	// caller prints the newline that ends editing.
 	finishLine := func() {
 		if width <= 0 {
 			return
@@ -233,6 +260,40 @@ func editLineWidth(r io.Reader, w io.Writer, prompt string, history []string, wi
 			finishLine()
 			fmt.Fprint(w, "\r\n")
 			return string(buf), nil
+		case 0x09: // Tab completion
+			if completer == nil {
+				continue
+			}
+			tokStart, matches := completer(buf, cur)
+			if len(matches) == 0 || tokStart < 0 || tokStart > cur {
+				continue
+			}
+			if len(matches) == 1 {
+				rep := matches[0]
+				if !strings.HasSuffix(rep, "/") {
+					rep += " "
+				}
+				repRunes := []rune(rep)
+				tail := append([]rune{}, buf[cur:]...)
+				buf = append(append(buf[:tokStart], repRunes...), tail...)
+				cur = tokStart + len(repRunes)
+				redraw()
+				continue
+			}
+			lcp := longestCommonPrefix(matches)
+			curTok := string(buf[tokStart:cur])
+			if len([]rune(lcp)) > len([]rune(curTok)) {
+				repRunes := []rune(lcp)
+				tail := append([]rune{}, buf[cur:]...)
+				buf = append(append(buf[:tokStart], repRunes...), tail...)
+				cur = tokStart + len(repRunes)
+				redraw()
+				continue
+			}
+			finishLine()
+			fmt.Fprintf(w, "\r\n  %s\r\n", strings.Join(matches, "  "))
+			curRow = 0
+			redraw()
 		case 0x03: // Ctrl-C
 			finishLine()
 			fmt.Fprint(w, "^C\r\n")
@@ -353,6 +414,27 @@ func editLineWidth(r io.Reader, w io.Writer, prompt string, history []string, wi
 			case 'F': // End
 				cur = len(buf)
 				redraw()
+			case '2': // vt-style 2~ (Insert) or 200~ (Bracketed Paste start)
+				seq := []byte{'2'}
+				for len(seq) < 8 {
+					nb, rerr := br.ReadByte()
+					if rerr != nil {
+						break
+					}
+					seq = append(seq, nb)
+					if nb == '~' {
+						break
+					}
+				}
+				if string(seq) == "200~" {
+					pasted := readBracketedPaste(br)
+					if len(pasted) > 0 {
+						tail := append([]rune{}, buf[cur:]...)
+						buf = append(append(buf[:cur], pasted...), tail...)
+						cur += len(pasted)
+						redraw()
+					}
+				}
 			case '1', '4', '3', '7', '8': // vt-style: 1~ Home, 4~/8~ End, 3~ Delete, 7~ Home
 				tilde, err := br.ReadByte()
 				if err != nil || tilde != '~' {
@@ -396,6 +478,183 @@ func editLineWidth(r io.Reader, w io.Writer, prompt string, history []string, wi
 			redraw()
 		}
 	}
+}
+
+// readBracketedPaste drains bytes until ESC [ 2 0 1 ~ (or EOF), normalizing
+// CRLF / CR line endings to '\n' without prematurely submitting the prompt.
+func readBracketedPaste(br *bufio.Reader) []rune {
+	const endMarker = "\x1b[201~"
+	var raw []byte
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			break
+		}
+		raw = append(raw, b)
+		if len(raw) >= len(endMarker) && string(raw[len(raw)-len(endMarker):]) == endMarker {
+			raw = raw[:len(raw)-len(endMarker)]
+			break
+		}
+	}
+	s := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.TrimRight(s, "\n")
+	var out []rune
+	for _, r := range s {
+		if r == '\n' || r == '\t' || r >= 0x20 {
+			if r == '\t' {
+				out = append(out, ' ', ' ')
+			} else {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
+}
+
+func longestCommonPrefix(items []string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	prefix := []rune(items[0])
+	for _, s := range items[1:] {
+		rs := []rune(s)
+		n := len(prefix)
+		if len(rs) < n {
+			n = len(rs)
+		}
+		i := 0
+		for i < n && prefix[i] == rs[i] {
+			i++
+		}
+		prefix = prefix[:i]
+	}
+	return string(prefix)
+}
+
+var shellSlashCommands = []string{
+	"/agents", "/cd", "/clear", "/compact", "/cost", "/diff", "/direct",
+	"/exit", "/fanout", "/help", "/image", "/mission", "/mode", "/model",
+	"/nebius", "/new", "/orchestrate", "/permissions", "/plan", "/providers",
+	"/quit", "/resume", "/rewind", "/rules", "/see", "/sessions", "/skills",
+	"/status", "/studio", "/tools", "/undo", "/use", "/worker",
+}
+
+// buildShellCompleter creates a LineCompleter for uta shell supporting:
+//   - /command completion at start of line
+//   - /worker <agent> and /mode <profile> argument completion
+//   - @<agent> and @<workspace-file> completion anywhere on the line
+func buildShellCompleter(workdirFn func() string, agentsFn func() []string, modesFn func() []string) LineCompleter {
+	return func(buf []rune, cur int) (int, []string) {
+		if cur < 0 || cur > len(buf) {
+			return 0, nil
+		}
+		tokStart := cur
+		for tokStart > 0 && buf[tokStart-1] != ' ' {
+			tokStart--
+		}
+		token := string(buf[tokStart:cur])
+		before := strings.TrimSpace(string(buf[:tokStart]))
+
+		// 1. Leading slash command completion.
+		if tokStart == 0 && strings.HasPrefix(token, "/") {
+			var matches []string
+			for _, cmd := range shellSlashCommands {
+				if strings.HasPrefix(cmd, token) {
+					matches = append(matches, cmd)
+				}
+			}
+			return tokStart, matches
+		}
+
+		// 2. Argument completion for /worker and /mode.
+		if before == "/worker" && agentsFn != nil {
+			var matches []string
+			for _, a := range agentsFn() {
+				if strings.HasPrefix(a, token) {
+					matches = append(matches, a)
+				}
+			}
+			sort.Strings(matches)
+			return tokStart, matches
+		}
+		if before == "/mode" && modesFn != nil {
+			var matches []string
+			for _, m := range append([]string{"none"}, modesFn()...) {
+				if strings.HasPrefix(m, token) {
+					matches = append(matches, m)
+				}
+			}
+			sort.Strings(matches)
+			return tokStart, matches
+		}
+
+		// 3. @agent and @filepath completion.
+		if strings.HasPrefix(token, "@") {
+			sub := token[1:]
+			seen := map[string]bool{}
+			var matches []string
+			if tokStart == 0 && !strings.Contains(sub, "/") && agentsFn != nil {
+				for _, a := range agentsFn() {
+					if strings.HasPrefix(a, sub) {
+						cand := "@" + a
+						seen[cand] = true
+						matches = append(matches, cand)
+					}
+				}
+			}
+			baseDir := ""
+			if workdirFn != nil {
+				baseDir = workdirFn()
+			}
+			if baseDir == "" {
+				baseDir, _ = os.Getwd()
+			}
+			for _, fc := range completeWorkspacePath(baseDir, sub) {
+				cand := "@" + fc
+				if !seen[cand] {
+					seen[cand] = true
+					matches = append(matches, cand)
+				}
+			}
+			sort.Strings(matches)
+			return tokStart, matches
+		}
+		return tokStart, nil
+	}
+}
+
+func completeWorkspacePath(baseDir, partial string) []string {
+	dirPart := ""
+	prefix := partial
+	if idx := strings.LastIndex(partial, "/"); idx >= 0 {
+		dirPart = partial[:idx+1]
+		prefix = partial[idx+1:]
+	}
+	searchDir := filepath.Join(baseDir, filepath.FromSlash(dirPart))
+	entries, err := os.ReadDir(searchDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") && !strings.HasPrefix(prefix, ".") {
+			continue
+		}
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		cand := dirPart + name
+		if e.IsDir() {
+			cand += "/"
+		}
+		out = append(out, cand)
+		if len(out) >= 32 {
+			break
+		}
+	}
+	return out
 }
 
 // decodeUTF8Head returns the rune for a single-byte encoding, or the total

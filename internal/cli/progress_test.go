@@ -534,3 +534,44 @@ func TestHandle_AssistantTextStreamsWhenSingleSubtask(t *testing.T) {
 		t.Errorf("streaming should resume once one subtask remains:\n%s", buf.String())
 	}
 }
+
+func TestHandle_MultiLaneParallelCalloutsAndSubCentExactUSD(t *testing.T) {
+	r, buf := newTestRenderer(t)
+	emit := func(k trajectory.Kind, subtaskID string, payload any) {
+		var raw json.RawMessage
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			raw = b
+		}
+		r.handle(trajectory.Event{Kind: k, SubtaskID: subtaskID, Ts: time.Now(), Payload: raw})
+	}
+
+	emit(trajectory.GoalReceived, "", nil)
+	emit(trajectory.PlanProposed, "", map[string]any{
+		"subtasks": []map[string]any{
+			{"id": "s1", "title": "Audit auth", "worker": "claude"},
+			{"id": "s2", "title": "Write tests", "worker": "codex", "needs": []string{"s1"}, "gate": map[string]any{"cmd": "go test ./..."}},
+		},
+	})
+	emit(trajectory.SubtaskStarted, "uuid-1", map[string]any{"spec_id": "s1", "title": "Audit auth", "worker": "claude"})
+	emit(trajectory.SubtaskStarted, "uuid-2", map[string]any{"spec_id": "s2", "title": "Write tests", "worker": "codex"})
+	emit(trajectory.SubtaskToolCall, "uuid-2", map[string]any{"tool_name": "run_command", "arguments": `{"command":"go test ./..."}`})
+	emit(trajectory.GatePassed, "uuid-2", map[string]any{"cmd": "go test ./..."})
+	emit(trajectory.SubtaskCompleted, "uuid-1", map[string]any{"spec_id": "s1", "tokens_in": 400, "tokens_out": 100, "exact_usd": 0.0021})
+	emit(trajectory.SubtaskCompleted, "uuid-2", map[string]any{"spec_id": "s2", "tokens_in": 500, "tokens_out": 200, "exact_usd": 0.0021})
+	emit(trajectory.RunCompleted, "", map[string]any{"status": "completed", "subtasks": 2})
+
+	out := buf.String()
+	for _, want := range []string{
+		"[s1] Audit auth (@claude)",
+		"[s2] Write tests (@codex) ← s1 [gate: go test ./...]",
+		"[s2] ⚙ run_command go test ./...",
+		"[s2] gate passed: go test ./...",
+		"[s1] Audit auth (1/2) @claude",
+		"1.2k tokens, ~$0.0042",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("multi-lane output missing %q\nfull output:\n%s", want, out)
+		}
+	}
+}

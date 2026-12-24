@@ -34,3 +34,30 @@ func TestWrapText(t *testing.T) {
 		t.Fatalf("width 0 must be a no-op, got %q", got)
 	}
 }
+
+func TestWrapText_PreservesFencedCodeAndIndentation(t *testing.T) {
+	src := strings.Join([]string{
+		"Intro prose that is moderately long and should wrap cleanly at column thirty.",
+		"```go",
+		"func example() error {",
+		"    if err := someVeryLongFunctionCallThatExceedsThirtyColumns(1, 2, 3); err != nil {",
+		"        return err",
+		"    }",
+		"    return nil",
+		"}",
+		"```",
+		"| Col A | Col B | Very Wide Column Value Exceeding Thirty Columns |",
+		"  - nested bullet item that wraps cleanly while keeping two leading spaces",
+	}, "\n")
+
+	got := wrapText(src, 32)
+	if !strings.Contains(got, "    if err := someVeryLongFunctionCallThatExceedsThirtyColumns(1, 2, 3); err != nil {\n        return err\n    }") {
+		t.Fatalf("fenced code block indentation or long line was corrupted:\n%s", got)
+	}
+	if !strings.Contains(got, "| Col A | Col B | Very Wide Column Value Exceeding Thirty Columns |") {
+		t.Fatalf("markdown table row was corrupted:\n%s", got)
+	}
+	if !strings.Contains(got, "\n  - nested bullet") {
+		t.Fatalf("leading list indentation stripped:\n%s", got)
+	}
+}

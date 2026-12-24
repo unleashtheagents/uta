@@ -70,6 +70,7 @@ func newRunCmd() *cobra.Command {
 		budgetTokens   int64
 		plannerScout   bool
 		heterogeneous  bool
+		planStudio     bool
 		guardFlags     verifyGuardFlags
 		isoFlags       isolationFlags
 	)
@@ -377,6 +378,11 @@ func newRunCmd() *cobra.Command {
 			}
 			toolGate.autoApprove = yes
 			req.ToolGate = toolGate
+			if planStudio && !yes && !direct {
+				req.ApprovePlan = func(ctx context.Context, p engine.Plan) (engine.Plan, error) {
+					return runPlanStudio(ctx, cmd.InOrStdin(), cmd.ErrOrStderr(), workerName, available, p)
+				}
+			}
 			if direct {
 				if len(preSet) > 0 {
 					return errors.New("--direct cannot be combined with a workflow file that defines subtasks")
@@ -566,6 +572,7 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&budgetTokens, "budget-tokens", 0, "hard cumulative input+output token ceiling for this run; 0 = uncapped")
 	cmd.Flags().BoolVar(&plannerScout, "scout", false, "grant the planner read-only repository exploration tools before DAG decomposition")
 	cmd.Flags().BoolVar(&heterogeneous, "heterogeneous", false, "let the AI Director route subtasks across all detected specialist providers")
+	cmd.Flags().BoolVar(&planStudio, "plan", false, "open interactive Director Plan Studio to inspect/edit workers, verify gates, or drop subtasks before execution")
 	cmd.Flags().BoolVar(&direct, "direct", false, "no planner, no synthesis: the goal goes to one worker with tools (resume the session to continue the conversation)")
 	cmd.Flags().BoolVar(&printAnswer, "print", false, "print the final answer to stdout (default if no other --print* is set)")
 	cmd.Flags().BoolVar(&printJSONL, "print-jsonl", false, "stream every trajectory event to stdout as JSONL")

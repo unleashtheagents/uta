@@ -612,6 +612,15 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		if len(req.PreSetSubtasks) == 1 && req.PreSetSubtasks[0].ID == "direct" && req.SkipSynthesis {
 			source = "direct"
 		}
+		if req.ApprovePlan != nil {
+			approved, aerr := req.ApprovePlan(ctx, plan)
+			if aerr != nil {
+				s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": aerr.Error()})
+				s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
+				return RunResult{SessionID: sessionID, Status: "cancelled"}, aerr
+			}
+			plan = approved
+		}
 		s.emit(sessionID, "", trajectory.PlanProposed, map[string]any{
 			"subtasks": plan.Subtasks,
 			"source":   source,
@@ -634,21 +643,19 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 			plan = FallbackPlan(req.Goal)
 			planFell = true
 		}
+		if req.ApprovePlan != nil {
+			approved, aerr := req.ApprovePlan(ctx, plan)
+			if aerr != nil {
+				s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": aerr.Error()})
+				s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
+				return RunResult{SessionID: sessionID, Status: "cancelled"}, aerr
+			}
+			plan = approved
+		}
 		s.emit(sessionID, "", trajectory.PlanProposed, map[string]any{
 			"subtasks":      plan.Subtasks,
 			"used_fallback": planFell,
 		})
-	}
-
-	// ----- Interactive Director Plan Gate (optional) -----
-	if req.ApprovePlan != nil {
-		approved, aerr := req.ApprovePlan(ctx, plan)
-		if aerr != nil {
-			s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": aerr.Error()})
-			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
-			return RunResult{SessionID: sessionID, Status: "cancelled"}, aerr
-		}
-		plan = approved
 	}
 
 	// ----- Workspace isolation -----
@@ -916,6 +923,7 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 	completed := map[string]any{
 		"spec_id": spec.ID, "chars": len(result.FinalText), "provider_session_id": result.SessionID,
 		"tokens_in": result.TokensIn, "tokens_out": result.TokensOut, "usd_cents": result.ApproxUSDCents,
+		"exact_usd": result.ExactUSD,
 	}
 	if resultRef != "" {
 		completed["result_ref"] = resultRef

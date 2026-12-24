@@ -14,8 +14,14 @@ import (
 	"github.com/unleashtheagents/uta/internal/trajectory"
 )
 
+type subtaskLane struct {
+	specID string
+	title  string
+	worker string
+}
+
 // Renderer subscribes to the trajectory bus and writes a friendly,
-// dot-streaming progress log to stderr. Color is enabled iff stderr is a TTY
+// multi-lane progress log to stderr. Color is enabled iff stderr is a TTY
 // and neither --no-color nor NO_COLOR disable it.
 type Renderer struct {
 	w        io.Writer
@@ -33,9 +39,13 @@ type Renderer struct {
 	tokensIn  int64
 	tokensOut int64
 	usdCents  int64
+	exactUSD  float64
 	// running tracks in-flight subtask ids; assistant text streams as
-	// prose only while exactly one is running (dots otherwise).
+	// prose only while exactly one is running (multi-lane milestones otherwise).
 	running map[string]bool
+	// lanes maps runtime subtask UUID -> spec metadata for parallel lane callouts.
+	lanes     map[string]subtaskLane
+	planTotal int
 	// streaming is true while assistant prose is being written inline on a
 	// gutter line; the next dot, tool call or interjection closes it.
 	streaming bool
@@ -239,11 +249,16 @@ func (r *Renderer) streamTextLocked(text string) {
 // usage). Caller must hold r.mu.
 func (r *Renderer) usageSuffix() string {
 	total := r.tokensIn + r.tokensOut
-	if total == 0 && r.usdCents == 0 {
+	if total == 0 && r.usdCents == 0 && r.exactUSD == 0 {
 		return ""
 	}
 	s := fmt.Sprintf(", %s tokens", humanCount(total))
-	if r.usdCents > 0 {
+	switch {
+	case r.exactUSD > 0 && r.exactUSD < 0.01:
+		s += fmt.Sprintf(", ~$%.4f", r.exactUSD)
+	case r.exactUSD > 0:
+		s += fmt.Sprintf(", ~$%.2f", r.exactUSD)
+	case r.usdCents > 0:
 		s += fmt.Sprintf(", ~$%.2f", float64(r.usdCents)/100)
 	}
 	return s
@@ -277,8 +292,16 @@ func (r *Renderer) handle(ev trajectory.Event) {
 
 	case trajectory.PlanProposed:
 		var p struct {
-			Subtasks []map[string]any `json:"subtasks"`
-			Source   string           `json:"source"`
+			Subtasks []struct {
+				ID     string   `json:"id"`
+				Title  string   `json:"title"`
+				Worker string   `json:"worker"`
+				Needs  []string `json:"needs"`
+				Gate   *struct {
+					Cmd string `json:"cmd"`
+				} `json:"gate"`
+			} `json:"subtasks"`
+			Source string `json:"source"`
 		}
 		if err := json.Unmarshal(ev.Payload, &p); err != nil {
 			r.endPhaseLocked("", r.yellow("plan payload unparseable"))
@@ -287,6 +310,7 @@ func (r *Renderer) handle(ev trajectory.Event) {
 			return
 		}
 		n := len(p.Subtasks)
+		r.planTotal = n
 		suffix := fmt.Sprintf("%d subtask", n)
 		if n != 1 {
 			suffix += "s"
@@ -298,6 +322,41 @@ func (r *Renderer) handle(ev trajectory.Event) {
 			suffix = "direct turn"
 		}
 		r.endPhaseLocked(suffix, "")
+		// When multiple named subtasks are planned, render the DAG lane tree
+		// up front so the operator sees every parallel lane, worker, dependency,
+		// and gate before workers launch.
+		if n > 1 {
+			hasTitles := false
+			for _, st := range p.Subtasks {
+				if strings.TrimSpace(st.Title) != "" {
+					hasTitles = true
+					break
+				}
+			}
+			if hasTitles {
+				for i, st := range p.Subtasks {
+					branch := "├─"
+					if i == n-1 {
+						branch = "└─"
+					}
+					id := st.ID
+					if id == "" {
+						id = fmt.Sprintf("s%d", i+1)
+					}
+					line := fmt.Sprintf("    %s [%s] %s", branch, id, truncateRunes(strings.TrimSpace(st.Title), 64))
+					if st.Worker != "" {
+						line += fmt.Sprintf(" (@%s)", st.Worker)
+					}
+					if len(st.Needs) > 0 {
+						line += fmt.Sprintf(" ← %s", strings.Join(st.Needs, ","))
+					}
+					if st.Gate != nil && strings.TrimSpace(st.Gate.Cmd) != "" {
+						line += fmt.Sprintf(" [gate: %s]", truncateRunes(strings.TrimSpace(st.Gate.Cmd), 32))
+					}
+					fmt.Fprintf(r.w, "%s\n", r.dim(line))
+				}
+			}
+		}
 		r.doneSubs = 0
 		r.startPhaseLocked(fmt.Sprintf("Running %s", suffix))
 
@@ -311,6 +370,21 @@ func (r *Renderer) handle(ev trajectory.Event) {
 				r.running = map[string]bool{}
 			}
 			r.running[ev.SubtaskID] = true
+			var p struct {
+				SpecID string `json:"spec_id"`
+				Title  string `json:"title"`
+				Worker string `json:"worker"`
+			}
+			if json.Unmarshal(ev.Payload, &p) == nil && (p.SpecID != "" || p.Title != "") {
+				if r.lanes == nil {
+					r.lanes = map[string]subtaskLane{}
+				}
+				r.lanes[ev.SubtaskID] = subtaskLane{
+					specID: p.SpecID,
+					title:  p.Title,
+					worker: p.Worker,
+				}
+			}
 		}
 		r.dotLocked("")
 
@@ -330,16 +404,25 @@ func (r *Renderer) handle(ev trajectory.Event) {
 		r.dotLocked("")
 
 	case trajectory.SubtaskToolCall:
-		// Single-stream case: name the tool and its argument so the user
-		// sees what the agent is doing, Claude Code style. Parallel runs
-		// keep dots.
-		if r.phase != "" && len(r.running) == 1 && r.running[ev.SubtaskID] {
-			var p struct {
-				Tool      string `json:"tool_name"`
-				Arguments string `json:"arguments"`
-			}
-			if err := json.Unmarshal(ev.Payload, &p); err == nil && p.Tool != "" {
+		if r.phase == "" {
+			return
+		}
+		var p struct {
+			Tool      string `json:"tool_name"`
+			Arguments string `json:"arguments"`
+		}
+		if err := json.Unmarshal(ev.Payload, &p); err == nil && p.Tool != "" {
+			if len(r.running) == 1 && r.running[ev.SubtaskID] {
 				r.toolCallLocked(p.Tool, toolArgSummary(p.Arguments))
+				return
+			}
+			if lane, ok := r.lanes[ev.SubtaskID]; ok && lane.specID != "" {
+				arg := toolArgSummary(p.Arguments)
+				label := fmt.Sprintf("[%s] ⚙ %s", lane.specID, p.Tool)
+				if arg != "" {
+					label += " " + arg
+				}
+				r.interjectLocked(r.dim(label))
 				return
 			}
 		}
@@ -389,23 +472,79 @@ func (r *Renderer) handle(ev trajectory.Event) {
 		}
 		r.dotLocked("")
 
+	case trajectory.GatePassed:
+		var p struct {
+			Cmd string `json:"cmd"`
+		}
+		_ = json.Unmarshal(ev.Payload, &p)
+		prefix := "gate passed"
+		if lane, ok := r.lanes[ev.SubtaskID]; ok && lane.specID != "" {
+			prefix = fmt.Sprintf("[%s] gate passed", lane.specID)
+		}
+		if strings.TrimSpace(p.Cmd) != "" {
+			prefix += ": " + truncateRunes(strings.TrimSpace(p.Cmd), 60)
+		}
+		r.interjectLocked(r.green("✓ ") + r.dim(prefix))
+
+	case trajectory.GateFailed:
+		var p struct {
+			Cmd  string `json:"cmd"`
+			Exit int    `json:"exit"`
+		}
+		_ = json.Unmarshal(ev.Payload, &p)
+		prefix := fmt.Sprintf("gate exited %d", p.Exit)
+		if lane, ok := r.lanes[ev.SubtaskID]; ok && lane.specID != "" {
+			prefix = fmt.Sprintf("[%s] gate exited %d", lane.specID, p.Exit)
+		}
+		if strings.TrimSpace(p.Cmd) != "" {
+			prefix += " (" + truncateRunes(strings.TrimSpace(p.Cmd), 48) + ")"
+		}
+		r.interjectLocked(r.yellow("⚠ " + prefix))
+
 	case trajectory.SubtaskCompleted:
 		r.doneSubs++
+		lane, hasLane := r.lanes[ev.SubtaskID]
 		delete(r.running, ev.SubtaskID)
 		var p struct {
-			TokensIn  int64 `json:"tokens_in"`
-			TokensOut int64 `json:"tokens_out"`
-			USDCents  int64 `json:"usd_cents"`
+			SpecID    string  `json:"spec_id"`
+			TokensIn  int64   `json:"tokens_in"`
+			TokensOut int64   `json:"tokens_out"`
+			USDCents  int64   `json:"usd_cents"`
+			ExactUSD  float64 `json:"exact_usd"`
 		}
 		if err := json.Unmarshal(ev.Payload, &p); err == nil {
 			r.tokensIn += p.TokensIn
 			r.tokensOut += p.TokensOut
 			r.usdCents += p.USDCents
+			r.exactUSD += p.ExactUSD
+		}
+		if r.phase != "" && r.planTotal > 1 && hasLane && lane.title != "" {
+			specID := lane.specID
+			if specID == "" {
+				specID = p.SpecID
+			}
+			label := fmt.Sprintf("[%s] %s (%d/%d)", specID, truncateRunes(lane.title, 54), r.doneSubs, r.planTotal)
+			if lane.worker != "" {
+				label += " @" + lane.worker
+			}
+			r.interjectLocked(r.green("✓ ") + r.dim(label))
 		}
 		r.dotLocked(r.green("•"))
 
 	case trajectory.SubtaskFailed:
+		lane, hasLane := r.lanes[ev.SubtaskID]
 		delete(r.running, ev.SubtaskID)
+		if r.phase != "" && r.planTotal > 1 && hasLane && lane.specID != "" {
+			var p struct {
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			msg := fmt.Sprintf("[%s] failed", lane.specID)
+			if p.Error != "" {
+				msg += ": " + truncateRunes(firstLine(p.Error), 64)
+			}
+			r.interjectLocked(r.red("✗ " + msg))
+		}
 		r.dotLocked(r.red("!"))
 
 	case trajectory.SubtaskSkipped:

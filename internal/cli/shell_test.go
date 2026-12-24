@@ -30,13 +30,16 @@ type fakeShellBackend struct {
 	newCalls int
 	missions []string        // RunMissionFile calls as "run:path" / "check:path"
 	agents   map[string]bool // HasAgent answers; nil means every name is an agent
-	direct   bool
-	fanouts  []string
+	direct     bool
+	planStudio bool
+	fanouts    []string
 	images   []string // Vision calls as "path|prompt"
 }
 
-func (f *fakeShellBackend) Direct() bool      { return f.direct }
-func (f *fakeShellBackend) SetDirect(on bool) { f.direct = on }
+func (f *fakeShellBackend) Direct() bool          { return f.direct }
+func (f *fakeShellBackend) SetDirect(on bool)     { f.direct = on }
+func (f *fakeShellBackend) PlanStudio() bool      { return f.planStudio }
+func (f *fakeShellBackend) SetPlanStudio(on bool) { f.planStudio = on }
 func (f *fakeShellBackend) ExecFanout(_ context.Context, goal string) error {
 	f.fanouts = append(f.fanouts, goal)
 	return f.turnErr
@@ -575,5 +578,23 @@ func TestApplyDirectMode(t *testing.T) {
 	applyDirectMode(&req)
 	if len(req.PreSetSubtasks) != 1 || req.PreSetSubtasks[0].Prompt != req.Goal || !req.SkipSynthesis || req.MaxParallel != 1 {
 		t.Fatalf("req = %+v", req)
+	}
+}
+
+func TestDispatch_PlanStudioToggleAndShouldAutoDirect(t *testing.T) {
+	f := &fakeShellBackend{}
+	out, _, _ := dispatch(t, f, "/plan")
+	if !f.planStudio || !strings.Contains(out, "Director Plan Studio on") {
+		t.Fatalf("/plan toggle failed: planStudio=%v out=%q", f.planStudio, out)
+	}
+	out, _, _ = dispatch(t, f, "/studio off")
+	if f.planStudio || !strings.Contains(out, "Director Plan Studio off") {
+		t.Fatalf("/studio off failed: planStudio=%v out=%q", f.planStudio, out)
+	}
+	if !shouldAutoDirect("hello, what version of go is this?") {
+		t.Error("short conversational question should auto-direct")
+	}
+	if shouldAutoDirect("audit all packages under internal/ and implement regression tests") {
+		t.Error("multi-package engineering goal must stay on Director DAG path")
 	}
 }

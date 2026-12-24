@@ -288,7 +288,7 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 	s.emit(sessionID, subtaskID, trajectory.SubtaskCompleted, map[string]any{
 		"spec_id": spec.ID, "chars": len(lastResult.FinalText), "provider_session_id": lastResult.SessionID,
 		"tokens_in": lastResult.TokensIn, "tokens_out": lastResult.TokensOut, "usd_cents": lastResult.ApproxUSDCents,
-		"result_ref": resultRef,
+		"exact_usd": lastResult.ExactUSD, "result_ref": resultRef,
 	})
 	s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
 		ID: subtaskID, ProviderSessionID: lastResult.SessionID, Status: "completed",

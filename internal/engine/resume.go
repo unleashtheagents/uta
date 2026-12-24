@@ -376,6 +376,7 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 	s.emit(newSession, subtaskID, trajectory.SubtaskCompleted, map[string]any{
 		"chars": len(result.FinalText), "provider_session_id": result.SessionID,
 		"tokens_in": result.TokensIn, "tokens_out": result.TokensOut, "usd_cents": result.ApproxUSDCents,
+		"exact_usd": result.ExactUSD,
 	})
 	s.dbErr(newSession, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
 		ID: subtaskID, ProviderSessionID: result.SessionID, Status: "completed",

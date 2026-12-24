@@ -188,6 +188,20 @@ inspect providers. Lines starting with '!' run locally in the workdir.`,
 				workerName, modeName, strings.Join(available, ", "))
 			rl := newLineReader(cmd.InOrStdin(), cmd.OutOrStdout(),
 				filepath.Join(app.StateDir, "shell_history"))
+			if tr, ok := rl.(*termLineReader); ok {
+				tr.completer = buildShellCompleter(
+					func() string { return sh.effectiveWorkdir() },
+					func() []string { return available },
+					func() []string {
+						all, _ := profile.LoadAll(app.GlobalHome, sh.effectiveWorkdir())
+						names := make([]string, 0, len(all))
+						for _, p := range all {
+							names = append(names, p.Name)
+						}
+						return names
+					},
+				)
+			}
 			setTerminalTitle(cmd.OutOrStdout(), "uta shell")
 			emitWarpAgentEvent(cmd.OutOrStdout(), warpAgentEvent{
 				Event:     "session_start",
@@ -510,9 +524,31 @@ func handleShellCommand(ctx context.Context, line string, b shellBackend, out, e
 		} else {
 			fmt.Fprintln(out, "compacted conversation — next input starts a fresh context window.")
 		}
-	case "plan":
-		if len(args) == 0 {
-			fmt.Fprintln(errw, "usage: /plan <goal>")
+	case "plan", "studio":
+		if name == "studio" || len(args) == 0 || (len(args) == 1 && (args[0] == "on" || args[0] == "off")) {
+			ps, ok := b.(planStudioBackend)
+			if !ok {
+				if len(args) == 0 && name == "plan" {
+					fmt.Fprintln(errw, "usage: /plan [on|off|<goal>]")
+				}
+				return
+			}
+			switch {
+			case len(args) == 0:
+				ps.SetPlanStudio(!ps.PlanStudio())
+			case args[0] == "on":
+				ps.SetPlanStudio(true)
+			case args[0] == "off":
+				ps.SetPlanStudio(false)
+			default:
+				fmt.Fprintf(errw, "usage: /%s [on|off]\n", name)
+				return
+			}
+			if ps.PlanStudio() {
+				fmt.Fprintln(out, "Director Plan Studio on: planned turns pause so you can inspect/edit workers, gates, or subtasks before execution.")
+			} else {
+				fmt.Fprintln(out, "Director Plan Studio off: planned turns execute immediately.")
+			}
 			return
 		}
 		goal := strings.Join(args, " ")
@@ -596,7 +632,8 @@ agent control
                       (bare name for claude/gemini/nebius/agy, VAR=value for others)
   /nebius [tier]      list or switch Nebius Token Factory NVIDIA Nemotron tiers
                       (ultra | super | lightning | vl | route <goal>)
-  /plan <goal>        preview 90/10 Nebius × Nemotron coordinator routing for a goal
+  /plan [on|off|goal] toggle interactive Director Plan Studio (or preview routing for <goal>)
+  /studio [on|off]    toggle interactive Director Plan Studio before fan-out runs
   /skills             list discovered workspace rules (AGENTS.md, CLAUDE.md) & skills
   /tools [t,...|none] show or set tools pre-approved for every turn
   /mode [name|none]   show, switch, or clear the active mission profile
@@ -639,7 +676,9 @@ type utaShell struct {
 
 	// direct skips planner and synthesis: one worker, tools, continuing
 	// conversation.
-	direct bool
+	direct      bool
+	planStudio  bool
+	forceFanout bool
 	// pendingContext is text (/image analyses) prepended to the next goal.
 	pendingContext []string
 	// lastSession is the most recent completed turn, for /diff /rewind /cost.
@@ -848,11 +887,49 @@ func (s *utaShell) LocalExec(ctx context.Context, cmdline string) error {
 func (s *utaShell) Direct() bool      { return s.direct }
 func (s *utaShell) SetDirect(on bool) { s.direct = on }
 
+type planStudioBackend interface {
+	PlanStudio() bool
+	SetPlanStudio(on bool)
+}
+
+func (s *utaShell) PlanStudio() bool      { return s.planStudio }
+func (s *utaShell) SetPlanStudio(on bool) { s.planStudio = on }
+
+// shouldAutoDirect routes short conversational queries directly to the active
+// worker instead of paying a 3-call planner+worker+synthesizer round-trip,
+// while leaving multi-step engineering goals on the full AI Director path.
+func shouldAutoDirect(goal string) bool {
+	g := strings.TrimSpace(goal)
+	if g == "" || strings.Contains(g, "\n") {
+		return false
+	}
+	words := strings.Fields(g)
+	if len(words) > 12 {
+		return false
+	}
+	low := strings.ToLower(g)
+	for _, kw := range []string{
+		"refactor", "implement", "migrate", "audit", "parallel", "fanout",
+		"fan-out", "subtask", "across ", "all ", "every ", "and then",
+		"tests for", "architecture", "workflow", "orchestrate",
+	} {
+		if strings.Contains(low, kw) {
+			return false
+		}
+	}
+	return true
+}
+
 // ExecFanout runs one goal through the full planner even in direct mode.
 func (s *utaShell) ExecFanout(parent context.Context, goal string) error {
 	was := s.direct
+	wasForce := s.forceFanout
 	s.direct = false
-	defer func() { s.direct = was }()
+	s.forceFanout = true
+	defer func() {
+		s.direct = was
+		s.forceFanout = wasForce
+	}()
 	return s.execTurn(parent, s.worker, goal)
 }
 
@@ -946,13 +1023,21 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 			HITL:            gate,
 			ToolGate:        toolGate,
 		}
-		if s.direct {
+		autoDirect := !s.direct && !s.forceFanout && !s.planStudio && len(attached) == 0 && shouldAutoDirect(shown)
+		if s.direct || autoDirect {
 			applyDirectMode(&req)
 		} else {
 			// Orchestrated goals (/fanout) follow $UTA_ISOLATION. A direct
 			// conversation stays in the working directory: its later turns
 			// resume the worker's session there.
 			req.Isolation = envIsolation(s.app)
+			if s.planStudio {
+				detections := s.app.Registry.DetectAll(ctx)
+				avail := availableProviders(s.app.Registry.Names(), detections)
+				req.ApprovePlan = func(ctx context.Context, p engine.Plan) (engine.Plan, error) {
+					return runPlanStudio(ctx, s.stdin, s.errw, worker, avail, p)
+				}
+			}
 		}
 		engine.ApplyProfile(&req, s.mode)
 		req.Env = append(req.Env, modelEnv...)
@@ -1013,7 +1098,7 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 	if result.FinalAnswer != "" {
 		printWrapped(s.out, result.FinalAnswer)
 	}
-	fmt.Fprintf(s.errw, "\n[uta] session %s status=%s%s\n", shortID(result.SessionID), result.Status, usageSummary(result.Subtasks))
+	fmt.Fprintf(s.errw, "\n[uta] session %s status=%s%s\n", shortID(result.SessionID), result.Status, sessionUsageSummary(s.app, result.SessionID, result.Subtasks))
 	for _, line := range modelFooterLines(s.app, result.SessionID) {
 		fmt.Fprintln(s.errw, line)
 	}

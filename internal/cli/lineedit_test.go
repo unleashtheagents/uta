@@ -197,3 +197,63 @@ func TestEditLineWidth_WrappedRedraw(t *testing.T) {
 		t.Fatalf("Enter should end with a newline, got %q", got)
 	}
 }
+
+func TestEditLineFull_BracketedPastePreservesMultilineWithoutSubmitting(t *testing.T) {
+	var out strings.Builder
+	// Paste a 3-line Go error inside ESC[200~ ... ESC[201~, then type " please" and press Enter.
+	keys := "fix:\x1b[200~line1\r\nline2\nline3\r\n\x1b[201~ please\r"
+	line, err := editLineFull(strings.NewReader(keys), &out, "uta> ", nil, 0, nil)
+	if err != nil {
+		t.Fatalf("editLineFull: %v", err)
+	}
+	want := "fix:line1\nline2\nline3 please"
+	if line != want {
+		t.Fatalf("line = %q, want %q", line, want)
+	}
+	if !strings.Contains(out.String(), "line1↵line2↵line3") {
+		t.Errorf("expected visual ↵ marker during redraw, got %q", out.String())
+	}
+}
+
+func TestEditLineFull_TabCompletionSlashAgentAndFile(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "README.md"), []byte("# hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "internal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	comp := buildShellCompleter(
+		func() string { return tmp },
+		func() []string { return []string{"claude", "codex", "gemini"} },
+		func() []string { return []string{"default", "dev", "audit"} },
+	)
+
+	// 1) /st<Tab> -> "/status" or LCP "/st" -> "/stat<Tab>" -> "/status "
+	var out strings.Builder
+	line, err := editLineFull(strings.NewReader("/stat\t\r"), &out, "uta> ", nil, 0, comp)
+	if err != nil || line != "/status " {
+		t.Fatalf("slash completion: line=%q err=%v", line, err)
+	}
+
+	// 2) @ge<Tab>check -> "@gemini check"
+	out.Reset()
+	line, err = editLineFull(strings.NewReader("@ge\tcheck\r"), &out, "uta> ", nil, 0, comp)
+	if err != nil || line != "@gemini check" {
+		t.Fatalf("@agent completion: line=%q err=%v", line, err)
+	}
+
+	// 3) explain @REA<Tab> -> "explain @README.md "
+	out.Reset()
+	line, err = editLineFull(strings.NewReader("explain @REA\t\r"), &out, "uta> ", nil, 0, comp)
+	if err != nil || line != "explain @README.md " {
+		t.Fatalf("@file completion: line=%q err=%v", line, err)
+	}
+
+	// 4) directory completion keeps trailing slash without space: "@int<Tab>" -> "@internal/"
+	out.Reset()
+	line, err = editLineFull(strings.NewReader("@int\t\r"), &out, "uta> ", nil, 0, comp)
+	if err != nil || line != "@internal/" {
+		t.Fatalf("@dir completion: line=%q err=%v", line, err)
+	}
+}

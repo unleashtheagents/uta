@@ -166,6 +166,9 @@ func (g *Gate) runTTY(ctx context.Context, r Request, stdin io.Reader, stderr io
 		fmt.Fprint(stderr, "Approve? [y/N]: ")
 	}
 
+	resuppress := restoreEchoDuring(stdin)
+	defer resuppress()
+
 	type readResult struct {
 		line string
 		err  error
@@ -236,7 +239,7 @@ func (g *Gate) runAsync(ctx context.Context, r Request, stderr io.Writer, action
 	if err != nil {
 		return Decision{Approver: "async", ActionID: actionID}, fmt.Errorf("marshal pending: %w", err)
 	}
-	if err := os.WriteFile(pending, body, 0o644); err != nil {
+	if err := writeFileAtomic(pending, body, 0o644); err != nil {
 		return Decision{Approver: "async", ActionID: actionID}, fmt.Errorf("write pending: %w", err)
 	}
 	// Mirror as a stable pointer for the "first pending" lookup used by
@@ -244,7 +247,7 @@ func (g *Gate) runAsync(ctx context.Context, r Request, stderr io.Writer, action
 	// is the authoritative record, so a pointer write failure is logged
 	// but does not abort the request — the operator can still approve
 	// with --action <id>.
-	if werr := os.WriteFile(filepath.Join(dir, "pending.json"), body, 0o644); werr != nil && stderr != nil {
+	if werr := writeFileAtomic(filepath.Join(dir, "pending.json"), body, 0o644); werr != nil && stderr != nil {
 		fmt.Fprintf(stderr, "[uta:hitl] warning: failed to write pending.json pointer in %s: %v (use --action %s to approve)\n", dir, werr, actionID)
 	}
 	defer func() {
@@ -421,13 +424,27 @@ func WriteApproval(sessionDir, actionID string) error {
 	return WriteApprovalChoice(sessionDir, actionID, "")
 }
 
+// writeFileAtomic writes data to a sibling temp file and renames it into place
+// so async pollers never observe a 0-byte truncated file mid-write.
+func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
+	tmp := fmt.Sprintf("%s.tmp.%s", dst, uuid.NewString())
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 // WriteApprovalChoice drops the .approved marker with an optional chosen
 // option payload (used by `gate choose` via `uta hitl approve --option X`).
 func WriteApprovalChoice(sessionDir, actionID, option string) error {
 	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(ApprovedPath(sessionDir, actionID), []byte(option), 0o644)
+	return writeFileAtomic(ApprovedPath(sessionDir, actionID), []byte(option), 0o644)
 }
 
 // WriteDenial drops the .denied marker with an optional reason. Empty
@@ -436,7 +453,7 @@ func WriteDenial(sessionDir, actionID, reason string) error {
 	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(DeniedPath(sessionDir, actionID), []byte(reason), 0o644)
+	return writeFileAtomic(DeniedPath(sessionDir, actionID), []byte(reason), 0o644)
 }
 
 // isTerminal reports whether r is a *os.File pointing at a TTY.
