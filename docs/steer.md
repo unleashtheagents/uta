@@ -43,7 +43,7 @@ uta mission run examples/hello.steer --dry-run   # render execution plan without
 uta mission run examples/hello.steer        # execute under ToolGate, Sentinel & linear budget
 uta mission test examples/nebius-nemotron.steer --script examples/nebius-nemotron.journal.yaml
 uta mission fmt examples/hello.steer        # canonical formatting (--write rewrites in place)
-uta mission lsp                             # stdio Language Server Protocol for *.steer editors
+uta mission lsp                             # stdio LSP: live diagnostics, formatting & SQLite p50/p95 cost hovers
 ```
 
 Inside `uta shell`, `/mission [check|run] <file.steer>` runs or validates a
@@ -170,5 +170,13 @@ expr       := "string" | name | call(expr,*)      // includes builtins: dedupe, 
   formatting style (2-space indentation, normalized clause order and budgets).
 - **`uta mission lsp`** — speaks Language Server Protocol (JSON-RPC 2.0 with
   `Content-Length` framing) over stdin/stdout, providing instant keystroke
-  `textDocument/publishDiagnostics` and `textDocument/formatting` in VS Code,
-  Neovim, Zed, Helix, or JetBrains.
+  `textDocument/publishDiagnostics`, `textDocument/formatting`, and
+  **historical SQLite telemetry hovers (`textDocument/hover`)** in VS Code,
+  Neovim, Zed, Helix, or JetBrains. Hovering over any `agent fn <name>`
+  declaration or `<name>(...)` call site queries recorded `subtasks` execution
+  history in SQLite and appends live empirical percentiles right inside your
+  editor hover card:
+
+  ```markdown
+  **Historical Telemetry** (14 calls): pass 98% · p50 1,240 tok / p95 3,100 tok · avg $0.0018 · p50 2.1s
+  ```
