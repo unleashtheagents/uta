@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/mattn/go-isatty"
 	"golang.org/x/term"
 )
 
@@ -206,12 +207,157 @@ func isMarkdownListItem(s string) bool {
 	return i > 0 && i+1 < len(s) && (s[i] == '.' || s[i] == ')') && s[i+1] == ' '
 }
 
+func isMarkdownHeading(line string) bool {
+	spaces := 0
+	for spaces < len(line) && line[spaces] == ' ' {
+		spaces++
+	}
+	if spaces > 3 || spaces >= len(line) || line[spaces] != '#' {
+		return false
+	}
+	hashes := 0
+	for spaces+hashes < len(line) && line[spaces+hashes] == '#' {
+		hashes++
+	}
+	if hashes < 1 || hashes > 6 {
+		return false
+	}
+	next := spaces + hashes
+	return next == len(line) || line[next] == ' ' || line[next] == '\t'
+}
+
+// styleMarkdownANSI applies subtle, readable ANSI styling to ATX headings
+// (# ...), fenced code blocks (``` / ~~~), and inline backtick code spans
+// without altering visible character widths (so pre-wrapped text and tables
+// stay column-aligned).
+func styleMarkdownANSI(s string) string {
+	if s == "" {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(len(s) + 64)
+	var inFence bool
+	var fenceChar byte
+	var fenceLen int
+
+	for i, line := range strings.Split(s, "\n") {
+		if i > 0 {
+			out.WriteByte('\n')
+		}
+		if ch, n, ok := parseFenceMarker(line); ok {
+			if !inFence {
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+				out.WriteString(ansiDim)
+				out.WriteString(line)
+				out.WriteString(ansiReset)
+				continue
+			}
+			if ch == fenceChar && n >= fenceLen && isClosingFence(line, ch) {
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+				out.WriteString(ansiDim)
+				out.WriteString(line)
+				out.WriteString(ansiReset)
+				continue
+			}
+		}
+		if inFence {
+			if line == "" {
+				continue
+			}
+			out.WriteString(ansiCyan)
+			out.WriteString(line)
+			out.WriteString(ansiReset)
+			continue
+		}
+		if isMarkdownHeading(line) {
+			out.WriteString(ansiBold)
+			out.WriteString(ansiCyan)
+			out.WriteString(line)
+			out.WriteString(ansiReset)
+			continue
+		}
+		out.WriteString(styleInlineBackticksANSI(line))
+	}
+	return out.String()
+}
+
+func styleInlineBackticksANSI(line string) string {
+	if !strings.ContainsRune(line, '`') {
+		return line
+	}
+	var out strings.Builder
+	out.Grow(len(line) + 32)
+
+	for i := 0; i < len(line); {
+		if line[i] != '`' {
+			next := strings.IndexByte(line[i:], '`')
+			if next < 0 {
+				out.WriteString(line[i:])
+				break
+			}
+			out.WriteString(line[i : i+next])
+			i += next
+			continue
+		}
+		tickLen := 0
+		for i+tickLen < len(line) && line[i+tickLen] == '`' {
+			tickLen++
+		}
+		closeIdx := findMatchingBackticks(line, i+tickLen, tickLen)
+		if closeIdx < 0 || closeIdx == i+tickLen {
+			out.WriteString(line[i : i+tickLen])
+			i += tickLen
+			continue
+		}
+		span := line[i : closeIdx+tickLen]
+		out.WriteString(ansiCyan)
+		out.WriteString(span)
+		out.WriteString(ansiReset)
+		i = closeIdx + tickLen
+	}
+	return out.String()
+}
+
+func findMatchingBackticks(line string, start, tickLen int) int {
+	for i := start; i < len(line); {
+		if line[i] != '`' {
+			i++
+			continue
+		}
+		n := 0
+		for i+n < len(line) && line[i+n] == '`' {
+			n++
+		}
+		if n == tickLen {
+			return i
+		}
+		i += n
+	}
+	return -1
+}
+
+func shouldStyleMarkdownTTY(w io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	f, ok := w.(*os.File)
+	return ok && isatty.IsTerminal(f.Fd())
+}
+
 // printWrapped writes s to w, word-wrapped to the terminal width when w is
-// a terminal, followed by a newline.
+// a terminal, styled with subtle ANSI Markdown highlights when w is a
+// color-enabled TTY, and followed by a newline.
 func printWrapped(w io.Writer, s string) {
 	width := termWidth(w)
 	if width > 8 {
 		s = wrapText(s, width-1)
+	}
+	if shouldStyleMarkdownTTY(w) {
+		s = styleMarkdownANSI(s)
 	}
 	io.WriteString(w, s)
 	io.WriteString(w, "\n")

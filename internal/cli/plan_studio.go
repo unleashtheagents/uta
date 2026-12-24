@@ -6,14 +6,19 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
+
+	"github.com/mattn/go-isatty"
 
 	"github.com/unleashtheagents/uta/internal/engine"
 )
 
 // runPlanStudio renders the AI Director's proposed DAG plan and lets an
-// operator interactively approve, reassign workers, attach/clear verification
-// gates, or drop subtasks before any worker tokens or worktrees are spent.
+// operator interactively approve, edit prompts/titles, append subtasks,
+// reassign workers, attach/clear verification gates, or drop subtasks before
+// any worker tokens or worktrees are spent.
 func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWorker string, available []string, plan engine.Plan) (engine.Plan, error) {
 	if len(plan.Subtasks) == 0 {
 		return plan, nil
@@ -27,7 +32,7 @@ func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWor
 	renderPlanStudioTable(errw, defaultWorker, plan)
 
 	for {
-		fmt.Fprint(errw, "  [Enter/y] unleash  [w id=agent] worker  [g id=cmd] gate  [x id] drop  [n] cancel > ")
+		fmt.Fprint(errw, "  [Enter/y] unleash  [e id] edit  [a title] add  [w id=agent] worker  [g id=cmd] gate  [x id] drop  [n] cancel > ")
 
 		type readRes struct {
 			line string
@@ -60,10 +65,90 @@ func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWor
 		case lower == "?" || lower == "help":
 			fmt.Fprintln(errw, "  commands:")
 			fmt.Fprintln(errw, "    Enter / y          approve plan and start execution")
+			fmt.Fprintln(errw, "    e s1               edit subtask s1 title/prompt in $VISUAL/$EDITOR")
+			fmt.Fprintln(errw, "    e s1=<prompt>      replace subtask s1 prompt inline")
+			fmt.Fprintln(errw, "    a <title>          append a new subtask inline (or: a <title> :: <prompt>)")
 			fmt.Fprintln(errw, "    w s1=codex         assign subtask s1 (or *=codex for all) to provider")
 			fmt.Fprintln(errw, "    g s2=go test ./... attach/replace verification gate (g s2=none clears)")
 			fmt.Fprintln(errw, "    x s3               remove subtask s3 and clean up dependency edges")
 			fmt.Fprintln(errw, "    n                  cancel run")
+		case lower == "e" || strings.HasPrefix(lower, "e "):
+			if lower == "e" {
+				fmt.Fprintln(errw, "  usage: e <subtask-id>  or  e <subtask-id>=<new prompt>")
+				continue
+			}
+			spec := strings.TrimSpace(raw[2:])
+			if id, newPrompt, hasEq := strings.Cut(spec, "="); hasEq {
+				id, newPrompt = strings.TrimSpace(id), strings.TrimSpace(newPrompt)
+				if id == "" || newPrompt == "" {
+					fmt.Fprintln(errw, "  usage: e <subtask-id>  or  e <subtask-id>=<new prompt>")
+					continue
+				}
+				idx := findSubtaskIndex(plan.Subtasks, id)
+				if idx < 0 {
+					fmt.Fprintf(errw, "  unknown subtask %q\n", id)
+					continue
+				}
+				plan.Subtasks[idx].Prompt = newPrompt
+				if strings.TrimSpace(plan.Subtasks[idx].Title) == "" {
+					plan.Subtasks[idx].Title = truncateRunes(newPrompt, 60)
+				}
+				renderPlanStudioTable(errw, defaultWorker, plan)
+				continue
+			}
+
+			id := spec
+			if id == "" {
+				fmt.Fprintln(errw, "  usage: e <subtask-id>  or  e <subtask-id>=<new prompt>")
+				continue
+			}
+			idx := findSubtaskIndex(plan.Subtasks, id)
+			if idx < 0 {
+				fmt.Fprintf(errw, "  unknown subtask %q\n", id)
+				continue
+			}
+			dispID := subtaskDisplayID(plan.Subtasks[idx], idx)
+			editor := resolveStudioEditor()
+			if editor == "" || !isTTYReader(in) {
+				fmt.Fprintf(errw, "  $EDITOR unavailable on non-TTY or unset; use inline edit: e %s=<new prompt>\n", dispID)
+				continue
+			}
+			updated, err := editSubtaskWithEditor(ctx, editor, in, errw, plan.Subtasks[idx])
+			if err != nil {
+				fmt.Fprintf(errw, "  editor error: %v (fallback: e %s=<new prompt>)\n", err, dispID)
+				continue
+			}
+			plan.Subtasks[idx] = updated
+			renderPlanStudioTable(errw, defaultWorker, plan)
+		case lower == "a" || strings.HasPrefix(lower, "a "):
+			if lower == "a" {
+				fmt.Fprintln(errw, "  usage: a <title>  (or: a <title> :: <prompt>)")
+				continue
+			}
+			spec := strings.TrimSpace(raw[2:])
+			if spec == "" {
+				fmt.Fprintln(errw, "  usage: a <title>  (or: a <title> :: <prompt>)")
+				continue
+			}
+			title, prompt := spec, spec
+			if tPart, pPart, hasSep := strings.Cut(spec, "::"); hasSep {
+				title = strings.TrimSpace(tPart)
+				prompt = strings.TrimSpace(pPart)
+				if prompt == "" {
+					prompt = title
+				}
+			}
+			if title == "" {
+				fmt.Fprintln(errw, "  usage: a <title>  (or: a <title> :: <prompt>)")
+				continue
+			}
+			newID := nextSubtaskID(plan.Subtasks)
+			plan.Subtasks = append(plan.Subtasks, engine.SubtaskSpec{
+				ID:     newID,
+				Title:  title,
+				Prompt: prompt,
+			})
+			renderPlanStudioTable(errw, defaultWorker, plan)
 		case strings.HasPrefix(lower, "w "):
 			spec := strings.TrimSpace(raw[2:])
 			id, target, ok := strings.Cut(spec, "=")
@@ -78,7 +163,8 @@ func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWor
 			}
 			matched := 0
 			for i := range plan.Subtasks {
-				if id == "*" || strings.EqualFold(plan.Subtasks[i].ID, id) {
+				dispID := subtaskDisplayID(plan.Subtasks[i], i)
+				if id == "*" || strings.EqualFold(dispID, id) {
 					plan.Subtasks[i].Worker = target
 					matched++
 				}
@@ -98,7 +184,8 @@ func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWor
 			}
 			matched := 0
 			for i := range plan.Subtasks {
-				if id == "*" || strings.EqualFold(plan.Subtasks[i].ID, id) {
+				dispID := subtaskDisplayID(plan.Subtasks[i], i)
+				if id == "*" || strings.EqualFold(dispID, id) {
 					if strings.EqualFold(cmdStr, "none") || cmdStr == "-" {
 						plan.Subtasks[i].Gate = nil
 					} else {
@@ -128,9 +215,10 @@ func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWor
 			}
 			kept := make([]engine.SubtaskSpec, 0, len(plan.Subtasks))
 			removed := ""
-			for _, st := range plan.Subtasks {
-				if strings.EqualFold(st.ID, targetID) {
-					removed = st.ID
+			for i, st := range plan.Subtasks {
+				dispID := subtaskDisplayID(st, i)
+				if strings.EqualFold(dispID, targetID) {
+					removed = dispID
 					continue
 				}
 				kept = append(kept, st)
@@ -159,31 +247,240 @@ func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWor
 	}
 }
 
+func subtaskDisplayID(st engine.SubtaskSpec, idx int) string {
+	if strings.TrimSpace(st.ID) != "" {
+		return st.ID
+	}
+	return fmt.Sprintf("s%d", idx+1)
+}
+
+func findSubtaskIndex(subtasks []engine.SubtaskSpec, id string) int {
+	for i, st := range subtasks {
+		if strings.EqualFold(subtaskDisplayID(st, i), id) {
+			return i
+		}
+	}
+	return -1
+}
+
+func nextSubtaskID(subtasks []engine.SubtaskSpec) string {
+	used := make(map[string]bool, len(subtasks))
+	maxN := len(subtasks)
+	for i, st := range subtasks {
+		id := strings.ToLower(strings.TrimSpace(subtaskDisplayID(st, i)))
+		used[id] = true
+		if strings.HasPrefix(id, "s") {
+			if n, err := strconv.Atoi(id[1:]); err == nil && n > maxN {
+				maxN = n
+			}
+		}
+	}
+	for n := maxN + 1; ; n++ {
+		cand := fmt.Sprintf("s%d", n)
+		if !used[cand] {
+			return cand
+		}
+	}
+}
+
+func resolveStudioEditor() string {
+	if v := strings.TrimSpace(os.Getenv("VISUAL")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv("EDITOR"))
+}
+
+func isTTYReader(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	return ok && isatty.IsTerminal(f.Fd())
+}
+
+// editSubtaskWithEditor opens st's title and prompt in editor ($VISUAL/$EDITOR)
+// using a front-matter separator ("Title: ...\n---\n<prompt>") so Markdown
+// headings inside the prompt survive round-tripping untouched.
+func editSubtaskWithEditor(ctx context.Context, editor string, in io.Reader, errw io.Writer, st engine.SubtaskSpec) (engine.SubtaskSpec, error) {
+	parts := strings.Fields(editor)
+	if len(parts) == 0 {
+		return st, fmt.Errorf("empty editor command")
+	}
+
+	tmp, err := os.CreateTemp("", "uta-plan-studio-*.md")
+	if err != nil {
+		return st, err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	initialPrompt := st.Prompt
+	if strings.TrimSpace(initialPrompt) == "" {
+		initialPrompt = st.Title
+	}
+	content := fmt.Sprintf("Title: %s\n---\n%s\n", strings.TrimSpace(st.Title), initialPrompt)
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return st, err
+	}
+	if err := tmp.Close(); err != nil {
+		return st, err
+	}
+
+	args := append(parts[1:], tmpPath)
+	cmd := exec.CommandContext(ctx, parts[0], args...)
+	cmd.Stdin = in
+	cmd.Stdout = errw
+	cmd.Stderr = errw
+	if err := cmd.Run(); err != nil {
+		return st, err
+	}
+
+	rawBytes, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return st, err
+	}
+	return parseEditedSubtask(st, string(rawBytes)), nil
+}
+
+func parseEditedSubtask(st engine.SubtaskSpec, raw string) engine.SubtaskSpec {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	if strings.TrimSpace(normalized) == "" {
+		return st
+	}
+	lines := strings.Split(normalized, "\n")
+	sepIdx := -1
+	for i, ln := range lines {
+		if strings.TrimSpace(ln) == "---" {
+			sepIdx = i
+			break
+		}
+	}
+	if sepIdx >= 0 {
+		var newTitle string
+		hasTitleHeader := false
+		for _, ln := range lines[:sepIdx] {
+			trimmed := strings.TrimSpace(ln)
+			if strings.HasPrefix(strings.ToLower(trimmed), "title:") {
+				hasTitleHeader = true
+				newTitle = strings.TrimSpace(trimmed[len("title:"):])
+			}
+		}
+		body := strings.TrimSpace(strings.Join(lines[sepIdx+1:], "\n"))
+		if hasTitleHeader && newTitle != "" {
+			st.Title = newTitle
+		}
+		if body != "" {
+			st.Prompt = body
+			if strings.TrimSpace(st.Title) == "" {
+				st.Title = truncateRunes(strings.ReplaceAll(body, "\n", " "), 60)
+			}
+		} else if hasTitleHeader && newTitle != "" && strings.TrimSpace(st.Prompt) == "" {
+			st.Prompt = newTitle
+		}
+		return st
+	}
+
+	body := strings.TrimSpace(normalized)
+	st.Prompt = body
+	if strings.TrimSpace(st.Title) == "" {
+		first := strings.SplitN(body, "\n", 2)[0]
+		st.Title = truncateRunes(strings.TrimSpace(first), 60)
+	}
+	return st
+}
+
+// computeSubtaskWaves calculates the 1-indexed DAG execution wave for each
+// subtask from its Needs dependencies (Wave 1 = no in-plan dependencies,
+// Wave k = 1 + max(wave(dep))). Cycles are guarded so rendering never loops.
+func computeSubtaskWaves(subtasks []engine.SubtaskSpec) ([]int, int) {
+	n := len(subtasks)
+	if n == 0 {
+		return nil, 0
+	}
+	idxByID := make(map[string]int, n)
+	for i, st := range subtasks {
+		id := strings.ToLower(strings.TrimSpace(subtaskDisplayID(st, i)))
+		if _, exists := idxByID[id]; !exists {
+			idxByID[id] = i
+		}
+	}
+
+	waves := make([]int, n)
+	state := make([]uint8, n) // 0 = unvisited, 1 = visiting, 2 = resolved
+
+	var resolve func(i int) int
+	resolve = func(i int) int {
+		if state[i] == 2 {
+			return waves[i]
+		}
+		if state[i] == 1 {
+			return 1
+		}
+		state[i] = 1
+		w := 1
+		for _, dep := range subtasks[i].Needs {
+			if depIdx, ok := idxByID[strings.ToLower(strings.TrimSpace(dep))]; ok && depIdx != i {
+				if dw := resolve(depIdx) + 1; dw > w {
+					w = dw
+				}
+			}
+		}
+		waves[i] = w
+		state[i] = 2
+		return w
+	}
+
+	maxWave := 1
+	for i := range subtasks {
+		if w := resolve(i); w > maxWave {
+			maxWave = w
+		}
+	}
+	return waves, maxWave
+}
+
 func renderPlanStudioTable(w io.Writer, defaultWorker string, plan engine.Plan) {
-	fmt.Fprintf(w, "\n  ┌─ Director Plan Studio (%d subtask(s)) ─────────────────────────────\n", len(plan.Subtasks))
-	for i, st := range plan.Subtasks {
-		id := st.ID
-		if id == "" {
-			id = fmt.Sprintf("s%d", i+1)
+	waves, maxWave := computeSubtaskWaves(plan.Subtasks)
+	fmt.Fprintf(w, "\n  ┌─ Director Plan Studio (%d subtask(s), %d wave(s)) ───────────────────\n", len(plan.Subtasks), maxWave)
+	for wv := 1; wv <= maxWave; wv++ {
+		var group []int
+		for i, sw := range waves {
+			if sw == wv {
+				group = append(group, i)
+			}
 		}
-		worker := st.Worker
-		if worker == "" {
-			worker = defaultWorker
+		if len(group) == 0 {
+			continue
 		}
-		title := strings.TrimSpace(st.Title)
-		if title == "" {
-			title = truncateRunes(strings.ReplaceAll(strings.TrimSpace(st.Prompt), "\n", " "), 60)
+		if len(group) > 1 {
+			fmt.Fprintf(w, "  │ Wave %d (%d parallel)\n", wv, len(group))
+		} else {
+			fmt.Fprintf(w, "  │ Wave %d\n", wv)
 		}
-		line := fmt.Sprintf("  │ [%s] @%-8s %s", id, worker, title)
-		if len(st.Needs) > 0 {
-			line += fmt.Sprintf("  (needs: %s)", strings.Join(st.Needs, ", "))
-		}
-		fmt.Fprintln(w, line)
-		if len(st.FilesTouched) > 0 {
-			fmt.Fprintf(w, "  │      files: %s\n", strings.Join(st.FilesTouched, ", "))
-		}
-		if st.Gate != nil && strings.TrimSpace(st.Gate.Cmd) != "" {
-			fmt.Fprintf(w, "  │      gate:  %s\n", strings.TrimSpace(st.Gate.Cmd))
+		for _, i := range group {
+			st := plan.Subtasks[i]
+			id := subtaskDisplayID(st, i)
+			worker := st.Worker
+			if worker == "" {
+				worker = defaultWorker
+			}
+			title := strings.TrimSpace(st.Title)
+			oneLinePrompt := strings.ReplaceAll(strings.TrimSpace(st.Prompt), "\n", " ")
+			if title == "" {
+				title = truncateRunes(oneLinePrompt, 60)
+			}
+			line := fmt.Sprintf("  │   [%s] @%-8s %s", id, worker, title)
+			if len(st.Needs) > 0 {
+				line += fmt.Sprintf("  (needs: %s)", strings.Join(st.Needs, ", "))
+			}
+			fmt.Fprintln(w, line)
+			if oneLinePrompt != "" && oneLinePrompt != title {
+				fmt.Fprintf(w, "  │        prompt: %s\n", truncateRunes(oneLinePrompt, 72))
+			}
+			if len(st.FilesTouched) > 0 {
+				fmt.Fprintf(w, "  │        files:  %s\n", strings.Join(st.FilesTouched, ", "))
+			}
+			if st.Gate != nil && strings.TrimSpace(st.Gate.Cmd) != "" {
+				fmt.Fprintf(w, "  │        gate:   %s\n", strings.TrimSpace(st.Gate.Cmd))
+			}
 		}
 	}
 	fmt.Fprintln(w, "  └─────────────────────────────────────────────────────────────────────")

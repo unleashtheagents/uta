@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,10 +16,14 @@ import (
 )
 
 type subtaskLane struct {
-	specID string
-	title  string
-	worker string
+	specID    string
+	title     string
+	worker    string
+	startedAt time.Time
+	lastTool  string
 }
+
+var ttySpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 // Renderer subscribes to the trajectory bus and writes a friendly,
 // multi-lane progress log to stderr. Color is enabled iff stderr is a TTY
@@ -26,6 +31,7 @@ type subtaskLane struct {
 type Renderer struct {
 	w        io.Writer
 	color    bool
+	isTTY    bool
 	mu       sync.Mutex
 	phase    string
 	started  time.Time
@@ -55,6 +61,11 @@ type Renderer struct {
 	width int
 	// streamCol tracks the current column on the open gutter line.
 	streamCol int
+	// TTY spinner / live lane heartbeat state (active only when isTTY is true).
+	heartbeatInterval time.Duration
+	spinIdx           int
+	spinnerShown      bool
+	lastEventAt       time.Time
 }
 
 const (
@@ -74,27 +85,189 @@ func NewRenderer(w io.Writer, forceNoColor bool) *Renderer {
 	if os.Getenv("NO_COLOR") != "" {
 		color = false
 	}
+	isTTY := false
 	if f, ok := w.(*os.File); ok {
-		if !isatty.IsTerminal(f.Fd()) {
+		if isatty.IsTerminal(f.Fd()) {
+			isTTY = true
+		} else {
 			color = false
 		}
 	}
-	return &Renderer{w: w, color: color, started: time.Now(), width: termWidth(w)}
+	return &Renderer{
+		w:                 w,
+		color:             color,
+		isTTY:             isTTY,
+		started:           time.Now(),
+		width:             termWidth(w),
+		heartbeatInterval: time.Second,
+	}
 }
 
-// Subscribe attaches to bus and renders events as they arrive. The returned
-// channel closes when the bus is shut down and the renderer has drained.
+// Subscribe attaches to bus and renders events as they arrive. On an
+// interactive TTY, a periodic heartbeat updates the spinner and active lane
+// elapsed timers while workers think silently. The returned channel closes
+// when the bus is shut down and the renderer has drained.
 func (r *Renderer) Subscribe(bus *trajectory.Bus) <-chan struct{} {
 	done := make(chan struct{})
 	ch := bus.Subscribe(256)
+	r.mu.Lock()
+	useHeartbeat := r.isTTY && r.heartbeatInterval > 0
+	interval := r.heartbeatInterval
+	r.mu.Unlock()
+
 	go func() {
 		defer close(done)
-		for ev := range ch {
-			r.handle(ev)
+		if !useHeartbeat {
+			for ev := range ch {
+				r.handle(ev)
+			}
+			r.finish()
+			return
 		}
-		r.finish()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					r.finish()
+					return
+				}
+				r.handle(ev)
+			case now := <-ticker.C:
+				r.heartbeatTickAt(now)
+			}
+		}
 	}()
 	return done
+}
+
+// FormatActiveLanes returns a plain-text status summary of currently running
+// subtask lanes, including workers, active tools, completion count, and live
+// per-lane elapsed durations (e.g. "2 active (1/3 done): [s1 @claude 1.4s] [s2 @codex · run_command 0.8s]").
+// Returns "" when no subtasks are in flight.
+func (r *Renderer) FormatActiveLanes() string {
+	return r.formatActiveLanesAt(time.Now())
+}
+
+func (r *Renderer) formatActiveLanesAt(now time.Time) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.formatActiveLanesLocked(now)
+}
+
+func (r *Renderer) formatActiveLanesLocked(now time.Time) string {
+	if len(r.running) == 0 {
+		return ""
+	}
+	type activeEntry struct {
+		sortKey string
+		text    string
+	}
+	entries := make([]activeEntry, 0, len(r.running))
+	for subID := range r.running {
+		lane := r.lanes[subID]
+		idLabel := lane.specID
+		if idLabel == "" {
+			idLabel = shortID(subID)
+		}
+		var parts []string
+		parts = append(parts, idLabel)
+		if lane.worker != "" {
+			parts = append(parts, "@"+lane.worker)
+		}
+		if lane.lastTool != "" {
+			parts = append(parts, "· "+lane.lastTool)
+		}
+		if !lane.startedAt.IsZero() {
+			dur := now.Sub(lane.startedAt)
+			if dur < 0 {
+				dur = 0
+			}
+			parts = append(parts, formatLaneDuration(dur))
+		}
+		entries = append(entries, activeEntry{
+			sortKey: idLabel + "\x00" + subID,
+			text:    "[" + strings.Join(parts, " ") + "]",
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].sortKey < entries[j].sortKey
+	})
+
+	formatted := make([]string, len(entries))
+	for i, e := range entries {
+		formatted[i] = e.text
+	}
+	if r.planTotal > 1 {
+		return fmt.Sprintf("%d active (%d/%d done): %s", len(entries), r.doneSubs, r.planTotal, strings.Join(formatted, " "))
+	}
+	return fmt.Sprintf("%d active: %s", len(entries), strings.Join(formatted, " "))
+}
+
+func formatLaneDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	mins := int(d / time.Minute)
+	secs := int((d % time.Minute) / time.Second)
+	return fmt.Sprintf("%dm%02ds", mins, secs)
+}
+
+func (r *Renderer) heartbeatTickAt(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.heartbeatTickLocked(now)
+}
+
+func (r *Renderer) heartbeatTickLocked(now time.Time) {
+	if !r.isTTY || r.phase == "" || r.streaming {
+		return
+	}
+	if r.heartbeatInterval > 0 && !r.lastEventAt.IsZero() && now.Sub(r.lastEventAt) < r.heartbeatInterval/2 {
+		return
+	}
+	frame := ttySpinnerFrames[r.spinIdx%len(ttySpinnerFrames)]
+	r.spinIdx++
+
+	summary := r.formatActiveLanesLocked(now)
+	if summary == "" && !r.started.IsZero() {
+		summary = formatLaneDuration(now.Sub(r.started))
+	}
+
+	plainPhase := r.phase + "…"
+	if r.width > 16 && summary != "" {
+		budget := r.width - 6 - len([]rune(plainPhase))
+		if budget > 8 {
+			summary = truncateRunes(summary, budget)
+		} else {
+			summary = ""
+		}
+	}
+
+	if summary != "" {
+		fmt.Fprintf(r.w, "\r\x1b[2K  %s %s %s", r.cyan(frame), r.dim(plainPhase), r.dim(summary))
+	} else {
+		fmt.Fprintf(r.w, "\r\x1b[2K  %s %s", r.cyan(frame), r.dim(plainPhase))
+	}
+	r.spinnerShown = true
+}
+
+// clearSpinnerLocked erases an in-place TTY heartbeat line and restores the
+// static phase prompt before permanent output is written.
+func (r *Renderer) clearSpinnerLocked() {
+	if !r.spinnerShown {
+		return
+	}
+	r.spinnerShown = false
+	if r.phase != "" {
+		fmt.Fprintf(r.w, "\r\x1b[2K  %s ", r.dim(r.phase+"…"))
+	} else {
+		fmt.Fprint(r.w, "\r\x1b[2K")
+	}
 }
 
 // ShowGoal prints a leading "→ Goal: ..." line. Call once before the run starts.
@@ -125,6 +298,7 @@ func (r *Renderer) dim(s string) string    { return r.c(s, ansiDim) }
 
 // startPhase begins a new labeled phase. Caller must hold r.mu.
 func (r *Renderer) startPhaseLocked(label string) {
+	r.clearSpinnerLocked()
 	if r.phase != "" {
 		// Force-close any prior unclosed phase with a quiet newline.
 		fmt.Fprintln(r.w)
@@ -137,6 +311,7 @@ func (r *Renderer) endPhaseLocked(suffixGreen, suffixDim string) {
 	if r.phase == "" {
 		return
 	}
+	r.clearSpinnerLocked()
 	r.endStreamLocked()
 	parts := []string{r.green("✓")}
 	if suffixGreen != "" {
@@ -153,6 +328,7 @@ func (r *Renderer) dotLocked(marker string) {
 	if r.phase == "" {
 		return
 	}
+	r.clearSpinnerLocked()
 	r.endStreamLocked()
 	if marker == "" {
 		marker = r.dim(".")
@@ -175,6 +351,7 @@ func (r *Renderer) endStreamLocked() {
 // message, and restarts the phase label so dots keep a home. Caller must
 // hold r.mu.
 func (r *Renderer) interjectLocked(line string) {
+	r.clearSpinnerLocked()
 	if r.width > 12 {
 		line = truncateRunes(line, r.width-8)
 	}
@@ -196,6 +373,7 @@ func (r *Renderer) interjectLocked(line string) {
 // only when something else (a dot, a tool call) interrupts. Caller must
 // hold r.mu and ensure a phase is active.
 func (r *Renderer) streamTextLocked(text string) {
+	r.clearSpinnerLocked()
 	const gutter = 4 // "  │ "
 	// Prefer breaking at a space once past softLimit; never let the line
 	// reach the terminal edge (hardLimit), even mid-word.
@@ -279,6 +457,7 @@ func humanCount(n int64) string {
 func (r *Renderer) handle(ev trajectory.Event) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.lastEventAt = time.Now()
 
 	switch ev.Kind {
 	case trajectory.GoalReceived:
@@ -370,20 +549,24 @@ func (r *Renderer) handle(ev trajectory.Event) {
 				r.running = map[string]bool{}
 			}
 			r.running[ev.SubtaskID] = true
+			startTs := ev.Ts
+			if startTs.IsZero() {
+				startTs = time.Now()
+			}
 			var p struct {
 				SpecID string `json:"spec_id"`
 				Title  string `json:"title"`
 				Worker string `json:"worker"`
 			}
-			if json.Unmarshal(ev.Payload, &p) == nil && (p.SpecID != "" || p.Title != "") {
-				if r.lanes == nil {
-					r.lanes = map[string]subtaskLane{}
-				}
-				r.lanes[ev.SubtaskID] = subtaskLane{
-					specID: p.SpecID,
-					title:  p.Title,
-					worker: p.Worker,
-				}
+			_ = json.Unmarshal(ev.Payload, &p)
+			if r.lanes == nil {
+				r.lanes = map[string]subtaskLane{}
+			}
+			r.lanes[ev.SubtaskID] = subtaskLane{
+				specID:    p.SpecID,
+				title:     p.Title,
+				worker:    p.Worker,
+				startedAt: startTs,
 			}
 		}
 		r.dotLocked("")
@@ -412,6 +595,12 @@ func (r *Renderer) handle(ev trajectory.Event) {
 			Arguments string `json:"arguments"`
 		}
 		if err := json.Unmarshal(ev.Payload, &p); err == nil && p.Tool != "" {
+			if ev.SubtaskID != "" {
+				if lane, ok := r.lanes[ev.SubtaskID]; ok {
+					lane.lastTool = p.Tool
+					r.lanes[ev.SubtaskID] = lane
+				}
+			}
 			if len(r.running) == 1 && r.running[ev.SubtaskID] {
 				r.toolCallLocked(p.Tool, toolArgSummary(p.Arguments))
 				return
@@ -526,6 +715,17 @@ func (r *Renderer) handle(ev trajectory.Event) {
 			label := fmt.Sprintf("[%s] %s (%d/%d)", specID, truncateRunes(lane.title, 54), r.doneSubs, r.planTotal)
 			if lane.worker != "" {
 				label += " @" + lane.worker
+			}
+			if !lane.startedAt.IsZero() {
+				endTs := ev.Ts
+				if endTs.IsZero() {
+					endTs = time.Now()
+				}
+				dur := endTs.Sub(lane.startedAt)
+				if dur < 0 {
+					dur = 0
+				}
+				label += fmt.Sprintf(" (%s)", formatLaneDuration(dur))
 			}
 			r.interjectLocked(r.green("✓ ") + r.dim(label))
 		}
@@ -700,6 +900,7 @@ func (r *Renderer) handle(ev trajectory.Event) {
 		}
 
 	case trajectory.RunCompleted:
+		r.clearSpinnerLocked()
 		var p struct {
 			Status   string `json:"status"`
 			Subtasks int    `json:"subtasks"`
@@ -734,6 +935,7 @@ func (r *Renderer) handle(ev trajectory.Event) {
 func (r *Renderer) finish() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.clearSpinnerLocked()
 	if r.phase != "" {
 		fmt.Fprintln(r.w)
 		r.phase = ""
@@ -775,6 +977,7 @@ func truncateRunes(s string, n int) string {
 
 // toolCallLocked prints "  ⚙ run_command go test ./..." on its own line.
 func (r *Renderer) toolCallLocked(tool, arg string) {
+	r.clearSpinnerLocked()
 	if r.streaming {
 		r.streaming = false
 	}
@@ -789,6 +992,7 @@ func (r *Renderer) toolCallLocked(tool, arg string) {
 // diffLocked prints a unified diff with +/- coloring, capped so a large
 // rewrite does not flood the terminal.
 func (r *Renderer) diffLocked(diff string) {
+	r.clearSpinnerLocked()
 	if r.streaming {
 		r.streaming = false
 		fmt.Fprintln(r.w)

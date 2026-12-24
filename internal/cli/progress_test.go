@@ -575,3 +575,160 @@ func TestHandle_MultiLaneParallelCalloutsAndSubCentExactUSD(t *testing.T) {
 		}
 	}
 }
+
+func TestHandle_SubtaskCompletedIncludesLaneElapsedDuration(t *testing.T) {
+	r, buf := newTestRenderer(t)
+	t0 := time.Date(2026, 12, 24, 5, 30, 0, 0, time.UTC)
+
+	r.handle(trajectory.Event{Kind: trajectory.GoalReceived, Ts: t0})
+	r.handle(trajectory.Event{
+		Kind: trajectory.PlanProposed,
+		Ts:   t0,
+		Payload: mustJSON(t, map[string]any{
+			"subtasks": []map[string]any{
+				{"id": "s1", "title": "Audit auth", "worker": "claude"},
+				{"id": "s2", "title": "Write tests", "worker": "codex"},
+			},
+		}),
+	})
+	r.handle(trajectory.Event{
+		Kind:      trajectory.SubtaskStarted,
+		SubtaskID: "uuid-1",
+		Ts:        t0,
+		Payload:   mustJSON(t, map[string]any{"spec_id": "s1", "title": "Audit auth", "worker": "claude"}),
+	})
+	r.handle(trajectory.Event{
+		Kind:      trajectory.SubtaskCompleted,
+		SubtaskID: "uuid-1",
+		Ts:        t0.Add(1400 * time.Millisecond),
+		Payload:   mustJSON(t, map[string]any{"spec_id": "s1"}),
+	})
+
+	out := buf.String()
+	if !strings.Contains(out, "[s1] Audit auth (1/2) @claude (1.4s)") {
+		t.Fatalf("expected (1.4s) elapsed duration on completed lane callout, got:\n%s", out)
+	}
+}
+
+func TestFormatActiveLanes_LiveElapsedAndTools(t *testing.T) {
+	r, _ := newTestRenderer(t)
+	if got := r.FormatActiveLanes(); got != "" {
+		t.Fatalf("FormatActiveLanes() when idle = %q, want empty", got)
+	}
+
+	t0 := time.Date(2026, 12, 24, 5, 30, 0, 0, time.UTC)
+	r.handle(trajectory.Event{Kind: trajectory.GoalReceived, Ts: t0})
+	r.handle(trajectory.Event{
+		Kind: trajectory.PlanProposed,
+		Ts:   t0,
+		Payload: mustJSON(t, map[string]any{
+			"subtasks": []map[string]any{
+				{"id": "s1", "title": "Audit auth", "worker": "claude"},
+				{"id": "s2", "title": "Write tests", "worker": "codex"},
+				{"id": "s3", "title": "Polish docs", "worker": "gemini"},
+			},
+		}),
+	})
+	r.handle(trajectory.Event{
+		Kind:      trajectory.SubtaskStarted,
+		SubtaskID: "uuid-2",
+		Ts:        t0.Add(600 * time.Millisecond),
+		Payload:   mustJSON(t, map[string]any{"spec_id": "s2", "title": "Write tests", "worker": "codex"}),
+	})
+	r.handle(trajectory.Event{
+		Kind:      trajectory.SubtaskStarted,
+		SubtaskID: "uuid-1",
+		Ts:        t0,
+		Payload:   mustJSON(t, map[string]any{"spec_id": "s1", "title": "Audit auth", "worker": "claude"}),
+	})
+	r.handle(trajectory.Event{
+		Kind:      trajectory.SubtaskToolCall,
+		SubtaskID: "uuid-2",
+		Ts:        t0.Add(700 * time.Millisecond),
+		Payload:   mustJSON(t, map[string]any{"tool_name": "run_command", "arguments": `{"command":"go test ./..."}`}),
+	})
+
+	got := r.formatActiveLanesAt(t0.Add(1400 * time.Millisecond))
+	want := "2 active (0/3 done): [s1 @claude 1.4s] [s2 @codex · run_command 0.8s]"
+	if got != want {
+		t.Fatalf("formatActiveLanesAt() = %q, want %q", got, want)
+	}
+	if live := r.FormatActiveLanes(); !strings.Contains(live, "2 active (0/3 done):") {
+		t.Fatalf("FormatActiveLanes() = %q, expected active header", live)
+	}
+
+	// Completing s1 updates done count and removes s1 from active lanes.
+	r.handle(trajectory.Event{
+		Kind:      trajectory.SubtaskCompleted,
+		SubtaskID: "uuid-1",
+		Ts:        t0.Add(2 * time.Second),
+		Payload:   mustJSON(t, map[string]any{"spec_id": "s1"}),
+	})
+	gotAfter := r.formatActiveLanesAt(t0.Add(2600 * time.Millisecond))
+	wantAfter := "1 active (1/3 done): [s2 @codex · run_command 2.0s]"
+	if gotAfter != wantAfter {
+		t.Fatalf("formatActiveLanesAt() after s1 completed = %q, want %q", gotAfter, wantAfter)
+	}
+}
+
+func TestRenderer_TTYHeartbeatSpinnerAndCleanClear(t *testing.T) {
+	r, buf := newTestRenderer(t)
+	r.isTTY = true
+	r.heartbeatInterval = 20 * time.Millisecond
+
+	t0 := time.Now().Add(-5 * time.Second)
+	r.handle(trajectory.Event{Kind: trajectory.GoalReceived, Ts: t0})
+	r.handle(trajectory.Event{
+		Kind: trajectory.PlanProposed,
+		Ts:   t0,
+		Payload: mustJSON(t, map[string]any{
+			"subtasks": []map[string]any{
+				{"id": "s1", "title": "Audit auth", "worker": "claude"},
+				{"id": "s2", "title": "Write tests", "worker": "codex"},
+			},
+		}),
+	})
+	r.handle(trajectory.Event{
+		Kind:      trajectory.SubtaskStarted,
+		SubtaskID: "uuid-1",
+		Ts:        t0,
+		Payload:   mustJSON(t, map[string]any{"spec_id": "s1", "title": "Audit auth", "worker": "claude"}),
+	})
+	r.handle(trajectory.Event{
+		Kind:      trajectory.SubtaskStarted,
+		SubtaskID: "uuid-2",
+		Ts:        t0,
+		Payload:   mustJSON(t, map[string]any{"spec_id": "s2", "title": "Write tests", "worker": "codex"}),
+	})
+
+	// Force lastEventAt back slightly so an immediate heartbeat tick renders.
+	r.mu.Lock()
+	r.lastEventAt = t0
+	r.mu.Unlock()
+
+	r.heartbeatTickAt(t0.Add(1500 * time.Millisecond))
+	r.heartbeatTickAt(t0.Add(2500 * time.Millisecond))
+
+	out := buf.String()
+	for _, want := range []string{
+		"\r\x1b[2K  ⠋ Running 2 subtasks… 2 active (0/2 done): [s1 @claude 1.5s] [s2 @codex 1.5s]",
+		"\r\x1b[2K  ⠙ Running 2 subtasks… 2 active (0/2 done): [s1 @claude 2.5s] [s2 @codex 2.5s]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("TTY heartbeat output missing %q:\n%q", want, out)
+		}
+	}
+
+	// Completing a lane must clear the transient spinner line first.
+	before := buf.Len()
+	r.handle(trajectory.Event{
+		Kind:      trajectory.SubtaskCompleted,
+		SubtaskID: "uuid-1",
+		Ts:        t0.Add(3 * time.Second),
+		Payload:   mustJSON(t, map[string]any{"spec_id": "s1"}),
+	})
+	delta := buf.String()[before:]
+	if !strings.HasPrefix(delta, "\r\x1b[2K") {
+		t.Errorf("expected transient spinner cleared with \\r\\x1b[2K before milestone, got %q", delta)
+	}
+}
