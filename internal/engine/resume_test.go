@@ -74,6 +74,58 @@ func seedPriorSession(t *testing.T, deps Deps, worker, providerSessionID string)
 	return priorID
 }
 
+func TestSupervisor_Resume_CrossProviderAndMultiSubtaskPortableHandoff(t *testing.T) {
+	deps := newTestDeps(t)
+	var capturedPrompt string
+	agy := &fakeProvider{
+		name: "agy",
+		run: func(_ context.Context, prompt string, _ provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+			capturedPrompt = prompt
+			return provider.RunResult{FinalText: "agy critique", SessionID: "agy-1"}, nil
+		},
+	}
+	if err := deps.Registry.Register(agy, false); err != nil {
+		t.Fatalf("register agy: %v", err)
+	}
+
+	priorID := uuid.NewString()
+	ansRef, _ := deps.Blobs.Put([]byte("1. Core engine\n2. Steer compiler"), "txt")
+	if err := deps.Store.CreateSession(store.Session{
+		ID:        priorID,
+		Goal:      "summarize repo in 2 bullets",
+		Worker:    "claude",
+		Status:    "running",
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.Store.MarkSession(priorID, "completed", ansRef); err != nil {
+		t.Fatal(err)
+	}
+	for i, title := range []string{"inspect engine", "inspect steer"} {
+		sid := uuid.NewString()
+		_ = deps.Store.CreateSubtask(store.Subtask{ID: sid, SessionID: priorID, Ord: i, SpecID: fmt.Sprintf("s%d", i+1), Title: title, Worker: "claude", Status: "completed"})
+		_ = deps.Store.UpdateSubtask(store.Subtask{ID: sid, Status: "completed", ResultText: "found " + title})
+	}
+
+	res, err := New(deps).Resume(context.Background(), ResumeRequest{
+		PriorSessionID: priorID,
+		WorkerName:     "agy",
+		Goal:           "turn each bullet into a tweet",
+	})
+	if err != nil {
+		t.Fatalf("cross-provider multi-subtask Resume failed: %v", err)
+	}
+	if res.FinalAnswer != "agy critique" {
+		t.Errorf("FinalAnswer = %q", res.FinalAnswer)
+	}
+	for _, want := range []string{"summarize repo in 2 bullets", "1. Core engine", "2. Steer compiler", "turn each bullet into a tweet"} {
+		if !strings.Contains(capturedPrompt, want) {
+			t.Errorf("portable briefing missing %q:\n%s", want, capturedPrompt)
+		}
+	}
+}
+
 func TestSupervisor_Resume_EmptyGoal(t *testing.T) {
 	deps := newTestDeps(t)
 	_, err := New(deps).Resume(context.Background(), ResumeRequest{PriorSessionID: "anything"})

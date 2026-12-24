@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -199,10 +202,11 @@ func RouteNebiusGoal(goal string) NebiusRouteDecision {
 //   - NEBIUS_SYSTEM_PROMPT: Optional system prompt prepended to new sessions
 //   - UTA_NEBIUS_INJECT_RULES: Set to "1" to auto-inject AGENTS.md / CLAUDE.md / GEMINI.md + skills
 type OpenAICompatible struct {
-	Client  *http.Client
-	BaseURL string
-	Model   string
-	APIKey  string
+	Client     *http.Client
+	BaseURL    string
+	Model      string
+	APIKey     string
+	SessionDir string // optional directory for persistent cross-process chat transcripts
 
 	// profile describes the endpoint; nil selects the Nebius preset.
 	profile *chatProfile
@@ -467,6 +471,7 @@ func (n *Nebius) Detect(ctx context.Context) provider.Detection {
 		provider.CapResume,
 		provider.CapStreamJSON,
 		provider.CapToolPreApprove,
+		provider.CapMCP,
 	}
 	d.Notes = fmt.Sprintf("%s · %s", p.label, model)
 	if p.notes != "" {
@@ -520,12 +525,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		effectivePrompt, _ = skills.ExpandFileMentions(prompt, opts.Workdir)
 	}
 
-	n.mu.Lock()
-	if n.sessions == nil {
-		n.sessions = make(map[string][]nebiusChatMessage)
-	}
-	history := append([]nebiusChatMessage(nil), n.sessions[sessionID]...)
-	n.mu.Unlock()
+	history := n.loadSessionHistory(sessionID)
 
 	if len(history) == 0 {
 		sysPrompt := p.setting(opts.Env, OptSystemPrompt)
@@ -968,9 +968,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		}
 	}
 
-	n.mu.Lock()
-	n.sessions[sessionID] = history
-	n.mu.Unlock()
+	n.saveSessionHistory(sessionID, history)
 
 	if totalTokensIn <= 0 {
 		totalTokensIn = estimateTokens(effectivePrompt)
@@ -1010,6 +1008,80 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		ApproxUSDCents: p.estimateUSDCents(opts.Env, model, totalTokensIn, totalTokensOut),
 		ExactUSD:       usd,
 	}, nil
+}
+
+func (n *OpenAICompatible) sessionCachePath(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	dir := strings.TrimSpace(n.SessionDir)
+	if dir == "" {
+		if h := strings.TrimSpace(os.Getenv("UTA_HOME")); h != "" {
+			dir = filepath.Join(h, "chat_sessions")
+		}
+	}
+	if dir == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(sessionID))
+	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".json")
+}
+
+func (n *OpenAICompatible) loadSessionHistory(sessionID string) []nebiusChatMessage {
+	n.mu.Lock()
+	if n.sessions == nil {
+		n.sessions = make(map[string][]nebiusChatMessage)
+	}
+	mem := append([]nebiusChatMessage(nil), n.sessions[sessionID]...)
+	n.mu.Unlock()
+	if len(mem) > 0 {
+		return mem
+	}
+	p := n.sessionCachePath(sessionID)
+	if p == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	var disk []nebiusChatMessage
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return nil
+	}
+	n.mu.Lock()
+	n.sessions[sessionID] = append([]nebiusChatMessage(nil), disk...)
+	n.mu.Unlock()
+	return disk
+}
+
+func (n *OpenAICompatible) saveSessionHistory(sessionID string, history []nebiusChatMessage) {
+	clean := make([]nebiusChatMessage, len(history))
+	for i, m := range history {
+		clean[i] = m.forHistory()
+	}
+	n.mu.Lock()
+	if n.sessions == nil {
+		n.sessions = make(map[string][]nebiusChatMessage)
+	}
+	n.sessions[sessionID] = clean
+	n.mu.Unlock()
+
+	p := n.sessionCachePath(sessionID)
+	if p == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return
+	}
+	data, err := json.Marshal(clean)
+	if err != nil {
+		return
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, p)
+	}
 }
 
 // parseNebiusSSEStream reads an OpenAI-style event stream incrementally,

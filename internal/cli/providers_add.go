@@ -36,6 +36,7 @@ type endpointPreset struct {
 }
 
 var endpointPresets = []endpointPreset{
+	{Name: "anthropic", Notes: "Anthropic API", BaseURL: "https://api.anthropic.com/v1"},
 	{Name: "groq", Notes: "Groq", BaseURL: "https://api.groq.com/openai/v1"},
 	{Name: "lmstudio", Notes: "LM Studio (local models)", BaseURL: "http://localhost:1234/v1", KeyOptional: true},
 	{Name: "nvidia", Notes: "NVIDIA API catalog (NIM)", BaseURL: "https://integrate.api.nvidia.com/v1"},
@@ -148,7 +149,7 @@ Leave --model out to see which models the endpoint offers.`,
 			if exists && !force {
 				return fmt.Errorf("%s already exists; edit it, or pass --force to replace it", path)
 			}
-			if _, taken := app.Registry.Get(name); taken && !exists {
+			if _, taken := app.Registry.Get(name); taken && !exists && !app.AutoEnvProviders[name] {
 				return fmt.Errorf("a provider named %q already exists (see 'uta providers'); pick another name", name)
 			}
 

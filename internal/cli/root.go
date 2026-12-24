@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -66,10 +67,11 @@ type App struct {
 	// otherwise. Subtasks see this as $UTA_CONTEXT_DIR.
 	ContextDir string
 
-	Store        *store.Store
-	Blobs        *store.Blobs
-	Registry     *provider.Registry
-	UserPersonas []*config.Persona
+	Store            *store.Store
+	Blobs            *store.Blobs
+	Registry         *provider.Registry
+	AutoEnvProviders map[string]bool
+	UserPersonas     []*config.Persona
 	// Usage is the user-level spend guard (~/.uta/limits.yaml + usage
 	// ledger), handed to every engine.Deps so caps hold across projects.
 	Usage engine.UsageHook
@@ -80,6 +82,16 @@ type App struct {
 }
 
 func (a *App) Close() {
+	if a.Registry != nil {
+		type mcpCloser interface{ CloseMCP() }
+		for _, name := range a.Registry.Names() {
+			if p, ok := a.Registry.Get(name); ok {
+				if mc, ok := p.(mcpCloser); ok {
+					mc.CloseMCP()
+				}
+			}
+		}
+	}
 	if a.Sandbox != nil {
 		a.Sandbox.Close()
 		if sandbox.Current() == a.Sandbox {
@@ -199,8 +211,15 @@ func newApp(_ context.Context) (*App, error) {
 			return nil, err
 		}
 	}
+	chatSessDir := filepath.Join(app.StateDir, "chat_sessions")
 	if !disabled["claude"] {
 		if err := reg.Register(&builtin.Claude{}, false); err != nil {
+			st.Close()
+			return nil, err
+		}
+	}
+	if !disabled["codex"] {
+		if err := reg.Register(&builtin.Codex{}, false); err != nil {
 			st.Close()
 			return nil, err
 		}
@@ -212,11 +231,23 @@ func newApp(_ context.Context) (*App, error) {
 		}
 	}
 	if !disabled["nebius"] {
-		if err := reg.Register(&builtin.Nebius{}, false); err != nil {
+		if err := reg.Register(&builtin.Nebius{SessionDir: chatSessDir}, false); err != nil {
 			st.Close()
 			return nil, err
 		}
 	}
+
+	autoEnv := map[string]bool{}
+	for _, ep := range builtin.AutoEnvProviders() {
+		if disabled[strings.ToLower(ep.Name())] {
+			continue
+		}
+		ep.SessionDir = chatSessDir
+		if err := reg.Register(ep, false); err == nil {
+			autoEnv[strings.ToLower(ep.Name())] = true
+		}
+	}
+	app.AutoEnvProviders = autoEnv
 
 	// Declarative providers from <globalHome>/providers/*.yaml: agent CLIs
 	// and OpenAI-compatible model endpoints. Errors are non-fatal — we warn
@@ -227,7 +258,8 @@ func newApp(_ context.Context) (*App, error) {
 		fmt.Fprintln(os.Stderr, "warn: provider descriptor:", e)
 	}
 	for _, d := range descriptors {
-		if disabled[strings.ToLower(d.Name)] {
+		lowName := strings.ToLower(d.Name)
+		if disabled[lowName] {
 			continue
 		}
 		p, err := declarative.Build(d)
@@ -235,8 +267,13 @@ func newApp(_ context.Context) (*App, error) {
 			fmt.Fprintf(os.Stderr, "warn: provider %s: %v\n", d.Name, err)
 			continue
 		}
-		if err := reg.Register(p, d.Force); err != nil {
+		if oai, ok := p.(*builtin.OpenAICompatible); ok && oai.SessionDir == "" {
+			oai.SessionDir = chatSessDir
+		}
+		if err := reg.Register(p, d.Force || autoEnv[lowName]); err != nil {
 			fmt.Fprintf(os.Stderr, "warn: register %s: %v\n", d.Name, err)
+		} else {
+			delete(autoEnv, lowName)
 		}
 	}
 

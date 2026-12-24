@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -83,6 +84,41 @@ type ResumeRequest struct {
 	MCPConfigPath string
 }
 
+// buildPortableSessionBriefing packages a prior orchestrated (multi-subtask)
+// or cross-provider session's context into a self-contained prompt envelope so
+// follow-up turns (`uta resume`, `@other-agent` in `uta shell`) see the prior
+// goal, subtask outcomes, and synthesized final answer even when crossing
+// DAG boundaries or switching agent providers.
+func buildPortableSessionBriefing(prior store.Session, subs []store.Subtask, finalAnswer, followUpGoal string) string {
+	var b strings.Builder
+	b.WriteString("You are continuing an earlier orchestrated session in uta.\n\n")
+	b.WriteString("## Prior Session Context\n")
+	b.WriteString("- Prior Goal: " + strings.TrimSpace(prior.Goal) + "\n")
+	if prior.Worker != "" {
+		b.WriteString("- Prior Worker: " + prior.Worker + "\n")
+	}
+	if len(subs) > 0 {
+		b.WriteString("\n### Prior Subtask Outcomes\n")
+		for i, st := range subs {
+			label := st.SpecID
+			if label == "" {
+				label = fmt.Sprintf("s%d", i+1)
+			}
+			fmt.Fprintf(&b, "- [%s] %s (%s, status=%s)\n", label, st.Title, st.Worker, st.Status)
+			if txt := strings.TrimSpace(st.ResultText); txt != "" {
+				b.WriteString("  Summary: " + Truncate(txt, 1500) + "\n")
+			}
+		}
+	}
+	if ans := strings.TrimSpace(finalAnswer); ans != "" {
+		b.WriteString("\n### Prior Synthesized Final Answer\n")
+		b.WriteString(Truncate(ans, 6000) + "\n")
+	}
+	b.WriteString("\n---\n\n## Follow-Up Goal\n")
+	b.WriteString(strings.TrimSpace(followUpGoal))
+	return b.String()
+}
+
 // Resume executes a follow-up turn. Returns the new session's RunResult.
 func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, error) {
 	if strings.TrimSpace(req.Goal) == "" {
@@ -99,8 +135,13 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 	if err != nil {
 		return RunResult{}, fmt.Errorf("read prior subtask: %w", err)
 	}
-	if last.ProviderSessionID == "" {
-		return RunResult{}, errors.New("prior session has no recorded provider session id; can't resume")
+	allSubs, _ := s.deps.Store.SubtaskListBySession(req.PriorSessionID, 0, 0)
+	priorFinalAnswer := ""
+	if prior.FinalAnswerRef != "" && s.deps.Blobs != nil {
+		var buf bytes.Buffer
+		if berr := s.deps.Blobs.Get(prior.FinalAnswerRef, &buf); berr == nil {
+			priorFinalAnswer = buf.String()
+		}
 	}
 
 	workerName := req.WorkerName
@@ -111,9 +152,27 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 	if !ok {
 		return RunResult{}, fmt.Errorf("worker %q not registered", workerName)
 	}
-	resumable, ok := prov.(provider.Resumable)
-	if !ok {
-		return RunResult{}, fmt.Errorf("provider %q does not support resume", workerName)
+
+	crossProvider := last.Worker != "" && !strings.EqualFold(last.Worker, workerName)
+	multiSubtask := len(allSubs) > 1
+	hasRecordedContext := priorFinalAnswer != "" || last.ResultText != ""
+	portableHandoff := multiSubtask || (crossProvider && hasRecordedContext)
+
+	resumable, isResumable := prov.(provider.Resumable)
+	if !portableHandoff {
+		if last.ProviderSessionID == "" {
+			if crossProvider {
+				portableHandoff = true
+			} else {
+				return RunResult{}, errors.New("prior session has no recorded provider session id; can't resume")
+			}
+		} else if !isResumable {
+			if crossProvider {
+				portableHandoff = true
+			} else {
+				return RunResult{}, fmt.Errorf("provider %q does not support resume", workerName)
+			}
+		}
 	}
 
 	if req.SubtaskTimeout <= 0 {
@@ -238,7 +297,20 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 		}
 		close(drainDone)
 	}()
-	result, callErr := resumable.ResumeHeadless(subCtx, last.ProviderSessionID, req.Goal, opts, events)
+	var (
+		result  provider.RunResult
+		callErr error
+	)
+	if portableHandoff {
+		briefing := buildPortableSessionBriefing(prior, allSubs, priorFinalAnswer, req.Goal)
+		result, callErr = prov.RunHeadless(subCtx, briefing, opts, events)
+	} else {
+		result, callErr = resumable.ResumeHeadless(subCtx, last.ProviderSessionID, req.Goal, opts, events)
+		if callErr != nil && crossProvider && subCtx.Err() == nil {
+			briefing := buildPortableSessionBriefing(prior, allSubs, priorFinalAnswer, req.Goal)
+			result, callErr = prov.RunHeadless(subCtx, briefing, opts, events)
+		}
+	}
 	close(events)
 	<-drainDone
 	completedAt := time.Now()

@@ -23,13 +23,16 @@ import (
 // uta and its providers read. Bare variable names are accepted too, so
 // `uta auth set MY_PROXY_TOKEN` works for declarative providers.
 var credentialVars = map[string]string{
-	"nebius":    "NEBIUS_API_KEY",
-	"tavily":    "TAVILY_API_KEY",
-	"anthropic": "ANTHROPIC_API_KEY",
-	"claude":    "ANTHROPIC_API_KEY",
-	"gemini":    "GEMINI_API_KEY",
-	"google":    "GEMINI_API_KEY",
-	"openai":    "OPENAI_API_KEY",
+	"nebius":     "NEBIUS_API_KEY",
+	"tavily":     "TAVILY_API_KEY",
+	"anthropic":  "ANTHROPIC_API_KEY",
+	"claude":     "ANTHROPIC_API_KEY",
+	"gemini":     "GEMINI_API_KEY",
+	"google":     "GEMINI_API_KEY",
+	"openai":     "OPENAI_API_KEY",
+	"codex":      "OPENAI_API_KEY",
+	"openrouter": "OPENROUTER_API_KEY",
+	"groq":       "GROQ_API_KEY",
 }
 
 // credentialVarFor resolves a provider alias or raw variable name.
