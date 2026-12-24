@@ -183,7 +183,11 @@ func runSetupWizard(ctx context.Context, in io.Reader, out, errw io.Writer, home
 		}
 	}
 	fmt.Fprintln(out)
-	fmt.Fprintln(out, "  Next: type a goal in the shell, or try `uta nebius demo` for a 60-second tour.")
+	if strings.TrimSpace(os.Getenv("NEBIUS_API_KEY")) != "" {
+		fmt.Fprintln(out, "  Next: type a goal in the shell, or try `uta nebius demo` for a live 60-second tour.")
+	} else {
+		fmt.Fprintln(out, "  Next: try `uta demo` for a zero-key 30-second tour, or run `uta setup` when you have a key.")
+	}
 	return nil
 }
 

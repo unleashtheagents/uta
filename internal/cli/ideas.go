@@ -233,6 +233,13 @@ do it for you automatically.`,
 			}
 			defer app.Close()
 
+			if !cmd.Flags().Changed("worker") {
+				dets := app.Registry.DetectAll(cmd.Context())
+				avail := availableProviders(app.Registry.Names(), dets)
+				if len(avail) > 0 && !containsString(avail, workerName) {
+					workerName = defaultWorker(avail)
+				}
+			}
 			if _, ok := app.Registry.Get(workerName); !ok {
 				return fmt.Errorf("worker %q not registered; try `uta providers` to see what's available", workerName)
 			}

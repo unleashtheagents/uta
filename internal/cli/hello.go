@@ -75,12 +75,15 @@ func runHello(cmd *cobra.Command, app *App) error {
 
 	fmt.Fprintln(out, "Try this next")
 	if len(avail) == 0 {
+		fmt.Fprintln(out, "  uta demo                                   # zero-key 30s AI Director tour (records an inspectable trajectory)")
 		fmt.Fprintln(out, "  uta setup                                  # paste a Nebius Token Factory key, set a daily cap, go")
+		fmt.Fprintln(out, "  uta providers add ollama --model llama3.3  # or connect any local / OpenAI-compatible endpoint")
 		fmt.Fprintln(out, "  uta doctor                                 # verify the install")
 	} else {
 		worker := defaultWorker(avail)
+		fmt.Fprintln(out, "  uta demo                                   # zero-key 30s AI Director tour (DAG + worktrees + sentinel)")
 		if worker == "nebius" {
-			fmt.Fprintln(out, "  uta nebius demo                            # 60s: Ultra plans, Super codes+tests, Lightning blocks, Nano compacts, cost report")
+			fmt.Fprintln(out, "  uta nebius demo                            # 60s live: Ultra plans, Super codes+tests, Lightning blocks, cost report")
 		} else {
 			fmt.Fprintln(out, "  uta setup                                  # add Nebius Token Factory: five Nemotron tiers behind one key")
 		}
@@ -98,10 +101,11 @@ func runHello(cmd *cobra.Command, app *App) error {
 	fmt.Fprintln(out, "  Full guide:  docs/mcp-server.md")
 	fmt.Fprintln(out)
 
-	fmt.Fprintln(out, "Deeper reading")
-	fmt.Fprintln(out, "  README.md            quick start + workflow YAML")
-	fmt.Fprintln(out, "  examples/profiles/   ready-to-use MissionProfiles (dev/ops/audit/research)")
-	fmt.Fprintln(out, "  examples/workflows/  multi-step orchestration recipes")
-	fmt.Fprintln(out, "  uta --help           every subcommand, one line each")
+	fmt.Fprintln(out, "Deeper reading & workspace commands")
+	fmt.Fprintln(out, "  uta mode list        built-in MissionProfiles (default, dev, ops, audit, research)")
+	fmt.Fprintln(out, "  uta project init     create a repo-local .uta/ workspace & context store")
+	fmt.Fprintln(out, "  uta init --workflow  scaffold a ready-to-edit uta.yaml in the current directory")
+	fmt.Fprintln(out, "  uta serve --web      open the local Web Control Plane on http://127.0.0.1:8080")
+	fmt.Fprintln(out, "  uta --help           every subcommand, grouped by workflow")
 	return nil
 }

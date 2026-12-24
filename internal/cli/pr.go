@@ -105,20 +105,21 @@ Examples:
 				prTitle = "uta: " + goal
 			}
 
-			// Create and checkout branch
-			fmt.Fprintf(cmd.ErrOrStderr(), "[uta pr] switching to branch %q...\n", branchName)
-			if _, err := execGit(ctx, workdir, "checkout", "-B", branchName); err != nil {
-				return fmt.Errorf("git checkout -B %s: %w", branchName, err)
-			}
-
-			// Set up provider
+			// Resolve provider BEFORE mutating git branches so a missing-provider
+			// error leaves the user's working tree untouched.
 			if workerName == "" {
 				detections := app.Registry.DetectAll(ctx)
 				avail := availableProviders(app.Registry.Names(), detections)
 				if len(avail) == 0 {
 					return errNoProviders
 				}
-				workerName = avail[0]
+				workerName = defaultWorker(avail)
+			}
+
+			// Create and checkout branch
+			fmt.Fprintf(cmd.ErrOrStderr(), "[uta pr] switching to branch %q...\n", branchName)
+			if _, err := execGit(ctx, workdir, "checkout", "-B", branchName); err != nil {
+				return fmt.Errorf("git checkout -B %s: %w", branchName, err)
 			}
 
 			bus := trajectory.NewBus()

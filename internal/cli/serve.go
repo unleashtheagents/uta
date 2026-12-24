@@ -382,7 +382,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			if len(avail) == 0 {
 				return mcp.ErrorResult("no provider on PATH")
 			}
-			worker = avail[0]
+			worker = defaultWorker(avail)
 		}
 		t, _ := time.ParseDuration(p.Timeout)
 		if t == 0 {
@@ -455,7 +455,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			if len(avail) == 0 {
 				return mcp.ErrorResult("no provider on PATH")
 			}
-			worker = avail[0]
+			worker = defaultWorker(avail)
 		}
 		timeout, _ := time.ParseDuration(p.Timeout)
 		if timeout == 0 {
@@ -572,7 +572,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		}
 		worker := p.Worker
 		if worker == "" {
-			worker = avail[0]
+			worker = defaultWorker(avail)
 		} else if !containsString(avail, worker) {
 			return mcp.ArgError("provider %q is not available (detected: %s)", worker, strings.Join(avail, ", "))
 		}

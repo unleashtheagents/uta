@@ -106,6 +106,7 @@ type Entry struct {
 	TokensIn  int64     `json:"tokens_in"`
 	TokensOut int64     `json:"tokens_out"`
 	USDCents  int64     `json:"usd_cents"`
+	USD       float64   `json:"usd,omitempty"`
 }
 
 // Spend is an aggregate over a window.
@@ -113,6 +114,16 @@ type Spend struct {
 	Calls    int
 	Tokens   int64
 	USDCents int64
+	USD      float64
+}
+
+// TotalUSD returns precise sub-cent spend when recorded, falling back to
+// integer cents for legacy entries or providers that only report cents.
+func (s Spend) TotalUSD() float64 {
+	if s.USD > 0 {
+		return s.USD
+	}
+	return float64(s.USDCents) / 100
 }
 
 // Ledger is an append-only JSONL usage log. Appends are single write
@@ -180,6 +191,11 @@ func (l *Ledger) SpendSince(providerName string, since time.Time) (Spend, error)
 		sp.Calls++
 		sp.Tokens += e.TokensIn + e.TokensOut
 		sp.USDCents += e.USDCents
+		if e.USD > 0 {
+			sp.USD += e.USD
+		} else if e.USDCents > 0 {
+			sp.USD += float64(e.USDCents) / 100
+		}
 	}
 	return sp, sc.Err()
 }
@@ -242,10 +258,10 @@ type Status struct {
 // Exceeded reports which cap, if any, the status is at or over.
 func (s Status) Exceeded() string {
 	switch {
-	case s.Limit.DailyUSD > 0 && float64(s.Day.USDCents)/100 >= s.Limit.DailyUSD:
-		return fmt.Sprintf("daily USD cap $%.2f reached ($%.2f spent today)", s.Limit.DailyUSD, float64(s.Day.USDCents)/100)
-	case s.Limit.MonthlyUSD > 0 && float64(s.Month.USDCents)/100 >= s.Limit.MonthlyUSD:
-		return fmt.Sprintf("monthly USD cap $%.2f reached ($%.2f spent this month)", s.Limit.MonthlyUSD, float64(s.Month.USDCents)/100)
+	case s.Limit.DailyUSD > 0 && s.Day.TotalUSD() >= s.Limit.DailyUSD:
+		return fmt.Sprintf("daily USD cap $%.2f reached ($%.4f spent today)", s.Limit.DailyUSD, s.Day.TotalUSD())
+	case s.Limit.MonthlyUSD > 0 && s.Month.TotalUSD() >= s.Limit.MonthlyUSD:
+		return fmt.Sprintf("monthly USD cap $%.2f reached ($%.4f spent this month)", s.Limit.MonthlyUSD, s.Month.TotalUSD())
 	case s.Limit.DailyTokens > 0 && s.Day.Tokens >= s.Limit.DailyTokens:
 		return fmt.Sprintf("daily token cap %d reached (%d used today)", s.Limit.DailyTokens, s.Day.Tokens)
 	case s.Limit.MonthlyTokens > 0 && s.Month.Tokens >= s.Limit.MonthlyTokens:

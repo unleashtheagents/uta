@@ -184,7 +184,7 @@ func runDoctor(cmd *cobra.Command, asJSON bool) error {
 		}
 	}
 	if !anyProvider {
-		add(doctorCheck{Status: "warn", Name: "providers", Detail: "no providers detected. Install at least one of: claude, gemini."})
+		add(doctorCheck{Status: "warn", Name: "providers", Detail: "no providers detected — run 'uta setup' (Nebius Token Factory), 'uta providers add', or install claude / agy / codex / gemini."})
 	}
 
 	// Audit tool adapters — best-effort PATH probe.
@@ -232,7 +232,7 @@ func finishDoctor(cmd *cobra.Command, report doctorReport, asJSON bool) error {
 		return nil
 	}
 	fmt.Fprintln(out, "Some checks failed or no provider is installed. See lines above.")
-	fmt.Fprintln(out, "Tip:  `uta hello` explains what to install and where to read more.")
+	fmt.Fprintln(out, "Tip:  `uta demo` runs a zero-key 30s tour; `uta setup` or `uta hello` configures your first provider.")
 	return exitWith(2)
 }
 

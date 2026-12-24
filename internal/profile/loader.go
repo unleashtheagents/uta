@@ -112,8 +112,10 @@ func LoadDir(dir string) ([]*MissionProfile, []error) {
 // the whole call, matching the fault-tolerant loader pattern used for
 // provider descriptors.
 func LoadAll(globalHome, projectRoot string) ([]*MissionProfile, []error) {
-	byName := map[string]*MissionProfile{
-		DefaultProfileName: EmbeddedDefault(),
+	builtins := EmbeddedBuiltins()
+	byName := make(map[string]*MissionProfile, len(builtins))
+	for _, p := range builtins {
+		byName[p.Name] = p
 	}
 
 	var errs []error

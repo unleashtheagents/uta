@@ -65,6 +65,8 @@ func newRunCmd() *cobra.Command {
 		resumeSession  string
 		verifyCmd      string
 		verifyRetries  int
+		budgetUSD      float64
+		budgetTokens   int64
 		guardFlags     verifyGuardFlags
 		isoFlags       isolationFlags
 	)
@@ -236,9 +238,21 @@ func newRunCmd() *cobra.Command {
 				return exitWith(3)
 			}
 
-			if workerName == "" {
+			if workerName == "" || strings.EqualFold(workerName, "auto") {
 				workerName = defaultWorker(available)
 				fmt.Fprintf(cmd.ErrOrStderr(), "[uta] worker=%s (auto-selected; --worker to override)\n", workerName)
+			} else if workflowFile != "" && !cmd.Flags().Changed("worker") && !containsString(available, workerName) {
+				if _, registered := app.Registry.Get(workerName); registered {
+					fallback := defaultWorker(available)
+					fmt.Fprintf(cmd.ErrOrStderr(), "[uta] workflow worker %q not detected; auto-selecting %q\n", workerName, fallback)
+					if plannerName == workerName && !cmd.Flags().Changed("planner") {
+						plannerName = fallback
+					}
+					if synthName == workerName && !cmd.Flags().Changed("synth") {
+						synthName = fallback
+					}
+					workerName = fallback
+				}
 			}
 			if !containsString(available, workerName) {
 				det := detections[workerName]
@@ -290,6 +304,17 @@ func newRunCmd() *cobra.Command {
 			if app.InProject() && workdir == "" {
 				workdir = app.ProjectRoot
 			}
+			refDir := workdir
+			if refDir == "" {
+				refDir, _ = os.Getwd()
+			}
+			if expanded, attached := expandFileRefs(goal, refDir); len(attached) > 0 {
+				goal = expanded
+				fmt.Fprintf(cmd.ErrOrStderr(), "[uta] attached %s\n", strings.Join(attached, ", "))
+			}
+			if yes && len(preApprove) == 0 {
+				preApprove = []string{"*"}
+			}
 
 			setTerminalTitle(cmd.OutOrStdout(), "uta — "+titleGoal(goal))
 			emitWarpAgentEvent(cmd.OutOrStdout(), warpAgentEvent{
@@ -330,6 +355,7 @@ func newRunCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("permissions: %w", err)
 			}
+			toolGate.autoApprove = yes
 			req.ToolGate = toolGate
 			if direct {
 				if len(preSet) > 0 {
@@ -351,6 +377,19 @@ func newRunCmd() *cobra.Command {
 				return err
 			}
 			engine.ApplyProfile(&req, mode)
+			if budgetUSD > 0 {
+				cents := int64(budgetUSD * 100)
+				if float64(cents) < budgetUSD*100 {
+					cents++
+				}
+				if cents < 1 {
+					cents = 1
+				}
+				req.MaxUSDCents = cents
+			}
+			if budgetTokens > 0 {
+				req.MaxTokens = budgetTokens
+			}
 			if mode != nil && len(mode.MCPServers) > 0 {
 				probes := engine.ApplyMCPBridge(ctx, &req, mode)
 				for _, p := range probes {
@@ -445,7 +484,7 @@ func newRunCmd() *cobra.Command {
 			}
 			fmt.Fprintf(cmd.ErrOrStderr(), "\n[uta] session %s status=%s subtasks=%d duration=%s%s\n",
 				result.SessionID, result.Status, len(result.Subtasks),
-				time.Since(runStart).Round(time.Second), usageSummary(result.Subtasks))
+				time.Since(runStart).Round(time.Second), sessionUsageSummary(app, result.SessionID, result.Subtasks))
 			for _, line := range modelFooterLines(app, result.SessionID) {
 				fmt.Fprintln(cmd.ErrOrStderr(), line)
 			}
@@ -501,7 +540,9 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&subtaskTimeout, "subtask-timeout", 10*time.Minute, "per-subtask timeout")
 	cmd.Flags().DurationVar(&runTimeout, "timeout", 30*time.Minute, "overall run timeout")
 	cmd.Flags().BoolVar(&failFast, "fail-fast", false, "abort the run on the first subtask failure")
-	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip interactive prompts; require --worker")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "auto-approve interactive tool prompts (explicit deny rules, sentinel, and sandbox still enforce)")
+	cmd.Flags().Float64Var(&budgetUSD, "budget-usd", 0, "hard dollar ceiling for this run in USD (e.g. 0.50); 0 = uncapped")
+	cmd.Flags().Int64Var(&budgetTokens, "budget-tokens", 0, "hard cumulative input+output token ceiling for this run; 0 = uncapped")
 	cmd.Flags().BoolVar(&direct, "direct", false, "no planner, no synthesis: the goal goes to one worker with tools (resume the session to continue the conversation)")
 	cmd.Flags().BoolVar(&printAnswer, "print", false, "print the final answer to stdout (default if no other --print* is set)")
 	cmd.Flags().BoolVar(&printJSONL, "print-jsonl", false, "stream every trajectory event to stdout as JSONL")
@@ -535,6 +576,43 @@ func printRecoveryHint(w io.Writer, result engine.RunResult) {
 		shortID(result.SessionID), completed, len(result.Subtasks))
 	fmt.Fprintf(w, "resume where it stopped (completed subtasks are not re-paid):\n  uta run --resume-session %s\n",
 		shortID(result.SessionID))
+}
+
+// sessionUsageSummary folds exact model-endpoint usage events (including
+// planner, worker, compact, and synthesis calls) when available, falling back
+// to subtask-level integer cents for CLI-only providers.
+func sessionUsageSummary(app *App, sessionID string, subs []store.Subtask) string {
+	if app != nil && app.Store != nil && sessionID != "" {
+		if events, err := app.Store.ListEvents(sessionID, 0, 0); err == nil {
+			var evTokens int64
+			var evUSD float64
+			var sawUsage bool
+			for _, ev := range events {
+				if ev.Kind != "subtask_stdout" {
+					continue
+				}
+				var u nebiusUsageEvent
+				if err := json.Unmarshal(ev.Payload, &u); err != nil || u.Type != "usage" {
+					continue
+				}
+				sawUsage = true
+				evTokens += u.TokensIn + u.TokensOut
+				evUSD += u.USD
+			}
+			if sawUsage && (evTokens > 0 || evUSD > 0) {
+				s := fmt.Sprintf(" tokens=%d", evTokens)
+				if evUSD > 0 {
+					if evUSD < 0.10 {
+						s += fmt.Sprintf(" cost=$%.4f", evUSD)
+					} else {
+						s += fmt.Sprintf(" cost=$%.2f", evUSD)
+					}
+				}
+				return s
+			}
+		}
+	}
+	return usageSummary(subs)
 }
 
 // usageSummary sums the per-subtask usage meta into a " tokens=… cost=…"

@@ -1008,6 +1008,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		TokensIn:       totalTokensIn,
 		TokensOut:      totalTokensOut,
 		ApproxUSDCents: p.estimateUSDCents(opts.Env, model, totalTokensIn, totalTokensOut),
+		ExactUSD:       usd,
 	}, nil
 }
 

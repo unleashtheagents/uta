@@ -174,7 +174,7 @@ your own workflow YAML and using 'uta run -f' instead.`,
 				if len(avail) == 0 {
 					return errNoProviders
 				}
-				worker = avail[0]
+				worker = defaultWorker(avail)
 			}
 
 			cond, err := parseStopCondition(stopWhen)

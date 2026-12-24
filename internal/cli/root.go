@@ -287,7 +287,7 @@ func Execute() {
 		&cobra.Group{ID: "integrate", Title: "Integrations:"},
 	)
 	shellCmd := newShellCmd()
-	addTo("start", newHelloCmd(), newSetupCmd(), newDoctorCmd(), newInitCmd(), newAuthCmd(), newLimitsCmd(), newProvidersCmd(), newNebiusCmd())
+	addTo("start", newHelloCmd(), newDemoCmd(), newSetupCmd(), newDoctorCmd(), newInitCmd(), newAuthCmd(), newLimitsCmd(), newProvidersCmd(), newNebiusCmd())
 	addTo("orchestrate", newRunCmd(), newPRCmd(), shellCmd, newMissionCmd(), newResumeCmd(), newUndoCmd(), newWorkspacesCmd(), newDiscussCmd(), newImproveCmd(), newAuditCmd(), newEvalCmd(), newShadowCmd(), newHITLCmd())
 	addTo("inspect", newSessionsCmd(), newTrajectoryCmd(), newLedgerCmd(), newReplayCmd(), newBenchCmd(), newPerfCmd(), newDashCmd())
 	addTo("workspace", newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newPermissionsCmd(), newSandboxCmd())
@@ -311,7 +311,7 @@ func Execute() {
 			return err
 		}
 		if ran && strings.TrimSpace(os.Getenv("NEBIUS_API_KEY")) == "" && len(available) == 0 {
-			fmt.Fprintln(cmd.ErrOrStderr(), "no provider configured yet — run `uta setup` when you have a key, or install claude / gemini / agy.")
+			fmt.Fprintln(cmd.ErrOrStderr(), "no provider configured yet — try `uta demo` (zero-key tour), `uta setup`, `uta providers add`, or install claude / agy / codex / gemini.")
 			return nil
 		}
 		return shellCmd.RunE(cmd, nil)

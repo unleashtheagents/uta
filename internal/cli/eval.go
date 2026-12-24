@@ -56,9 +56,9 @@ Example suite: examples/evals/smoke.yaml. Run it:
 				dets := app.Registry.DetectAll(cmd.Context())
 				avail := availableProviders(app.Registry.Names(), dets)
 				if len(avail) == 0 {
-					return fmt.Errorf("no provider on PATH; install claude or gemini, or pass --worker")
+					return fmt.Errorf("no provider detected; run `uta setup` or pass --worker")
 				}
-				fallback = avail[0]
+				fallback = defaultWorker(avail)
 			}
 
 			ctx, cancel := signalContext(cmd.Context())

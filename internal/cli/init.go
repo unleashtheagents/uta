@@ -15,6 +15,7 @@ import (
 func newInitCmd() *cobra.Command {
 	var workflow bool
 	var force bool
+	var workerFlag string
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "scaffold example config files",
@@ -28,7 +29,8 @@ func newInitCmd() *cobra.Command {
 				if _, err := os.Stat(dest); err == nil && !force {
 					return fmt.Errorf("%s already exists (pass --force to overwrite)", dest)
 				}
-				if err := os.WriteFile(dest, []byte(config.ExampleWorkflowYAML), 0o644); err != nil {
+				body := config.ExampleWorkflowYAMLFor(workerFlag)
+				if err := os.WriteFile(dest, []byte(body), 0o644); err != nil {
 					return err
 				}
 				fmt.Fprintf(out, "wrote %s — edit it, then run:  uta run -f %s -y\n", dest, dest)
@@ -50,6 +52,7 @@ func newInitCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&workflow, "workflow", false, "write an example uta.yaml in the current directory")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite uta.yaml if it exists")
+	cmd.Flags().StringVar(&workerFlag, "worker", "", "default worker provider to write into uta.yaml")
 	return cmd
 }
 

@@ -69,6 +69,18 @@ means running the command again).`,
 			if !dryRun && verifyCmd == "" {
 				return errors.New("--verify is required (e.g. 'go test ./...', 'npm test', 'pytest -q', 'forge test'), or use --dry-run")
 			}
+			if !cmd.Flags().Changed("worker") || (!cmd.Flags().Changed("gather-worker") && gatherWhenEmpty) {
+				dets := app.Registry.DetectAll(cmd.Context())
+				avail := availableProviders(app.Registry.Names(), dets)
+				if len(avail) > 0 {
+					if !cmd.Flags().Changed("worker") && !containsString(avail, worker) {
+						worker = defaultWorker(avail)
+					}
+					if gatherWhenEmpty && !cmd.Flags().Changed("gather-worker") && !containsString(avail, gatherWorker) {
+						gatherWorker = defaultWorker(avail)
+					}
+				}
+			}
 			if _, ok := app.Registry.Get(worker); !ok {
 				return fmt.Errorf("worker %q not registered; see `uta providers`", worker)
 			}

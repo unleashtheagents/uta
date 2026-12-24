@@ -281,6 +281,22 @@ func (w *Workflow) InferStrategy() string {
 	return "fanout"
 }
 
+// ExampleWorkflowYAMLFor returns ExampleWorkflowYAML tailored to the given
+// default worker (falling back to "claude" when worker is empty).
+func ExampleWorkflowYAMLFor(worker string) string {
+	w := strings.TrimSpace(worker)
+	if w == "" || w == "claude" {
+		return ExampleWorkflowYAML
+	}
+	out := strings.Replace(ExampleWorkflowYAML, "  worker: claude          # the default provider for every subtask",
+		fmt.Sprintf("  worker: %-15s # the default provider for every subtask", w), 1)
+	out = strings.Replace(out, "  planner: claude         # who decomposes the goal (defaults to worker)",
+		fmt.Sprintf("  planner: %-14s # who decomposes the goal (defaults to worker)", w), 1)
+	out = strings.Replace(out, "  worker: claude          # who writes the final answer (defaults to worker)",
+		fmt.Sprintf("  worker: %-15s # who writes the final answer (defaults to worker)", w), 1)
+	return out
+}
+
 // ExampleWorkflowYAML is what `uta init --workflow` writes.
 const ExampleWorkflowYAML = `version: 2
 # strategy: auto-detected from subtasks. Explicit values: 'fanout' (parallel,

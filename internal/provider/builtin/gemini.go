@@ -65,7 +65,7 @@ func (g *Gemini) Detect(ctx context.Context) provider.Detection {
 	if m := geminiVersionRE.FindString(strings.TrimSpace(string(out))); m != "" {
 		version = m
 	}
-	notes := "deprecated: gemini CLI client is deprecated; upgrade to 'agy' (Google Antigravity CLI)"
+	notes := "Google Gemini CLI"
 	return provider.Detection{
 		Available:  true,
 		BinaryPath: path,

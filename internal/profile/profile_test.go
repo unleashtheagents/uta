@@ -352,6 +352,29 @@ func TestLoadDir_SkipsNonYAML(t *testing.T) {
 	}
 }
 
+func TestEmbeddedBuiltins_AllParseAndValidate(t *testing.T) {
+	builtins := EmbeddedBuiltins()
+	wantNames := []string{"default", "dev", "ops", "audit", "research"}
+	if len(builtins) != len(wantNames) {
+		t.Fatalf("EmbeddedBuiltins count = %d, want %d", len(builtins), len(wantNames))
+	}
+	seen := map[string]bool{}
+	for _, p := range builtins {
+		seen[p.Name] = true
+		if p.Source != EmbeddedSource {
+			t.Errorf("%s: Source = %q, want %q", p.Name, p.Source, EmbeddedSource)
+		}
+		if err := p.Validate(); err != nil {
+			t.Errorf("%s: Validate failed: %v", p.Name, err)
+		}
+	}
+	for _, w := range wantNames {
+		if !seen[w] {
+			t.Errorf("missing embedded builtin %q", w)
+		}
+	}
+}
+
 func TestLoadAll_OverrideChain(t *testing.T) {
 	home := t.TempDir()
 	project := t.TempDir()
@@ -390,12 +413,15 @@ description: project ops
 		got[p.Name] = p.Description
 	}
 
-	// Expect: embedded default + audit (global) + dev (project) + ops (project).
-	if len(got) != 4 {
-		t.Errorf("expected 4 profiles, got %d: %v", len(got), got)
+	// Expect: embedded default & research + audit (global override) + dev (project override) + ops (project override).
+	if len(got) != 5 {
+		t.Errorf("expected 5 profiles, got %d: %v", len(got), got)
 	}
 	if _, ok := got[DefaultProfileName]; !ok {
 		t.Errorf("missing embedded default; got: %v", got)
+	}
+	if _, ok := got["research"]; !ok {
+		t.Errorf("missing embedded research; got: %v", got)
 	}
 	if got["dev"] != "project dev" {
 		t.Errorf("dev: project-local should win, got %q", got["dev"])

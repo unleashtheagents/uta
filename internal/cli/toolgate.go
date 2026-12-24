@@ -25,6 +25,7 @@ import (
 type toolGate struct {
 	policy      *policy.Policy
 	preApprove  map[string]bool
+	autoApprove bool
 	interactive bool
 	stdin       *bufio.Reader
 	stdinFile   *os.File // non-nil when stdin is a real terminal
@@ -124,6 +125,9 @@ func (g *toolGate) decide(ctx context.Context, req provider.ToolRequest) provide
 		return provider.ToolDecision{Allow: true, Reason: "allow rule " + rule, Source: "policy"}
 	}
 	// Ask.
+	if g.autoApprove {
+		return provider.ToolDecision{Allow: true, Reason: "--yes auto-approve", Source: "yes"}
+	}
 	if g.preApproved(req.Tool) {
 		return provider.ToolDecision{Allow: true, Reason: "--pre-approve", Source: "pre-approve"}
 	}

@@ -9,8 +9,9 @@ import (
 )
 
 // detectTimeout bounds a single provider's Detect() call so one misbehaving
-// agent binary (e.g., a hanging `--version`) can't stall DetectAll.
-const detectTimeout = 5 * time.Second
+// agent binary (e.g., a hanging `--version`) can't stall DetectAll, while
+// leaving headroom for Node-based CLIs cold-starting on first run.
+const detectTimeout = 10 * time.Second
 
 // detectConcurrency caps how many Detect() calls run in parallel. Each Detect
 // typically spawns a subprocess, so unbounded fan-out across many declarative

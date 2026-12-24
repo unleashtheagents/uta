@@ -27,7 +27,7 @@ func (g usageGuard) BeforeCall(ctx context.Context, name string) error {
 func (g usageGuard) AfterCall(ctx context.Context, rec engine.UsageRecord) {
 	g.Guard.AfterCall(ctx, limits.Entry{
 		Ts: rec.Ts, Provider: rec.Provider, Role: string(rec.Role), SessionID: rec.SessionID,
-		TokensIn: rec.TokensIn, TokensOut: rec.TokensOut, USDCents: rec.USDCents,
+		TokensIn: rec.TokensIn, TokensOut: rec.TokensOut, USDCents: rec.USDCents, USD: rec.USD,
 	})
 }
 
@@ -216,8 +216,8 @@ Nemotron tier, Claude's own cost field, operator rates for gemini / agy).`,
 				}
 				fmt.Fprintf(tw, "%s\t$%.4f / %d tok / %d calls\t$%.4f / %d tok / %d calls\t%s\t%s\n",
 					r.Provider,
-					float64(r.Day.USDCents)/100, r.Day.Tokens, r.Day.Calls,
-					float64(r.Month.USDCents)/100, r.Month.Tokens, r.Month.Calls,
+					r.Day.TotalUSD(), r.Day.Tokens, r.Day.Calls,
+					r.Month.TotalUSD(), r.Month.Tokens, r.Month.Calls,
 					describeLimit(r.Limit), state)
 			}
 			return tw.Flush()

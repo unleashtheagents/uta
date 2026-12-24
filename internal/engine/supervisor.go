@@ -79,6 +79,7 @@ type UsageRecord struct {
 	TokensIn  int64
 	TokensOut int64
 	USDCents  int64
+	USD       float64
 	Err       error
 }
 
@@ -957,12 +958,12 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 		result, err := prov.RunHeadless(ctx, prompt, opts, events)
 		close(events)
 		<-drainDone
-		if s.deps.Usage != nil && (result.TokensIn > 0 || result.TokensOut > 0 || result.ApproxUSDCents > 0) {
+		if s.deps.Usage != nil && (result.TokensIn > 0 || result.TokensOut > 0 || result.ApproxUSDCents > 0 || result.ExactUSD > 0) {
 			s.deps.Usage.AfterCall(ctx, UsageRecord{
 				Ts: time.Now(), Provider: prov.Name(), Role: opts.Role,
 				SessionID: sessionID, SubtaskID: subtaskID,
 				TokensIn: result.TokensIn, TokensOut: result.TokensOut,
-				USDCents: result.ApproxUSDCents, Err: err,
+				USDCents: result.ApproxUSDCents, USD: result.ExactUSD, Err: err,
 			})
 		}
 

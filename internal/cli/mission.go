@@ -334,7 +334,7 @@ func newMissionRunCmd() *cobra.Command {
 				return exitWith(3)
 			}
 			if workerName == "" {
-				workerName = available[0]
+				workerName = defaultWorker(available)
 			} else if !containsString(available, workerName) {
 				det := detections[workerName]
 				return fmt.Errorf("provider %q is not available: %s", workerName, firstNonEmptyStr(det.Notes, "not detected"))
