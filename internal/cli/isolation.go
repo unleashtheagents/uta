@@ -19,13 +19,17 @@ import (
 // isolationFlags are the workspace-isolation flags shared by the commands
 // that fan work out to several workers.
 type isolationFlags struct {
-	isolate bool
-	setup   []string
-	keep    string
+	isolate     bool
+	autoIsolate bool
+	onConflict  string
+	setup       []string
+	keep        string
 }
 
 func (f *isolationFlags) register(cmd *cobra.Command) {
-	cmd.Flags().BoolVar(&f.isolate, "isolate", false, "give every subtask its own git worktree of the working directory and merge its changes back when it succeeds (also: defaults.isolation in uta.yaml, UTA_ISOLATION=worktree)")
+	cmd.Flags().BoolVar(&f.isolate, "isolate", false, "give every subtask its own git worktree of the working directory and merge its changes back when it succeeds (also: defaults.isolation in uta.yaml, UTA_ISOLATION=worktree|auto)")
+	cmd.Flags().BoolVar(&f.autoIsolate, "auto-isolate", false, "automatically isolate parallel multi-subtask waves in git worktrees while running 1-subtask goals in-place")
+	cmd.Flags().StringVar(&f.onConflict, "on-conflict", "", "how to reconcile overlapping parallel edits: retry (default), referee (AI Merge Referee + gate), or fail")
 	cmd.Flags().StringArrayVar(&f.setup, "isolate-setup", nil, "shell command run in each fresh workspace before its worker starts, e.g. to install dependencies (repeatable; sees $UTA_MAIN_WORKDIR)")
 	cmd.Flags().StringVar(&f.keep, "keep-workspaces", "", "which workspaces stay on disk after their subtask: on_failure (default), never, always")
 }
@@ -47,11 +51,17 @@ func (f *isolationFlags) resolve(cmd *cobra.Command, app *App, wf *config.Workfl
 	if iso.Mode == "" {
 		iso.Mode = isolationModeFromEnv(os.Getenv("UTA_ISOLATION"))
 	}
+	if cmd.Flags().Changed("auto-isolate") && f.autoIsolate {
+		iso.Mode = engine.IsolationAuto
+	}
 	if cmd.Flags().Changed("isolate") {
 		iso.Mode = engine.IsolationNone
 		if f.isolate {
 			iso.Mode = engine.IsolationWorktree
 		}
+	}
+	if f.onConflict != "" {
+		iso.OnConflict = f.onConflict
 	}
 	if len(f.setup) > 0 {
 		iso.Setup = f.setup

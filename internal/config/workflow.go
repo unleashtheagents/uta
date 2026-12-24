@@ -85,11 +85,11 @@ func (w *WorkflowIsolation) UnmarshalYAML(value *yaml.Node) error {
 }
 
 func (w WorkflowIsolation) validate() error {
-	if !oneOf(w.Mode, "", "none", "worktree") {
-		return fmt.Errorf("defaults.isolation.mode: unknown value %q (expected 'none' or 'worktree')", w.Mode)
+	if !oneOf(w.Mode, "", "none", "worktree", "auto") {
+		return fmt.Errorf("defaults.isolation.mode: unknown value %q (expected 'none', 'worktree' or 'auto')", w.Mode)
 	}
-	if !oneOf(w.OnConflict, "", "retry", "fail") {
-		return fmt.Errorf("defaults.isolation.on_conflict: unknown value %q (expected 'retry' or 'fail')", w.OnConflict)
+	if !oneOf(w.OnConflict, "", "retry", "referee", "fail") {
+		return fmt.Errorf("defaults.isolation.on_conflict: unknown value %q (expected 'retry', 'referee' or 'fail')", w.OnConflict)
 	}
 	if !oneOf(w.Keep, "", "never", "on_failure", "always") {
 		return fmt.Errorf("defaults.isolation.keep: unknown value %q (expected 'on_failure', 'never' or 'always')", w.Keep)

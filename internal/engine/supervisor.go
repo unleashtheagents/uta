@@ -1078,9 +1078,17 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 			close(drainDone)
 		}()
 
+		var beforeSnap workdirSnapshot
+		if !req.isolated && req.Workdir != "" && req.ToolGate == nil || (!req.isolated && req.Workdir != "" && isExternalCLIProvider(prov.Name())) {
+			beforeSnap = captureWorkdirSnapshot(req.Workdir)
+		}
+
 		result, err := prov.RunHeadless(ctx, prompt, opts, events)
 		close(events)
 		<-drainDone
+		if beforeSnap != nil {
+			s.recordWorkdirDiffCheckpoints(sessionID, subtaskID, prov.Name(), req.Workdir, beforeSnap)
+		}
 		if s.deps.Usage != nil && (result.TokensIn > 0 || result.TokensOut > 0 || result.ApproxUSDCents > 0 || result.ExactUSD > 0) {
 			s.deps.Usage.AfterCall(ctx, UsageRecord{
 				Ts: time.Now(), Provider: prov.Name(), Role: opts.Role,
@@ -1478,6 +1486,14 @@ func classifyError(err error, runCtx context.Context) string {
 		return "workspace"
 	}
 	return "unknown"
+}
+
+func isExternalCLIProvider(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "claude", "agy", "codex", "gemini":
+		return true
+	}
+	return false
 }
 
 func providerBlobExt(workerName string) string {

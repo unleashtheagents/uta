@@ -72,8 +72,10 @@ func sessionFileChanges(app *App, sessionID string) ([]fileChange, error) {
 }
 
 // resolveCheckpointSession turns "", "latest" or a prefix into a session id
-// that has checkpoints.
-func resolveCheckpointSession(app *App, arg string) (string, error) {
+// that has checkpoints, warning on errOut when the absolute most-recent
+// session recorded no file edits so operators never accidentally roll back an
+// older session unaware.
+func resolveCheckpointSession(app *App, arg string, errOut io.Writer) (string, error) {
 	arg = strings.TrimSpace(arg)
 	if arg == "" || arg == "latest" || arg == "last" {
 		id, err := app.Store.LatestCheckpointSession()
@@ -81,7 +83,13 @@ func resolveCheckpointSession(app *App, arg string) (string, error) {
 			return "", err
 		}
 		if id == "" {
-			return "", errors.New("no file changes recorded yet (checkpoints are taken when an agent's write_file / edit_file runs through the permissions gate)")
+			return "", errors.New("no file changes recorded yet")
+		}
+		if recent, lerr := app.Store.ListSessions(1, 0, ""); lerr == nil && len(recent) > 0 && recent[0].ID != id {
+			if target, gerr := app.Store.GetSession(id); gerr == nil && errOut != nil {
+				fmt.Fprintf(errOut, "[uta] note: latest session %s changed no files; targeting most recent session with file changes %s (%q)\n",
+					shortID(recent[0].ID), shortID(id), truncateLine(target.Goal, 60))
+			}
 		}
 		return id, nil
 	}
@@ -143,7 +151,13 @@ func undoChanges(w io.Writer, changes []fileChange, dryRun bool) (restored int, 
 			if merr := os.MkdirAll(filepath.Dir(full), 0o755); merr != nil {
 				return restored, merr
 			}
-			if werr := os.WriteFile(full, []byte(fc.Before), 0o644); werr != nil {
+			mode := os.FileMode(0o644)
+			if st, serr := os.Stat(full); serr == nil {
+				mode = st.Mode().Perm()
+			} else if strings.HasPrefix(fc.Before, "#!") {
+				mode = 0o755
+			}
+			if werr := os.WriteFile(full, []byte(fc.Before), mode); werr != nil {
 				return restored, werr
 			}
 		}
@@ -175,7 +189,7 @@ the checkpoints themselves.`,
 			if len(args) == 1 {
 				arg = args[0]
 			}
-			sid, err := resolveCheckpointSession(app, arg)
+			sid, err := resolveCheckpointSession(app, arg, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}

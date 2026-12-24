@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/unleashtheagents/uta/internal/paths"
@@ -25,6 +27,10 @@ const (
 	// IsolationWorktree gives every subtask its own git worktree of the
 	// working directory and merges its changes back when it succeeds.
 	IsolationWorktree = "worktree"
+	// IsolationAuto enables worktree isolation automatically whenever a plan
+	// fans out >=2 subtasks (or runs a speculative race), while keeping
+	// 1-subtask / direct runs zero-overhead in the working directory.
+	IsolationAuto = "auto"
 )
 
 // What to do when a subtask's changes collide with changes that reached the
@@ -33,6 +39,9 @@ const (
 	// ConflictRetry re-runs the subtask on a fresh workspace that already
 	// holds the colliding changes.
 	ConflictRetry = "retry"
+	// ConflictReferee invokes the AI Merge Referee (synthesizer role) to
+	// reconcile conflicting files inside the workspace and re-verify its gate.
+	ConflictReferee = "referee"
 	// ConflictFail fails the subtask.
 	ConflictFail = "fail"
 )
@@ -79,19 +88,21 @@ type Isolation struct {
 }
 
 // Enabled reports whether subtasks are isolated by default.
-func (i Isolation) Enabled() bool { return i.Mode == IsolationWorktree }
+func (i Isolation) Enabled() bool {
+	return i.Mode == IsolationWorktree || i.Mode == IsolationAuto
+}
 
 // Validate rejects values the engine does not know.
 func (i Isolation) Validate() error {
 	switch i.Mode {
-	case "", IsolationNone, IsolationWorktree:
+	case "", IsolationNone, IsolationWorktree, IsolationAuto:
 	default:
-		return fmt.Errorf("isolation: unknown mode %q (expected %q or %q)", i.Mode, IsolationNone, IsolationWorktree)
+		return fmt.Errorf("isolation: unknown mode %q (expected %q, %q or %q)", i.Mode, IsolationNone, IsolationWorktree, IsolationAuto)
 	}
 	switch i.OnConflict {
-	case "", ConflictRetry, ConflictFail:
+	case "", ConflictRetry, ConflictReferee, ConflictFail:
 	default:
-		return fmt.Errorf("isolation: unknown on_conflict %q (expected %q or %q)", i.OnConflict, ConflictRetry, ConflictFail)
+		return fmt.Errorf("isolation: unknown on_conflict %q (expected %q, %q or %q)", i.OnConflict, ConflictRetry, ConflictReferee, ConflictFail)
 	}
 	switch i.Keep {
 	case "", KeepNever, KeepOnFailure, KeepAlways:
@@ -162,8 +173,9 @@ var orchestratorCarried = []string{
 
 // isolation is one run's workspace manager and policy.
 type isolation struct {
-	cfg Isolation
-	mgr *workspace.Manager
+	cfg      Isolation
+	mgr      *workspace.Manager
+	nextSlot atomic.Int64
 }
 
 func (iso *isolation) appliesTo(spec SubtaskSpec) bool {
@@ -203,6 +215,19 @@ func integrationAdmitFromContext(ctx context.Context) func() bool {
 
 // isolationNeeded reports whether any subtask of the plan runs isolated.
 func isolationNeeded(req RunRequest, plan Plan) bool {
+	if req.Isolation.Mode == IsolationAuto {
+		if len(plan.Subtasks) < 2 && !strings.EqualFold(req.Strategy, "race") {
+			for _, spec := range plan.Subtasks {
+				if spec.Isolation == IsolationWorktree {
+					return true
+				}
+			}
+			return false
+		}
+		if workspace.CheckGit(context.Background()) != nil {
+			return false
+		}
+	}
 	if req.Isolation.Enabled() {
 		for _, spec := range plan.Subtasks {
 			if spec.Isolation != IsolationNone {
@@ -230,6 +255,7 @@ func (s *Supervisor) openIsolation(ctx context.Context, sessionID string, req Ru
 		runID = runID[:8]
 	}
 	include := append([]string(nil), req.Isolation.Include...)
+	include = append(include, loadWorktreeInclude(req.Workdir)...)
 	for _, p := range orchestratorCarried {
 		// Next to the working directory and at the repository top: the two
 		// places rule discovery reads them from.
@@ -274,13 +300,23 @@ func (s *Supervisor) runInWorkspace(
 			"spec_id": spec.ID, "dir": ws.Dir, "base": ws.Base, "attempt": attempt,
 		})
 
+		slot := iso.nextSlot.Add(1)
+		portBase := 19000 + int(slot)*20
 		wreq := req
 		wreq.Workdir = ws.Dir
 		wreq.Env = append(append([]string(nil), req.Env...),
 			"UTA_MAIN_WORKDIR="+iso.mgr.Root(),
 			"UTA_WORKSPACE="+ws.Dir,
+			"UTA_WORKER_ID="+spec.ID,
+			"UTA_WORKER_SLOT="+strconv.FormatInt(slot, 10),
+			"UTA_WORKER_PORT_BASE="+strconv.Itoa(portBase),
 		)
 		wreq.isolated = true
+
+		// Zero-copy dependency hydration: link heavy ignored dependency dirs
+		// (node_modules, .venv, venv, vendor) before MarkBaseline so test gates
+		// run immediately in fresh worktrees without merging dependencies back.
+		hydrateWorkspaceDeps(iso.mgr.Root(), ws.Dir, wreq.Env)
 
 		if out, serr := runWorkspaceSetup(ctx, iso.cfg.Setup, ws.Dir, wreq.Env); serr != nil {
 			s.finishWorkspace(ctx, sessionID, subtaskID, spec, iso, ws, true)
@@ -306,6 +342,17 @@ func (s *Supervisor) runInWorkspace(
 		})
 		var conflict *workspace.ConflictError
 		if errors.As(ierr, &conflict) {
+			if iso.cfg.OnConflict == ConflictReferee && ctx.Err() == nil {
+				if s.resolveWorkspaceConflictsWithReferee(ctx, sessionID, subtaskID, spec, wreq, iso, ws, conflict) {
+					merged, ierr = iso.mgr.Integrate(ctx, ws, workspace.IntegrateOptions{
+						BeforeChange: s.integrationCheckpoint(sessionID, subtaskID, iso.mgr.Top()),
+					})
+					if ierr == nil {
+						goto integratedOK
+					}
+					errors.As(ierr, &conflict)
+				}
+			}
 			retry := attempt < iso.cfg.conflictRetries() && ctx.Err() == nil
 			s.emit(sessionID, subtaskID, trajectory.WorkspaceConflict, map[string]any{
 				"spec_id": spec.ID, "conflicts": conflict.Conflicts, "attempt": attempt, "retry": retry,
@@ -322,6 +369,8 @@ func (s *Supervisor) runInWorkspace(
 			s.finishWorkspace(ctx, sessionID, subtaskID, spec, iso, ws, true)
 			return res, fmt.Errorf("%w: %w", ErrWorkspace, ierr)
 		}
+
+	integratedOK:
 
 		added, modified, deleted, autoMerged := 0, 0, 0, []string{}
 		for _, c := range merged.Changes {
@@ -439,4 +488,96 @@ func runWorkspaceSetup(ctx context.Context, commands []string, dir string, env [
 		}
 	}
 	return "", nil
+}
+
+// loadWorktreeInclude reads optional .worktreeinclude patterns (one relative
+// pathspec per line, '#' comments ignored) from workdir.
+func loadWorktreeInclude(workdir string) []string {
+	if strings.TrimSpace(workdir) == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(workdir, ".worktreeinclude"))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// hydrateWorkspaceDeps creates fast symlinks in wsDir for heavy ignored
+// dependency directories (node_modules, .venv, venv, vendor) present in
+// mainRoot when absent in wsDir. Called right before MarkBaseline so Integrate
+// treats them as pre-existing ignored baseline entries and never merges them back.
+func hydrateWorkspaceDeps(mainRoot, wsDir string, env []string) {
+	for _, kv := range env {
+		if kv == "UTA_ISOLATION_HYDRATE_DEPS=0" || kv == "UTA_ISOLATION_HYDRATE_DEPS=off" {
+			return
+		}
+	}
+	if os.Getenv("UTA_ISOLATION_HYDRATE_DEPS") == "0" {
+		return
+	}
+	for _, dep := range []string{"node_modules", ".venv", "venv", "vendor"} {
+		src := filepath.Join(mainRoot, dep)
+		st, err := os.Stat(src)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		dst := filepath.Join(wsDir, dep)
+		if _, derr := os.Lstat(dst); derr == nil {
+			continue
+		}
+		_ = os.Symlink(src, dst)
+	}
+}
+
+// resolveWorkspaceConflictsWithReferee asks the synthesizer/judge provider to
+// semantically merge conflicting files in ws.Root against mainTop and verifies
+// spec.Gate (when present) before re-attempting integration.
+func (s *Supervisor) resolveWorkspaceConflictsWithReferee(
+	ctx context.Context, sessionID, subtaskID string, spec SubtaskSpec,
+	wreq RunRequest, iso *isolation, ws *workspace.Workspace, conflict *workspace.ConflictError,
+) bool {
+	synthName := firstNonEmpty(wreq.SynthName, wreq.WorkerName)
+	referee, ok := s.deps.Registry.Get(synthName)
+	if !ok || conflict == nil || len(conflict.Conflicts) == 0 {
+		return false
+	}
+	mainTop := iso.mgr.Top()
+	for _, relPath := range conflict.Paths() {
+		mainBytes, merr := os.ReadFile(filepath.Join(mainTop, relPath))
+		wsBytes, werr := os.ReadFile(filepath.Join(ws.Root, relPath))
+		if merr != nil || werr != nil {
+			return false
+		}
+		prompt := fmt.Sprintf(
+			"You are the AI Merge Referee for uta. Two parallel subtasks edited %q concurrently.\n"+
+				"Combine BOTH sets of changes cleanly with zero git conflict markers (no <<<<<<<, =======, >>>>>>>).\n"+
+				"Return ONLY the complete merged file contents — no markdown code fences, no commentary.\n\n"+
+				"=== CURRENT MAIN WORKSPACE (%s) ===\n%s\n\n=== PARALLEL WORKER (%s: %s) ===\n%s",
+			relPath, relPath, string(mainBytes), spec.ID, spec.Title, string(wsBytes),
+		)
+		rctx, cancel := context.WithTimeout(withRole(ctx, provider.RoleSynthesis), subtaskTimeout(spec, wreq))
+		res, rerr := s.callProvider(rctx, sessionID, subtaskID, referee, prompt, wreq)
+		cancel()
+		if rerr != nil || strings.TrimSpace(res.FinalText) == "" || strings.Contains(res.FinalText, "<<<<<<<") {
+			return false
+		}
+		if err := os.WriteFile(filepath.Join(ws.Root, relPath), []byte(res.FinalText), 0o644); err != nil {
+			return false
+		}
+	}
+	if spec.Gate != nil {
+		if gr := runGate(ctx, spec.Gate, ws.Dir, wreq.Env); !gr.Passed() {
+			return false
+		}
+	}
+	return true
 }
