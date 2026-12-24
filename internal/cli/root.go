@@ -60,6 +60,10 @@ type App struct {
 	// ProjectRoot is the directory containing .uta/, or empty if not in a
 	// project.
 	ProjectRoot string
+	// GitRoot is the nearest ancestor containing .git (directory or worktree
+	// pointer file) when auto-detection is active, or empty outside a Git
+	// repository (and when $UTA_HOME pins global mode).
+	GitRoot string
 	// ProjectName is the human-readable name from project.yaml, empty when
 	// not in a project.
 	ProjectName string
@@ -120,7 +124,74 @@ func sandboxModeOverride() (sandbox.Mode, error) {
 }
 
 // InProject reports whether this invocation is scoped to a project.
-func (a *App) InProject() bool { return a.ProjectRoot != "" }
+func (a *App) InProject() bool { return a != nil && a.ProjectRoot != "" }
+
+// InGitRepo reports whether this invocation detected an enclosing Git repository.
+func (a *App) InGitRepo() bool { return a != nil && a.GitRoot != "" }
+
+// WorkspaceRoot returns the effective workspace root directory for workdir and
+// permissions discovery: ProjectRoot when inside an initialized .uta project,
+// falling back to GitRoot when inside a Git repository without
+// .uta/project.yaml, or empty otherwise.
+func (a *App) WorkspaceRoot() string {
+	if a == nil {
+		return ""
+	}
+	if a.ProjectRoot != "" {
+		return a.ProjectRoot
+	}
+	return a.GitRoot
+}
+
+// EffectiveWorkdir returns explicit when non-empty, otherwise WorkspaceRoot()
+// (ProjectRoot, then GitRoot), falling back to cwd.
+func (a *App) EffectiveWorkdir(explicit string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return explicit
+	}
+	if root := a.WorkspaceRoot(); root != "" {
+		return root
+	}
+	cwd, _ := os.Getwd()
+	return cwd
+}
+
+// findGitRoot walks up from start looking for a directory containing a .git
+// directory or git-worktree/submodule .git file. Stops at the user's home
+// directory or filesystem root so $HOME/.git dotfiles never turn the entire
+// home directory into one workspace.
+func findGitRoot(start string) (string, bool) {
+	if start == "" {
+		var err error
+		start, err = os.Getwd()
+		if err != nil {
+			return "", false
+		}
+	}
+	abs, err := filepath.Abs(start)
+	if err != nil {
+		return "", false
+	}
+	homeDir, _ := paths.UserHome()
+	var resolvedHome string
+	if homeDir != "" {
+		resolvedHome, _ = filepath.EvalSymlinks(homeDir)
+	}
+	for {
+		if (homeDir != "" && abs == homeDir) || (resolvedHome != "" && abs == resolvedHome) {
+			return "", false
+		}
+		candidate := filepath.Join(abs, ".git")
+		if st, err := os.Stat(candidate); err == nil && (st.IsDir() || st.Mode().IsRegular()) {
+			return abs, true
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return "", false
+		}
+		abs = parent
+	}
+}
 
 // ProjectSubtaskEnv returns the project-scoped env vars every subtask
 // should see when uta is running inside a project. Returns nil when not
@@ -167,6 +238,9 @@ func newApp(_ context.Context) (*App, error) {
 				}
 			}
 		}
+		if gitRoot, ok := findGitRoot(cwd); ok {
+			app.GitRoot = gitRoot
+		}
 	}
 
 	sandboxMode, err := sandboxModeOverride()
@@ -189,7 +263,7 @@ func newApp(_ context.Context) (*App, error) {
 	// how (docs/ledger.md). Resolved on first use, so commands that start no
 	// session never ask git.
 	st.SetPrincipal(func() store.Principal {
-		dir, _ := os.Getwd()
+		dir := app.EffectiveWorkdir("")
 		who := principal.Default(dir)
 		return store.Principal{ID: who.ID, Source: who.Source, Surface: who.Surface}
 	})
@@ -291,8 +365,12 @@ func newApp(_ context.Context) (*App, error) {
 	return app, nil
 }
 
-// Execute is the entrypoint called from cmd/uta/main.go.
-func Execute() {
+const zeroProviderOnboardingText = `Welcome to uta — 0 providers detected, and zero API keys are needed to try it right now!
+  1. Run right now (zero keys):  uta demo
+  2. Connect an agent or key:    uta setup   (or install claude / agy / codex / gemini)`
+
+// NewRootCmd builds and returns the root `uta` Cobra command tree.
+func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "uta",
 		Short:         "unleash the agents — a CLI agent orchestrator",
@@ -331,31 +409,53 @@ func Execute() {
 	addTo("data", newMemoryCmd(), newRecallCmd(), newIdeasCmd(), newExportDBCmd(), newImportCmd())
 	addTo("integrate", newServeCmd())
 	// A bare `uta` in a terminal is the product, not a help page: run the
-	// first-run setup if nothing is configured, then open the shell. Piped
-	// or scripted invocations still get the help text.
+	// first-run setup if nothing is configured, then open the shell. When 0
+	// providers are detected, lead with a friendly 3-line zero-key onboarding
+	// prompt pointing directly to `uta demo` and `uta setup`. Piped or
+	// scripted invocations still get the help text and exit 0.
 	root.RunE = func(cmd *cobra.Command, args []string) error {
-		if !shouldOpenShell(isInteractive(cmd.InOrStdin(), cmd.OutOrStdout()), args) {
-			return cmd.Help()
-		}
+		interactive := isInteractive(cmd.InOrStdin(), cmd.OutOrStdout())
 		app, err := newApp(cmd.Context())
 		if err != nil {
+			if !shouldOpenShell(interactive, args) {
+				return cmd.Help()
+			}
 			return err
 		}
 		available := availableProviders(app.Registry.Names(), app.Registry.DetectAll(cmd.Context()))
+		if !shouldOpenShell(interactive, args) {
+			app.Close()
+			if len(args) == 0 && len(available) == 0 && strings.TrimSpace(os.Getenv("NEBIUS_API_KEY")) == "" {
+				fmt.Fprintln(cmd.OutOrStdout(), zeroProviderOnboardingText)
+				fmt.Fprintln(cmd.OutOrStdout())
+			}
+			return cmd.Help()
+		}
+		if len(available) == 0 && strings.TrimSpace(os.Getenv("NEBIUS_API_KEY")) == "" {
+			fmt.Fprintln(cmd.OutOrStdout(), zeroProviderOnboardingText)
+			fmt.Fprintln(cmd.OutOrStdout())
+		}
 		ran, err := maybeFirstRunSetup(cmd, app, available)
 		app.Close()
 		if err != nil {
 			return err
 		}
 		if ran && strings.TrimSpace(os.Getenv("NEBIUS_API_KEY")) == "" && len(available) == 0 {
-			fmt.Fprintln(cmd.ErrOrStderr(), "no provider configured yet — try `uta demo` (zero-key tour), `uta setup`, `uta providers add`, or install claude / agy / codex / gemini.")
+			fmt.Fprintln(cmd.ErrOrStderr(), zeroProviderOnboardingText)
 			return nil
 		}
 		return shellCmd.RunE(cmd, nil)
 	}
 	root.SetHelpCommandGroupID("start")
 	root.SetCompletionCommandGroupID("integrate")
+	root.InitDefaultHelpCmd()
+	root.InitDefaultCompletionCmd()
+	return root
+}
 
+// Execute is the entrypoint called from cmd/uta/main.go.
+func Execute() {
+	root := NewRootCmd()
 	if err := root.Execute(); err != nil {
 		var ee *exitError
 		if errors.As(err, &ee) {
