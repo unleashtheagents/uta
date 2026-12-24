@@ -1,53 +1,108 @@
-# uta as an MCP server
+# Protocol Server Guide: MCP (stdio & HTTP), ACP IDE Director & A2A
 
-`uta serve --mcp` makes the entire uta CLI callable from any [Model Context
-Protocol](https://spec.modelcontextprotocol.io) client. Wire it into Claude
-Code, Cursor, or any other MCP-aware agent and they gain — via a single
-process they launch on stdio — uta's planner/fan-out engine, idea backlog,
-trajectory database, audit reflector, and inter-agent whiteboard.
+`uta serve` exposes the orchestrator over the modern three-protocol agent
+interoperability stack from a single pure-Go binary:
 
-Protocol version advertised: `2024-11-05`. JSON-RPC 2.0 over stdin/stdout.
+1. **MCP (Model Context Protocol)** — **stdio** (`uta serve --mcp`) and
+   **Streamable HTTP** (`uta serve --mcp-http` or `uta serve --web` at
+   `http://127.0.0.1:8080/mcp`) so external agents (Claude Code, Cursor,
+   Windsurf, custom MCP clients) can invoke `uta`'s DAG supervisor, `.steer`
+   compiler/runtime, Reflector auditor, backlog, and whiteboard.
+2. **ACP (Agent Client Protocol)** — **JSON-RPC 2.0 over stdio**
+   (`uta serve --acp`) so ACP-native editors (**Zed, JetBrains, Neovim,
+   VS Code**) can drive `uta` directly as an **AI Director**, receiving live
+   DAG plan checklists (`session/update`), subtask/tool call telemetry, and
+   streamed answers.
+3. **A2A (Agent-to-Agent Discovery)** — `GET /.well-known/agent-card.json` (and
+   `GET /api/a2a/card`) served by `uta serve --web` / `--mcp-http`, publishing
+   `uta`'s protocol capabilities, active MissionProfile modes, and endpoints.
 
-## Tool catalog
+---
+
+## 1. ACP IDE Server (`uta serve --acp`)
+
+Speak the **Agent Client Protocol** (`protocolVersion: 1`) over stdin/stdout so
+your editor treats `uta`'s multi-agent supervisor as a native coding agent:
+
+```sh
+# Print a ready-to-paste Zed agent_servers configuration block:
+uta serve --print-mcp-config zed
+```
+
+Paste into Zed's `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "uta": {
+      "command": "uta",
+      "args": ["serve", "--acp"]
+    }
+  }
+}
+```
+
+### What ACP streams into your IDE
+
+- **`initialize` / `session/new` / `session/set_mode`** — negotiates
+  capabilities, sets the workspace `cwd`, and lets the editor select a
+  MissionProfile mode (`default`, `dev`, `ops`, `audit`, `research`).
+- **`session/prompt`** — runs the first turn through `uta`'s Supervisor (with
+  `Sentinel`, `ToolGate`, `Usage` spend caps, `Memory`, and `Whiteboard`) and
+  automatically threads follow-up prompts in the same ACP session through
+  `Supervisor.Resume` (preserving context across multi-turn IDE chats).
+- **`session/update` notifications** — translates `trajectory.Bus` events live
+  into ACP `plan` entries (pending → in_progress → completed/failed per
+  subtask), `tool_call` / `tool_call_update` cards, and `agent_message_chunk`
+  text deltas.
+- **`session/cancel`** — cancels an in-flight multi-agent turn cleanly without
+  dropping the IDE session.
+
+---
+
+## 2. MCP Server — Stdio (`--mcp`) & Streamable HTTP (`--mcp-http`)
+
+### Launch modes
+
+```sh
+# Stdio transport (spawned on demand by Claude Code, Cursor, etc.)
+uta serve --mcp
+
+# Standalone Streamable HTTP MCP transport on http://127.0.0.1:8080/mcp
+uta serve --mcp-http --port 8080
+
+# Co-hosted with SSE Web Mission Control + A2A Agent Card
+uta serve --web --port 8080
+
+# Emit ready-to-paste client configs (claude-code | cursor | zed | generic)
+uta serve --print-mcp-config claude-code > .mcp.json
+uta serve --print-mcp-config cursor      > ~/.cursor/mcp.json
+```
+
+Protocol version advertised: `2024-11-05` (with Streamable HTTP `POST /mcp`
+JSON-RPC 2.0 request/batch/notification handling and localhost DNS-rebinding /
+cross-origin protection).
+
+### MCP Tool Catalog (14 tools)
 
 | Tool | Mutates? | Use it to |
 |---|---|---|
-| `uta_providers_list`    | no  | inspect detected agent CLIs and their capabilities |
-| `uta_ideas_list`        | no  | scan the project's improvement backlog |
+| `uta_providers_list`    | no  | inspect detected agent CLIs and HTTP model endpoints with capabilities |
+| `uta_ideas_list`        | no  | scan the project's improvement backlog (severity-sorted) |
 | `uta_ideas_add`         | yes | push a new idea to the backlog |
 | `uta_ideas_show`        | no  | fetch one idea by id |
-| `uta_sessions_list`     | no  | list recent orchestration runs |
-| `uta_trajectory_get`    | no  | replay the full event timeline for one session |
+| `uta_sessions_list`     | no  | list recent orchestration runs (secret-scrubbed) |
+| `uta_trajectory_get`    | no  | replay the full redacted event timeline for one session |
 | `uta_audit`             | yes | run one Reflector audit pass over a directory (audit-only, no auto-fix) |
-| `uta_run`               | yes | one-shot goal execution through the supervisor |
-| `uta_mission_check`     | no  | parse + static-check a steer program (inline source, zero spend) |
-| `uta_mission_run`       | yes | execute a steer program; its own budget declaration bounds spend |
-| `uta_improve_pick`      | no  | inspect the next idea the improve loop would pick |
-| `uta_whiteboard_set`    | yes | post a note to the inter-agent whiteboard |
-| `uta_whiteboard_get`    | no  | read the latest note for one key |
-| `uta_whiteboard_list`   | no  | list the latest note per distinct key |
+| `uta_run`               | yes | execute an orchestrated goal through the Supervisor (governed by `ToolGate`, `Sentinel`, `Usage`, and async `HITL`) |
+| `uta_mission_check`     | no  | parse + static-check inline `.steer` source (including `policy P` & capability raises; zero spend) |
+| `uta_mission_run`       | yes | execute an inline `.steer` program bounded by its mandatory linear budget (supports `resume_session`) |
+| `uta_improve_pick`      | no  | inspect the next actionable idea the improve loop would pick |
+| `uta_whiteboard_set`    | yes | post a structured JSON note to the inter-agent whiteboard |
+| `uta_whiteboard_get`    | no  | read the latest note for one key on the whiteboard |
+| `uta_whiteboard_list`   | no  | list the latest note per distinct key on the whiteboard |
 
-The mutation surface is narrow on purpose — the MCP-client model is
-cooperative, not blanket trust. Notably, `uta_audit` runs **one Reflector
-iteration with no auto-fix**: the calling agent receives findings; the
-human (or a follow-up `uta improve` run) decides what to do.
-
-## Project scope
-
-If `uta serve --mcp` is launched inside a project tree (one that has a
-`.uta/project.yaml`), every tool that reads or writes session data, ideas,
-or whiteboard entries is **project-scoped**. Outside a project, the same
-tools operate against your global `~/.uta/` home.
-
-The stderr banner uta prints at startup tells you which scope is active:
-
-```
-uta MCP server ready · proto=2024-11-05 · tools=12 · project=myrepo (/abs/path)
-```
-
-## Wire it into Claude Code
-
-Drop this into `.mcp.json` at the root of the repo you want to expose:
+### Wire into Claude Code (`.mcp.json`) or Cursor (`~/.cursor/mcp.json`)
 
 ```json
 {
@@ -60,88 +115,46 @@ Drop this into `.mcp.json` at the root of the repo you want to expose:
 }
 ```
 
-Claude Code will spawn `uta serve --mcp` on stdio, advertise the tool
-catalog to the model, and call into uta when the model picks one. A
-ready-to-copy version lives at [`examples/mcp/claude-code.mcp.json`](../examples/mcp/claude-code.mcp.json).
+Ready-to-copy configs also live under [`examples/mcp/`](../examples/mcp/).
 
-## Wire it into Cursor
+---
 
-`~/.cursor/mcp.json` (or per-project `.cursor/mcp.json`):
+## 3. A2A Agent Card Discovery (`/.well-known/agent-card.json`)
 
-```json
-{
-  "mcpServers": {
-    "uta": {
-      "command": "uta",
-      "args": ["serve", "--mcp"]
-    }
-  }
-}
-```
+Whenever `uta serve --web` or `uta serve --mcp-http` is running, `uta` serves
+an A2A Agent Card at `http://127.0.0.1:<port>/.well-known/agent-card.json` (and
+`/api/a2a/card`) advertising:
 
-A copy lives at [`examples/mcp/cursor.mcp.json`](../examples/mcp/cursor.mcp.json).
+- Agent identity, version, and streaming/state-history capabilities.
+- All available skills, dynamically populated from `dag-orchestration` plus
+  every loaded MissionProfile (`default`, `dev`, `ops`, `audit`, `research`,
+  and custom project profiles).
+- Endpoint URLs for `mcp_streamable_http` (`/mcp`), `sse_events`
+  (`/api/events/stream`), and `run` (`/api/run`).
 
-## Generic clients
+---
 
-Any MCP client that supports stdio transport works. The launch command is
-always:
+## Governance & Safety Posture
 
-```sh
-uta serve --mcp
-```
-
-`uta serve --print-mcp-config <client>` emits a ready-to-paste config
-block for `claude-code`, `cursor`, or `generic`.
-
-## Example: Claude Code → uta orchestrate → Gemini repo-context → back to Claude Code
-
-Once uta is wired in as an MCP server, a single user message to Claude
-Code can fan a whole repo-wide question out to Gemini (which has the
-million-token context window) while Claude orchestrates and synthesizes:
-
-```
-You: Use uta to ask Gemini for a repo-wide summary of all auth code,
-     then review it.
-
-Claude: [calls uta_run with goal="repo-wide summary of all auth code",
-         worker="gemini"]
-         → uta planner decomposes into subtasks
-         → Gemini executes each with full repo context
-         → uta synthesizes
-         → Claude receives the final answer and the session_id
-        [calls uta_trajectory_get to read the per-subtask findings]
-        [returns its own review of Gemini's summary]
-```
-
-Every step lands in uta's trajectory DB; `uta sessions` / `uta dash`
-shows it the same as if you'd typed `uta run` yourself.
-
-## Safety posture
-
-- `uta_run` and `uta_audit` execute real provider CLIs on real
-  directories. The caller controls the workdir argument; the cooperative
-  MCP-client model assumes the caller is acting in good faith.
-- `uta_audit` is **audit-only** through MCP. To act on findings, the user
-  runs `uta improve` (or `uta audit --max-iterations >1`) themselves at
-  the terminal.
-- HITL and capability gates remain in force: a profile that requires a
-  human-signed approval to write outside the workdir still does so when
-  `uta_run` is invoked from MCP.
-- Budgets remain enforced. A workspace-level cap on `~/.uta/budget.yaml`
-  applies to MCP-driven runs too.
-
-## Troubleshooting
-
-| Symptom | Likely cause |
-|---|---|
-| Client doesn't list `uta_*` tools | `uta` not on PATH from the client's launch env |
-| `no provider on PATH` from `uta_run` | install at least one of: `claude`, `gemini`, or drop a YAML in `~/.uta/providers/` |
-| Sessions list empty inside a project | the project's `.uta/` was deleted, or the client launched uta outside the project tree |
-| Tool calls hang | check stderr of the spawned process — auth prompts, version mismatches, etc. surface there |
+- **Project & Git scoping**: Launched inside a `.uta/project.yaml` project (or
+  git workspace), session history, ideas, and whiteboard notes scope cleanly to
+  that workspace; every session created through MCP, ACP, or Web records its
+  cryptographic principal and surface (`mcp`, `acp`, `web`) at the root of its
+  SHA-256 ledger chain.
+- **Full pre-execution governance**: `uta_run`, `uta_mission_run`, and ACP
+  `session/prompt` runs wire `ToolGate` (`.uta/permissions.yaml`), `Sentinel`
+  anomaly/wall-clock watchdogs, user-level `Usage` spend caps (`uta limits`),
+  OS sandboxing (`Seatbelt` / `bubblewrap`), and non-blocking async `HITL`
+  gates (`uta hitl approve <session>` or Web Mission Control's HITL inbox).
+- **Redacted outputs & localhost boundary**: `uta_sessions_list` and
+  `uta_trajectory_get` scrub secret-shaped tokens before returning payloads to
+  calling agents, and HTTP endpoints (`/mcp`, `/api/run`, `/api/hitl/action`)
+  enforce localhost `Host` / `Origin` checks against cross-site or DNS-rebinding
+  requests.
 
 ## See also
 
-- [`internal/mcp/`](../internal/mcp/) — the protocol implementation.
-- [`internal/cli/serve.go`](../internal/cli/serve.go) — tool registration.
-- [`examples/mcp/`](../examples/mcp/) — copy-pasteable client configs.
-- [`tests/e2e/mcp_serve_smoke_test.go`](../tests/e2e/mcp_serve_smoke_test.go) — end-to-end verification.
+- [`internal/acp/`](../internal/acp/) — Agent Client Protocol stdio server.
+- [`internal/mcp/`](../internal/mcp/) — MCP stdio + Streamable HTTP implementation.
+- [`internal/cli/serve.go`](../internal/cli/serve.go) & [`internal/cli/serve_web.go`](../internal/cli/serve_web.go) — server flags, tool registration, and HTTP routes.
+- [`docs/web-dashboard.md`](web-dashboard.md) — SSE Web Mission Control reference.

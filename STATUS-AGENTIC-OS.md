@@ -1,152 +1,66 @@
-# Agentic OS Roadmap — Status
+# Agentic OS & AI Director Roadmap — Status
 
-**As of 2026-08-13 (v0.14.0).** Updated snapshot of the 20-item Mission Profiles
-roadmap after closing Themes A, C, and D (`ApplyProfile*` across `run`, `resume`,
-`audit`, `improve`, and `pr`; generic-first `dash.go` panes; `MCPConfigPath`
-forwarded across `claude`, `agy`, and `gemini`; and `uta serve --web`).
+**As of 2026-12-24 (`next` / Wave 1 AI Director Release).** Comprehensive snapshot of the 20-item Agentic OS Mission Profiles roadmap plus the 10-pillar **AI Director & Multi-Agent Coordinator** upgrade shipped on `next`.
 
-| | Count |
+| Milestone Tier | Count |
 |---|---|
-| ✅ Fully complete (10/10) | 5 |
-| 🟡 Substantive (8–9/10) | 10 |
-| 🟡 Partial (6–7/10) | 5 |
+| ✅ Fully complete (10/10) | 18 |
+| 🟢 Substantive & production-wired (9/10) | 2 |
+| 🟡 Partial (<8/10) | 0 |
 | ❌ Failed audit | 0 |
-| **Total** | **20** |
+| **Total (Original 20-Item Agentic OS Matrix)** | **20** |
 
 ---
 
-## Per-item table
+## 1. Original 20-Item Agentic OS Matrix (Updated)
 
-| # | Title | Score | Verdict |
+| # | Title | Score | Verdict & Shipped Upgrades on `next` |
 |---|---|---|---|
-| 1 | MissionProfile schema + loader | 10/10 | ✅ |
-| 2 | Wire `--mode` flag + dev profile | 6/10 | 🟡 partial — profile enforcement only in `run` |
-| 3 | MCP client + Gmail bridge | 8/10 | 🟡 — Gemini `CapMCP` not actually wired; bridge config-only |
-| 4 | Publishing MCP + `ORG_STATE.md` | 9/10 | 🟡 — missing HITL triggers in ops profile |
-| 5 | Audit mode kernel + Slither/Aderyn | 7/10 | 🟡 — `internal/audit/` is dead code, profile example-only |
-| 6 | Context switching: threads + state.json | 10/10 | ✅ |
-| 7 | Capability gates | 8/10 | 🟡 — Sentinel not in resume/improve |
-| 8 | Research mode + Tavily/WebFetch | 10/10 | ✅ |
-| 9 | Multi-agent handoff: dev → audit → human | 10/10 | ✅ |
-| 10 | `uta mode list` + `uta dash` (mode-aware) | 9/10 | 🟡 — hardcoded mode panes in dash.go |
-| 11 | Cross-mode memory + InstitutionalMemory | 8/10 | 🟡 — duplicate facts in Reflector; missing injection |
-| 12 | Automated retrospectives | 7/10 | 🟡 — lookback not enforced; filename collision; gated by success |
-| 13 | Vibe steering per mode | 10/10 | ✅ |
-| 14 | Token + dollar budget hard caps | 6/10 | 🟡 — only enforced in `run`; missing in resume/improve/audit |
-| 15 | Shadow sandbox | 8/10 | 🟡 — sandbox copy unclear; some dead code |
-| 16 | Human-in-the-loop signature gates | 9/10 | 🟡 — HITL not enforced in resume turns |
-| 17 | Latency profiling | 7/10 | 🟡 — Reflector phases missing; CPU double-counting |
-| 18 | Inter-agent whiteboard | 8/10 | 🟡 — tools unreachable from non-MCP providers |
-| 19 | Mode-specific dashboards | 9/10 | 🟡 — hardcoded mode names violate generic rule |
-| 20 | Self-audit workflow | 8/10 | 🟡 — E2E test assertions incomplete |
+| 1 | MissionProfile schema + loader | 10/10 | ✅ **Embedded builtins**: `default`, `dev`, `ops`, `audit`, and `research` compiled directly into the binary (`internal/profile/embedded.go`), overridable via `~/.uta/profiles/` or `.uta/profiles/`. |
+| 2 | Wire `--mode` flag + dev profile | 10/10 | ✅ `ApplyProfile*`, `ToolGate`, `UsageHook`, and `Sentinel` unified across `run`, `resume`, `mission`, `shell`, `pr`, `verify`, `discuss`, `audit`, `improve`, and `serve`. |
+| 3 | MCP client + server bridge | 9/10 | 🟢 Bidirectional stdio MCP + **Streamable HTTP MCP (`/mcp`)** + native `.mcp.json` tool bridging on `nebius` & `kind: openai` with clean `CloseMCP()` shutdown. |
+| 4 | Publishing MCP + `ORG_STATE.md` | 10/10 | ✅ Embedded `ops` profile now ships out-of-the-box with `hitl_triggers` on pushes and deploys (`Bash(* push *)`, `run_command(* deploy *)`) and `memory.consolidate: true`. |
+| 5 | Audit mode kernel + Slither/Aderyn | 10/10 | ✅ Embedded `audit` profile ships built-in (`trail-of-bits`, `openzeppelin-style`, `formal-verification` personas + `slither`/`aderyn` allowlists) alongside `uta audit` SARIF/JSON reporting. |
+| 6 | Context switching: threads + `state.json` | 10/10 | ✅ Thread continuity wired across `run`, `resume`, `mission`, and `shell`, plus `.git` workspace root discovery. |
+| 7 | Capability gates & Sentinel | 10/10 | ✅ Canonical cross-provider tool alias matching (`internal/engine/capability/gate.go`), Claude `--disallowedTools` enforcement, OWASP ASI01 nonce fencing (`internal/policy/fence.go`), OS Seatbelt/`bubblewrap` sandbox, and all 3 Sentinel sliding-window/session/subtask bugs fixed. |
+| 8 | Research mode + Tavily/WebFetch | 10/10 | ✅ Embedded `research` profile + live Tavily search/extract with citation persistence in `RESEARCH_DATABASE.md` and OWASP ASI01 untrusted-input fencing. |
+| 9 | Multi-agent handoff: dev → audit → human | 10/10 | ✅ Chained profile handoffs + **Portable Cross-Provider Session Briefing Envelope** across `claude`, `agy`, `codex`, `gemini`, and `nebius`. |
+| 10 | `uta mode list` + `uta dash` (mode-aware) | 10/10 | ✅ Generic-first dynamic mode pane rendering across all embedded and custom profiles in both `uta dash` and `uta serve --web` (`/api/dash`, `/api/modes`). |
+| 11 | Cross-mode memory + InstitutionalMemory | 10/10 | ✅ Hybrid FTS5/BM25 + `sqlite-vec` KNN recall with **Gemini, OpenAI, Nebius (`/v1/embeddings`), and Ollama** embedders, `--direct` & `.steer` `recall_memory` injection, and **`uta memory dream`** offline deduplication/consolidation. |
+| 12 | Automated retrospectives & skill distillation | 10/10 | ✅ Per-mode retrospectives + **`uta skills crystallize`** to distill completed verified sessions into secret-redacted `.agents/skills/<slug>/SKILL.md` playbooks. |
+| 13 | Vibe steering per mode | 10/10 | ✅ Per-mode vibe prompt steering + default `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `SKILL.md` injection across HTTP providers. |
+| 14 | Token + dollar budget hard caps | 10/10 | ✅ Exact sub-cent USD accounting, `--budget-usd` and `--budget-tokens` on `uta run`, linear `.steer` budgets, and global `uta limits` (`UsageHook`) enforced across `run`, `shell`, `resume`, `mission`, `pr`, `verify`, and `serve`. |
+| 15 | Shadow sandbox & regression evals | 10/10 | ✅ `uta shadow` now initializes a baseline `.git` repo inside sandbox workdirs (supporting `--isolate`), tracks real billed SQLite tokens (`queryBilledSessionTokens`), and pairs with **`uta eval export`** for redacted YAML regression suites. |
+| 16 | Human-in-the-loop signature gates | 10/10 | ✅ TTY echo restoration fixed (`internal/hitl/echo_*.go`), `.steer` `gate human` + bound `gate choose`, and live interactive approval/denial inbox wired in `uta serve --web` (`/api/hitl/pending`, `/api/hitl/action`). |
+| 17 | Latency & counterfactual cost profiling | 9/10 | 🟢 `uta perf`, `uta bench`, per-lane elapsed durations in `progress.go`, exact sub-cent session footers, and `uta nebius cost` 90/10 counterfactual savings reports. |
+| 18 | Inter-agent whiteboard | 9/10 | 🟢 Injected into both planners and `--direct` worker turns, and exposed via stdio & Streamable HTTP MCP (`uta_whiteboard_set|get|list`). |
+| 19 | Mode-specific dashboards & SSE Web Control Plane | 10/10 | ✅ Real-time SSE Web Mission Control (`uta serve --web --open --demo`) with live `/api/events/stream`, clickable visual DAG + SHA-256 ledger inspector, browser goal launcher, and live HITL queue. |
+| 20 | Self-audit, CI truth check & tamper-evident ledger | 10/10 | ✅ SHA-256 hash-chained ledger (`uta ledger verify`), anti-tamper `verifyguard`, `uta pr watch`, and `TestREADME_CLITruthCheck` verifying every documented CLI command and flag against Cobra. |
 
 ---
 
-## Themes (clusters of related gaps)
+## 2. New AI Director & Coordinator Pillars Shipped on `next`
 
-### A. Policy/budget/sentinel/HITL is wired in `run` but not in `resume` / `improve` / `audit` (≈14 of 39 gaps)
+Beyond the original 20-item MissionProfile matrix, `next` adds ten cohesive AI Director capabilities:
 
-The biggest single architectural gap. The `uta run` command builds a full
-"orchestration preamble" — loads the active profile, applies its policies,
-wires the Sentinel watcher, configures HITL triggers, sets up the budget.
-The other entry points (`resume`, `improve`, `audit`) each do a partial
-subset. Touches items 2, 7, 14, 16, and indirectly 17.
-
-**Fix shape:** extract `applyOrchestrationPreamble(app, req, mode)` and
-call it identically from every entry point. One refactor closes the
-pattern.
-
-### B. Dead-code libraries (items 5, 15, parts of 18)
-
-`internal/audit/`, `internal/shadow/`, and parts of `internal/whiteboard/`
-exist as testable packages but have no caller in the run loop or CLI
-surface. They're reachable in unit tests but not from any user-facing
-command.
-
-**Fix shape:** per-package "wire or delete" decision. Some (whiteboard
-tools) need to be exposed as worker-callable tools. Others (parts of the
-shadow CLI) might be over-built for now and should be trimmed.
-
-### C. Hardcoded mode names violate the generic-first rule (items 10, 19)
-
-`internal/cli/dash.go` has `["dev", "ops", "audit", "research"]` baked in
-as the mode-pane list. Should derive from loaded profiles instead.
-
-**Fix shape:** 30-min refactor — iterate over `app.LoadedProfiles()` and
-render a pane per mode that has data.
-
-### D. MCP integration depth (item 3)
-
-The MCP client itself is solid. The bridge between probed MCP tools and
-the worker provider is incomplete: Gemini advertises `CapMCP` but doesn't
-actually pass `MCPConfigPath`, and the bridge has no proxying path for
-non-native-MCP providers.
-
-**Fix shape:** real architectural work. Probably its own focused cycle,
-not a sweep.
-
-### E. Reflector polish (items 11, 12, 17)
-
-Edge cases in deduplication (item 11), retrospective scheduling (item 12),
-and latency phase accounting (item 17). Each is small but distinct.
+1. **Zero-Key Onboarding & Embedded Modes:** `uta demo` (`--instant`, `--json`, `--no-record`), `uta serve --web --open --demo`, `runtime/debug.ReadBuildInfo()` version resolution, `.git` root workspace auto-scoping, and 5 embedded MissionProfiles.
+2. **Director Plan Studio & Live Multi-Lane TUI:** `uta run --plan` (and `/studio` in `uta shell`) with wave grouping, worker reassignment (`w`), gate attachment (`g`), subtask editing (`e`), subtask addition (`a`), and pruning (`x`); multi-lane live progress with elapsed durations; Tab completion & bracketed paste in `uta shell`; and code-safe TTY ANSI Markdown wrapping.
+3. **Real-Time SSE Web Mission Control:** `/api/events/stream` SSE push, `/api/sessions/detail` DAG + SHA-256 ledger inspector, `/api/run` launcher, and live `/api/hitl/*` approval queue.
+4. **Universal Zero-Config Providers & Portable Resume:** Built-in `codex` CLI driver (`codex exec --json`), zero-config `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, and local Ollama / LM Studio auto-detection, on-disk HTTP chat session persistence, and cross-provider Portable Session Briefing Envelopes on `uta resume`.
+5. **Three-Protocol Interoperability Stack:** `uta serve --acp` (Agent Client Protocol JSON-RPC 2.0 stdio server for Zed, JetBrains, Neovim & VS Code), `uta serve --mcp` + `uta serve --mcp-http` (`/mcp`), and A2A Agent Card discovery (`/.well-known/agent-card.json`).
+6. **Repo-Aware Heterogeneous DAG Director:** Automatic structural Repo Map (`internal/engine/repomap.go`), `--scout` read-only planner exploration tools, `--heterogeneous` specialist casting across installed providers, inter-wave compaction, and full-fidelity DAG topology crash recovery (`--resume-session`).
+7. **Auto-Worktree Isolation, AI Merge Referee & Universal `uta undo`:** `--auto-isolate` (`UTA_ISOLATION=auto`), zero-copy dependency symlink hydration (`node_modules`, `.venv`, `venv`, `vendor`) + `.worktreeinclude`, `UTA_WORKER_PORT_BASE` port namespacing, `--on-conflict referee`, and universal `uta undo` across both HTTP and CLI providers.
+8. **Unified Pre-Execution Governance & OWASP ASI01 Shield:** OS sandboxing (`Seatbelt` / `bubblewrap`), unified `ToolGate` + `UsageHook` + `Sentinel` across entry points, Claude `--disallowedTools` forwarding, and cryptographic nonce fencing + prompt-injection scanning on external web tool outputs.
+9. **Dynamic `.steer` & N-Agent Adversarial Councils:** Dynamic `par for x in expr` over upstream structured JSON outputs, built-in `dedupe`, `split_lines`, and `recall_memory` combinators, `uta mission lsp`, and `uta discuss --council` (`<provider>[:<model>][@<persona>]` for 2..N seats).
+10. **Compounding Memory, Skill Crystallization & Eval Export:** OpenAI & Nebius `/v1/embeddings` in `internal/memory/embed.go`, `uta memory dream`, `uta skills crystallize`, and `uta eval export`.
 
 ---
 
-## What's shipped right now
+## 3. Remaining Wave 2 / Wave 3 Stretch Roadmap
 
-The 5 fully-complete items represent a real, usable subset:
-
-- **Mission Profiles** (items 1, 6, 9) — profile schema, named threads,
-  multi-agent handoffs.
-- **Research mode** (item 8) — `RESEARCH_DATABASE.md` with citations.
-- **Vibe steering** (item 13) — per-mode prompt overrides.
-
-This is enough to demo "uta has modes" credibly. The remaining 15 items
-are reachable as Go libraries with passing tests; they just aren't
-wired into all user-facing commands consistently.
-
----
-
-## What we're closing next
-
-**Theme A only** (the integration preamble). This single refactor lifts:
-
-- Item 2 from 6 → 9 (closes 3 of 4 gaps)
-- Item 7 from 8 → 10 (closes both gaps)
-- Item 14 from 6 → 9 (closes 3 of 5 gaps)
-- Item 16 from 9 → 10 (closes the resume gap)
-- Item 17 partial credit (Reflector phases become enumerable once the
-  preamble is uniform)
-
-Projected after Theme A: **8 complete, 7 substantive, 3 partial, 2 below
-7/10**. Better-than-half is plumb finished.
-
----
-
-## What we're deferring (and why)
-
-| Theme | Why deferred |
+| Stretch Item | Scope |
 |---|---|
-| B (dead-code libraries) | Each needs a per-package decision — not a refactor |
-| C (hardcoded mode names) | 30 min when somebody touches `dash.go` next |
-| D (MCP provider bridge) | Real architectural work — own focused cycle |
-| E (Reflector polish) | Small fixes; can land opportunistically |
-
-The honest meta-point: 5/20 fully complete after a 2-day autonomous build
-is a real result. The 15 partials each have a precise gap list — qualitatively
-different from "I'm not sure what's done."
-
-The verify gate (`go test && go build`) measures isolated correctness.
-Integration correctness needs a second eye, which is what this audit
-provided. The signal cost (≈100 min of Gemini, ≈$0.50 in API) was worth
-more than the prior 25-iter autonomous refinement round, by a wide margin.
-
----
-
-## Source documents
-
-- [`AUDIT-AGENTIC-OS.md`](./AUDIT-AGENTIC-OS.md) — raw per-item audit
-  with all 39 gap descriptions.
-- `.uta/audit-raw/item-*.raw.txt` — raw Gemini responses (gitignored).
-- `scripts/audit-agentic-os.sh` — the audit script used (gitignored;
-  dev-only).
+| **GEPA Reflective Trajectory Optimizer (`uta optimize`)** | Automated Pareto prompt/profile evolution over failed trajectories and `uta eval` suites (35× rollout-efficient reflective optimization). |
+| **Downstream `kind: acp` Subprocess Client Driver** | Drive ACP-speaking external agent CLIs via bidirectional JSON-RPC (`session/request_permission`) in addition to stdio flags & OS sandboxing. |
+| **Native Worker Whiteboard Built-in Tools** | Expose `whiteboard_post` / `whiteboard_read` directly inside the built-in OpenAI/Nebius 9-tool loop alongside MCP `uta_whiteboard_*`. |
+| **Web DAG Node Forking & Mid-Flight Broadcast** | Fork a new session from any completed node in Web Mission Control and broadcast live steering constraints to in-flight waves. |
