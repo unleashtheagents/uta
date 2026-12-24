@@ -51,6 +51,12 @@ func TestValidateUTAInvocation_RejectsUnknownSubcommandsAndFlags(t *testing.T) {
 		`uta --version`,
 		`uta --help`,
 		`uta demo --instant --no-record`,
+		`uta quickstart --non-interactive`,
+		`uta templates list`,
+		`uta templates show pr-review`,
+		`uta templates apply pr-review -o pr-review.yaml --overwrite`,
+		`uta "explain and audit this repo"`,
+		`uta explain @README.md`,
 		`uta run -g "summarize repo" --plan --scout --heterogeneous --auto-isolate --on-conflict referee --budget-usd 1.50 -y`,
 		`uta --mode dev run -g "check persistent flag before subcommand"`,
 		`uta providers add work --base-url https://llm.example.com/v1 --model <model id>`,
@@ -659,7 +665,7 @@ func validateUTAInvocation(root *cobra.Command, tokens []string) error {
 				cur = sub
 				continue
 			}
-			if !cur.Runnable() || cur == root {
+			if !cur.Runnable() || (cur == root && cur.Args == nil) {
 				return fmt.Errorf("unknown subcommand %q under %q", tok, cur.CommandPath())
 			}
 		}
@@ -673,6 +679,9 @@ func validateUTAInvocation(root *cobra.Command, tokens []string) error {
 	}
 	if cur.Args != nil {
 		if err := cur.Args(cur, positionalArgs); err != nil {
+			if cur == root && len(positionalArgs) > 0 && !LooksLikeNaturalLanguageGoal(positionalArgs, knownRootSubcommands(root)) {
+				return fmt.Errorf("unknown subcommand %q under %q", positionalArgs[0], cur.CommandPath())
+			}
 			return fmt.Errorf("%s: %w", cur.CommandPath(), err)
 		}
 	}

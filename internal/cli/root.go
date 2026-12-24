@@ -402,18 +402,39 @@ func NewRootCmd() *cobra.Command {
 		&cobra.Group{ID: "integrate", Title: "Integrations:"},
 	)
 	shellCmd := newShellCmd()
-	addTo("start", newHelloCmd(), newDemoCmd(), newSetupCmd(), newDoctorCmd(), newInitCmd(), newAuthCmd(), newLimitsCmd(), newProvidersCmd(), newNebiusCmd())
+	root.Flags().BoolP("yes", "y", false, "auto-approve interactive tool prompts when running a natural-language goal")
+	root.Flags().String("worker", "", "default worker provider when running a natural-language goal")
+	root.Flags().Bool("direct", false, "force single-worker <2s direct turn when running a natural-language goal")
+	root.Flags().Bool("plan", false, "open interactive Director Plan Studio before running a natural-language goal")
+	root.Flags().Bool("print-jsonl", false, "stream trajectory events as JSONL when running a natural-language goal")
+
+	addTo("start", newQuickstartCmd(), newHelloCmd(), newDemoCmd(), newSetupCmd(), newDoctorCmd(), newInitCmd(), newAuthCmd(), newLimitsCmd(), newProvidersCmd(), newNebiusCmd())
 	addTo("orchestrate", newRunCmd(), newPRCmd(), newIssueCmd(), shellCmd, newMissionCmd(), newResumeCmd(), newUndoCmd(), newWorkspacesCmd(), newDiscussCmd(), newImproveCmd(), newOptimizeCmd(), newAuditCmd(), newEvalCmd(), newShadowCmd(), newHITLCmd())
 	addTo("inspect", newSessionsCmd(), newTrajectoryCmd(), newLedgerCmd(), newReplayCmd(), newBenchCmd(), newPerfCmd(), newDashCmd())
-	addTo("workspace", newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newPermissionsCmd(), newSandboxCmd())
+	addTo("workspace", newTemplatesCmd(), newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newPermissionsCmd(), newSandboxCmd())
 	addTo("data", newMemoryCmd(), newRecallCmd(), newIdeasCmd(), newExportDBCmd(), newImportCmd())
 	addTo("integrate", newServeCmd())
+
+	root.Args = func(cmd *cobra.Command, args []string) error {
+		if len(args) == 0 {
+			return nil
+		}
+		if LooksLikeNaturalLanguageGoal(args, knownRootSubcommands(cmd)) {
+			return nil
+		}
+		return unknownRootCommandError(cmd, args[0])
+	}
+
 	// A bare `uta` in a terminal is the product, not a help page: run the
 	// first-run setup if nothing is configured, then open the shell. When 0
 	// providers are detected, lead with a friendly 3-line zero-key onboarding
-	// prompt pointing directly to `uta demo` and `uta setup`. Piped or
-	// scripted invocations still get the help text and exit 0.
+	// prompt pointing directly to `uta demo` and `uta setup`. Multi-word
+	// natural-language goals (`uta "explain this repo"`) dispatch directly
+	// through ClassifyGoalIntent + runNaturalLanguageGoal.
 	root.RunE = func(cmd *cobra.Command, args []string) error {
+		if len(args) > 0 && LooksLikeNaturalLanguageGoal(args, knownRootSubcommands(cmd)) {
+			return runNaturalLanguageGoal(cmd, args)
+		}
 		interactive := isInteractive(cmd.InOrStdin(), cmd.OutOrStdout())
 		app, err := newApp(cmd.Context())
 		if err != nil {
@@ -451,6 +472,118 @@ func NewRootCmd() *cobra.Command {
 	root.InitDefaultHelpCmd()
 	root.InitDefaultCompletionCmd()
 	return root
+}
+
+func knownRootSubcommands(root *cobra.Command) []string {
+	known := []string{"help", "completion", "__complete", "__completeNoDesc"}
+	for _, sub := range root.Commands() {
+		known = append(known, sub.Name())
+		known = append(known, sub.Aliases...)
+	}
+	return known
+}
+
+func unknownRootCommandError(cmd *cobra.Command, arg string) error {
+	if cmd.DisableSuggestions {
+		return fmt.Errorf("unknown command %q for %q", arg, cmd.CommandPath())
+	}
+	if cmd.SuggestionsMinimumDistance <= 0 {
+		cmd.SuggestionsMinimumDistance = 2
+	}
+	var sb strings.Builder
+	if suggestions := cmd.SuggestionsFor(arg); len(suggestions) > 0 {
+		sb.WriteString("\n\nDid you mean this?\n")
+		for _, s := range suggestions {
+			_, _ = fmt.Fprintf(&sb, "\t%v\n", s)
+		}
+	}
+	return fmt.Errorf("unknown command %q for %q%s", arg, cmd.CommandPath(), sb.String())
+}
+
+// runNaturalLanguageGoal executes `uta "<goal>"` (or `uta explain @README.md`)
+// by classifying goal intent (<2s Direct vs Repo-Aware Auto-Isolated
+// Heterogeneous DAG) and delegating through the governed `run` command
+// pipeline (Supervisor.Run, ToolGate, Sentinel, and Usage ledger).
+func runNaturalLanguageGoal(cmd *cobra.Command, args []string) error {
+	goal := strings.TrimSpace(strings.Join(args, " "))
+	app, err := newApp(cmd.Context())
+	if err != nil {
+		return err
+	}
+	detections := app.Registry.DetectAll(cmd.Context())
+	available := availableProviders(app.Registry.Names(), detections)
+	app.Close()
+
+	if len(available) == 0 {
+		fmt.Fprintln(cmd.ErrOrStderr(), errNoProviders)
+		fmt.Fprintln(cmd.ErrOrStderr(), "\nTip: try 'uta demo' (zero API keys) or 'uta quickstart' right now.")
+		return exitWith(3)
+	}
+
+	intent := ClassifyGoalIntent(goal, len(available))
+	forceDirect, _ := cmd.Flags().GetBool("direct")
+	planStudio, _ := cmd.Flags().GetBool("plan")
+	printJSONL, _ := cmd.Flags().GetBool("print-jsonl")
+	worker, _ := cmd.Flags().GetString("worker")
+	yes, _ := cmd.Flags().GetBool("yes")
+
+	if forceDirect {
+		intent = GoalIntent{
+			Direct: true,
+			Reason: "explicit --direct single-worker turn",
+		}
+	} else if planStudio {
+		intent.Direct = false
+	}
+
+	if !printJSONL {
+		fmt.Fprintf(cmd.ErrOrStderr(), "[uta] intent: %s\n", intent.Reason)
+	}
+
+	var subArgs []string
+	if mode, _ := cmd.Flags().GetString("mode"); strings.TrimSpace(mode) != "" {
+		subArgs = append(subArgs, "--mode", strings.TrimSpace(mode))
+	}
+	if noColor, _ := cmd.Flags().GetBool("no-color"); noColor {
+		subArgs = append(subArgs, "--no-color")
+	}
+	if sb, _ := cmd.Flags().GetString("sandbox"); strings.TrimSpace(sb) != "" {
+		subArgs = append(subArgs, "--sandbox", strings.TrimSpace(sb))
+	}
+	if ll, _ := cmd.Flags().GetString("log-level"); cmd.Flags().Changed("log-level") && strings.TrimSpace(ll) != "" {
+		subArgs = append(subArgs, "--log-level", strings.TrimSpace(ll))
+	}
+
+	subArgs = append(subArgs, "run", "--goal", goal)
+	if intent.Direct {
+		subArgs = append(subArgs, "--direct")
+	} else {
+		if intent.AutoIsolate {
+			subArgs = append(subArgs, "--auto-isolate")
+		}
+		if intent.Heterogeneous {
+			subArgs = append(subArgs, "--heterogeneous")
+		}
+		if planStudio {
+			subArgs = append(subArgs, "--plan")
+		}
+	}
+	if strings.TrimSpace(worker) != "" {
+		subArgs = append(subArgs, "--worker", strings.TrimSpace(worker))
+	}
+	if yes {
+		subArgs = append(subArgs, "--yes")
+	}
+	if printJSONL {
+		subArgs = append(subArgs, "--print-jsonl")
+	}
+
+	delegate := NewRootCmd()
+	delegate.SetIn(cmd.InOrStdin())
+	delegate.SetOut(cmd.OutOrStdout())
+	delegate.SetErr(cmd.ErrOrStderr())
+	delegate.SetArgs(subArgs)
+	return delegate.ExecuteContext(cmd.Context())
 }
 
 // Execute is the entrypoint called from cmd/uta/main.go.
