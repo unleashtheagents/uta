@@ -2,10 +2,11 @@
 
 `uta serve --web` launches `uta`'s self-contained, zero-build browser control
 plane (`http://127.0.0.1:8080`), backed by real-time Server-Sent Events (SSE),
-an interactive DAG & cryptographic ledger inspector with **time-travel DAG node
-forking**, a browser mission launcher, a live Human-in-the-Loop (HITL) approval
-inbox, plus co-hosted **Streamable HTTP MCP** (`/mcp`) and **A2A Agent Card**
-discovery (`/.well-known/agent-card.json`).
+an interactive DAG & cryptographic ledger inspector with **live mid-flight
+operator steering** and **time-travel DAG node forking**, a browser mission
+launcher, a live Human-in-the-Loop (HITL) approval inbox, plus co-hosted
+**Streamable HTTP MCP** (`/mcp`) and **A2A Agent Card** discovery
+(`/.well-known/agent-card.json`).
 
 ## Quick start
 
@@ -41,7 +42,22 @@ uta serve --web --port 9090
    surfaces pending human-approval gates and `.steer` `gate choose` prompts at
    the top of Mission Control so operators can **Approve**, pick a named
    **Option**, or **Deny with Steering Reason** in one click.
-5. **Time-Travel DAG Node Forking (`POST /api/sessions/fork`)** — every
+5. **Live Mid-Flight Operator Steering (`POST /api/sessions/steer`)** — inside
+   the Session DAG Inspector (`#session-inspector`), the **Live Director Steer**
+   bar (`input#steer-note`, **Send Guidance**, and **Pause Next Wave**) lets
+   operators steer an active multi-wave DAG run without aborting in-flight
+   workers. Posting `{"session_id": "<id-or-prefix>", "note": "<guidance>",
+   "pause_after_wave": false}` resolves the session (`404` if unknown, `403` on
+   cross-origin requests), writes to the SQLite Whiteboard steering mailbox
+   (`steer:notes:<id>` / `steer:pause:<id>`), broadcasts a live SSE
+   `operator_steer` event, and returns `200 OK` `{"ok": true, "session_id":
+   "<resolvedID>"}`. At the next inter-wave barrier, `Supervisor.runDAG` records
+   new notes in the SHA-256 trajectory and injects `## Live Operator Steering`
+   into downstream wave workers and final synthesis — or halts cleanly after the
+   current wave when `pause_after_wave: true` so `uta run --resume-session <id>`
+   picks right back up with zero wasted tokens. Advertised under
+   `endpoints.steer` in `/.well-known/agent-card.json`.
+6. **Time-Travel DAG Node Forking (`POST /api/sessions/fork`)** — every
    completed subtask node in the visual DAG inspector exposes a **⑂ Fork from
    here** button. Clicking it preserves all completed outcomes up through the
    selected `through_spec_id` (+ transitive `needs` ancestors, reloading full
@@ -55,7 +71,7 @@ uta serve --web --port 9090
    governed run with `Sentinel`, `ToolGate`, and live SSE streaming), protected
    by localhost same-origin CSRF checks and advertised under `endpoints.fork` in
    `/.well-known/agent-card.json`.
-6. **Mode, Provider, Skill & Nebius Telemetry** — data-driven cards for all
+7. **Mode, Provider, Skill & Nebius Telemetry** — data-driven cards for all
    embedded and custom MissionProfiles (`/api/modes`), cached provider health
    and capabilities (`/api/providers`), discovered `AGENTS.md` / `SKILL.md`
    customizations (`/api/skills`), and Nebius × NVIDIA Nemotron tier routing
@@ -71,6 +87,7 @@ uta serve --web --port 9090
 | `GET /api/sessions` | Recent orchestration sessions from SQLite (secret-scrubbed) |
 | `GET /api/sessions/detail?session=<id>` | Subtask DAG, final answer, touched files, events, and SHA-256 ledger verification |
 | `POST /api/run` | Launch an asynchronous `uta` run (`{goal, worker, mode, direct}`; localhost same-origin enforced) |
+| `POST /api/sessions/steer` | Post a live mid-flight steering note and/or `pause_after_wave` signal to a session (`{session_id, note, pause_after_wave}` → `{ok, session_id}`; localhost same-origin enforced) |
 | `POST /api/sessions/fork` | Time-travel fork from a completed DAG node (`{session_id, through_spec_id, goal, worker, mode, dry_run}`; localhost same-origin enforced) |
 | `GET /api/hitl/pending` | List pending HITL tool approvals and `.steer` `gate human` / `gate choose` requests |
 | `POST /api/hitl/action` | Approve, select an option, or deny a pending HITL request (`{session_id, action_id, deny, reason, option}`) |

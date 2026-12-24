@@ -25,8 +25,12 @@ renderer include:
   terminal width while fenced ```` ``` ```` code blocks and `|` tables keep
   100% of their indentation, with subtle ANSI highlighting for headings,
   fenced blocks, and inline code on color TTYs.
-- **Multi-lane live progress** — parallel waves display per-subtask worker
-  lanes, active tool calls, file diffs, and elapsed durations (`(1.4s)`).
+- **Multi-lane live progress & transparent route indicator** — every turn shows
+  whether `uta` chose a fast single-worker turn (`[uta] route: direct turn` —
+  use `/fanout <goal>` to force DAG planning) or multi-agent orchestration
+  (`[uta] route: director dag` — use `/direct on` for low-latency chat), and
+  parallel waves display per-subtask worker lanes, active tool calls, file
+  diffs, and elapsed durations (`(1.4s)`).
 
 ## The whole interface, abstractly
 
@@ -53,7 +57,7 @@ The control commands split into three groups:
 | Group | Commands | What they steer |
 |---|---|---|
 | conversation | `/new` `/clear` `/compact` `/use` `/resume` `/sessions` `/direct` `/fanout` `/diff` `/rewind` `/image` | *which* conversation you're in, direct vs fan-out execution, and workspace rollback |
-| agent & director control | `/studio` `/plan` `/agents` `/worker` `/model` `/nebius` `/tools` `/mode` `/skills` `/permissions` `/cost` `/mission` `/status` | *how* plans are reviewed, *who* works, on *what model*, under *which rules* |
+| agent & director control | `/steer` `/studio` `/plan` `/agents` `/worker` `/model` `/nebius` `/tools` `/mode` `/skills` `/permissions` `/cost` `/mission` `/status` | *how* plans are reviewed or steered mid-flight, *who* works, on *what model*, under *which rules* |
 | terminal | `/cd` `/help` `/exit` | the shell itself |
 
 ## Hello world (with cross-agent handoff & Plan Studio)
@@ -114,6 +118,8 @@ Per-turn limits mirror `uta run`: `--max-parallel`, `--max-subtasks`,
 | `<text>` | Send a goal to the active agent. First input starts a run; later inputs resume the session. |
 | `@<agent> <text>` | Route one turn to a specific agent (`@agy`, `@claude`, `@codex`, `@nebius`, `@gemini`, etc.) without changing the default worker. |
 | `@<file> <text>`, `... @dir/ ...` | Attach a file (or directory listing) to the goal, leading or inline (`"compare @pkg/a.go with @README.md"`). Known agent names route instead. |
+| `/steer <note>` | Post a **live mid-flight operator steering note** to the active (or most-recent) session via the SQLite Whiteboard (`steer:notes:<sessionID>`). Active wave workers finish undisturbed; every subsequent DAG wave and final synthesis receives your `## Live Operator Steering` directive (works even from a second terminal attached to the same workspace DB!). |
+| `/steer pause` | Request a **clean pause-after-wave** (`steer:pause:<sessionID>`) on an active DAG run. The current wave finishes and integrates cleanly, remaining downstream waves pause without wasting tokens, and completed `result_ref` outcomes stay ready for `uta run --resume-session <id>`. |
 | `/studio [on\|off]` | Toggle interactive **Director Plan Studio** before planned fan-out turns so you can inspect waves, reassign workers (`w`), attach gates (`g`), edit (`e`), add (`a`), or drop (`x`) subtasks before execution. |
 | `/plan [on\|off\|<goal>]` | With no args or `on`/`off`, toggles Director Plan Studio. With `<goal>`, previews 90/10 Nemotron tier routing (planner, worker, sentinel) without running. |
 | `/direct [on\|off]` | Toggle direct mode: each input goes straight to one worker with the full tool set + institutional memory/whiteboard context, skipping planner and synthesis (`uta direct>`). History auto-compacts past threshold. |
@@ -154,6 +160,13 @@ Per-turn limits mirror `uta run`: `--max-parallel`, `--max-subtasks`,
   tool gates, MissionProfile capabilities, Sentinel monitoring, and OS
   sandboxing (`Seatbelt` / `bubblewrap`) apply identically to shell turns,
   resumes, and `/mission` runs.
+- **Cross-terminal live mid-flight steering (`/steer`).** Because `/steer <note>`
+  and `/steer pause` write structured JSON to SQLite WAL Whiteboard keys
+  (`steer:notes:<sessionID>` and `steer:pause:<sessionID>`), you can open a
+  second `uta shell` window (or `uta serve --web`) while a multi-wave `uta` DAG
+  is running in another terminal, attach with `/use <id>` (or target the latest
+  session automatically), and inject high-priority guidance or pause cleanly at
+  the next wave boundary without hitting Ctrl-C.
 - **Ctrl-C cancels the active turn, not the shell.** At an idle prompt, Ctrl-C
   clears the current input line; during a turn, it cancels execution cleanly
   and returns to `uta>`.

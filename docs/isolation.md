@@ -57,10 +57,17 @@ your working directory ──snapshot──▶ worktree (+ hydrated deps & port 
    snapshot checks out under `~/.uta/workspaces/<session>/<subtask>`. Before
    marking the baseline:
    - Heavy ignored dependency directories present in your main workspace
-     (`node_modules`, `.venv`, `venv`, `vendor`) are automatically symlinked
-     into the worktree (`UTA_ISOLATION_HYDRATE_DEPS=0` disables) so `npm test`,
+     (`node_modules`, `.venv`, `venv`, `vendor`) are automatically hydrated into
+     the worktree (`UTA_ISOLATION_HYDRATE_DEPS=0` disables) so `npm test`,
      `pytest`, and `go test` gates run immediately without copying gigabytes or
-     merging ignored dependencies back.
+     merging ignored dependencies back:
+     - **Default (`UTA_ISOLATION_COW` unset):** sub-millisecond zero-copy
+       symlinks (`os.Symlink`).
+     - **Opt-in Copy-on-Write clones (`UTA_ISOLATION_COW=1`):** atomic
+       filesystem reflink clones (`cp -cR` on macOS APFS `clonefile(2)` /
+       `cp -R --reflink=always` on Linux Btrfs/XFS `FICLONE`) when parallel
+       workers mutate `node_modules` or `.venv`, falling back automatically and
+       cleanly to zero-copy symlinks on filesystems without reflink support.
    - Any ignored files matching `.worktreeinclude` (one pathspec per line) or
      `defaults.isolation.include` travel into the worktree, alongside
      `.uta/rules`, `.uta/skills`, `.uta/agents`, `.uta/hooks.json`, and
@@ -79,6 +86,39 @@ your working directory ──snapshot──▶ worktree (+ hydrated deps & port 
 A subtask that fails leaves **zero** changes in your working directory. Under
 the `race` strategy, every racer runs in its own worktree and only the first
 passing winner integrates.
+
+## Copy-on-Write (CoW) Dependency Cloning (`UTA_ISOLATION_COW=1`)
+
+By default, `uta` hydrates `node_modules`, `.venv`, `venv`, and `vendor` via
+symlinks (`<1 ms`, zero extra disk blocks). Symlinks are ideal when parallel
+workers only *read* dependencies to compile and run tests — but if a subtask
+runs `npm install`, `pip install`, `patch-package`, or writes build artifacts
+inside `node_modules/.cache` or `.venv/lib`, mutating a shared symlink can
+interfere with sibling workers or your main directory.
+
+Exporting `UTA_ISOLATION_COW=1` (in your shell, `uta.yaml` `env:`, or a
+`MissionProfile`'s `env:`) upgrades dependency hydration to **kernel-level
+Copy-on-Write directory clones** (`internal/engine/isolation_cow.go`):
+
+```sh
+# Clone node_modules / .venv per worktree via APFS clonefile(2) or Linux Btrfs/XFS FICLONE reflinks
+UTA_ISOLATION_COW=1 uta run -g "upgrade auth packages and add tests" --auto-isolate --verify 'npm test'
+```
+
+How `UTA_ISOLATION_COW=1` behaves across platforms:
+
+- **macOS (APFS):** runs `cp -cR <src> <tmpDst>` (`clonefile(2)`), sharing 100%
+  of physical data extents with near-instant metadata creation until a worker
+  modifies a specific block.
+- **Linux (Btrfs / XFS / bcachefs):** runs `cp -R --reflink=always <src> <tmpDst>`
+  (`FICLONE`). `uta` deliberately uses `--reflink=always` (never `--reflink=auto`)
+  so `ext4` or cross-volume `tmpfs` mounts never stall on a silent multi-gigabyte
+  byte-for-byte copy.
+- **Atomic fallback & zero merge-back pollution:** if the underlying filesystem
+  or cross-device mount rejects reflinks, `uta` removes any partial `.uta-cow-tmp`
+  directory and falls back automatically to `os.Symlink`. Both CoW clones and
+  symlinks materialize *before* `MarkBaseline`, so `uta` never merges hydrated
+  `node_modules` or `.venv` files back into your git working tree.
 
 ## Reconciling overlapping edits (`--on-conflict`)
 
@@ -140,6 +180,8 @@ uta workspaces clean --caches  # also clear shadow snapshot caches for non-git d
 | `include: [...]` | `.worktreeinclude` file | none |
 | `exclude: [...]` | — | none |
 | `keep: on_failure \| never \| always` | `--keep-workspaces <policy>` | `on_failure` |
+| `env: {UTA_ISOLATION_COW: "1"}` | `UTA_ISOLATION_COW=1` env var | `0` (zero-copy symlinks; `1` = APFS/Btrfs/XFS CoW clone with symlink fallback) |
+| `env: {UTA_ISOLATION_HYDRATE_DEPS: "0"}` | `UTA_ISOLATION_HYDRATE_DEPS=0` env var | `1` (hydrate `node_modules`, `.venv`, `venv`, `vendor`) |
 
 Flags exist on `uta run`, `uta pr`, and `uta mission run` (`par for` branches).
 Goals fanned out from `uta shell` or `uta serve` honor `$UTA_ISOLATION`.

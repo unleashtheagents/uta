@@ -1,19 +1,10 @@
-# Universal & OpenAI-Compatible Providers
+# Universal, OpenAI-Compatible (`kind: openai`) & ACP (`kind: acp`) Providers
 
-`uta` includes a built-in native agentic tool loop: it streams conversations
-with a model, executes requested tool calls behind `.uta/permissions.yaml` and
-the OS sandbox, checkpoints touched files for `uta undo`, and feeds tool
-results back until the subtask finishes.
+`uta` coordinates three provider families side by side in heterogeneous DAGs:
 
-The built-in `nebius` provider points this loop at **Nebius Token Factory**
-(5 NVIDIA Nemotron tiers). The same native loop powers **zero-config
-auto-detected API & local providers** as well as any custom `kind: openai`
-endpoint registered via `uta providers add`.
-
-*(External coding-agent CLIs — `claude`, `agy`, `codex`, `gemini`, and custom
-`kind: cli` YAML descriptors — are also detected automatically out of the box
-and run their own CLI loops under `uta`'s worktree isolation, sandbox, and
-portable session handoff.)*
+1. **Native HTTP Agentic Tool Loop (`nebius`, zero-config `AutoEnvProviders`, and `kind: openai`)** — streams conversations directly against cloud or local OpenAI-compatible endpoints, executes 12 built-in tools + `.mcp.json` tools behind `.uta/permissions.yaml` and the OS sandbox, checkpoints touched files for `uta undo`, and feeds tool results back until the subtask finishes.
+2. **Bidirectional ACP Stdio Agents (`kind: acp`)** — drives any external **Agent Client Protocol (ACP v1, JSON-RPC 2.0)** coding agent binary over full-duplex stdio, streaming `session/update` notifications (`agent_message_chunk`, `tool_call`, `tool_call_update`), resuming sessions via `session/load`, and intercepting reverse **`session/request_permission`** requests *pre-execution* through `uta`'s unified `ToolGate`!
+3. **Built-In & Declarative Coding-Agent CLIs (`claude`, `agy`, `codex`, `gemini`, and `kind: cli`)** — auto-detected on `PATH` and run inside `uta`'s worktree isolation, OS sandbox, portable session handoff, and pre-execution hooks (including automatic ephemeral `0700` `--settings` **`PreToolUse`** synchronous policy hooks on `claude` whenever deny rules are active in `.uta/permissions.yaml` / `DeniedTools` or `UTA_CLAUDE_PRETOOL_HOOK=1` is set).
 
 ## 1. Zero-Config Auto-Detection (`AutoEnvProviders`)
 
@@ -38,11 +29,13 @@ CLI provider, set `UTA_DISABLED_PROVIDERS=gemini,groq`.
 
 ## 2. What every native HTTP provider gets
 
-- **Nine built-in tools + `.mcp.json` bridge** — `read_file`, `write_file`,
-  `edit_file`, `list_dir`, `search_files`, `glob`, `run_command`, live web
-  grounding (`tavily_search`, `tavily_extract` wrapped in **OWASP ASI01
-  cryptographic nonce boundary tags** with prompt-injection detection), plus
-  every MCP server in `.mcp.json` (`mcp__<server>__<tool>`).
+- **Twelve built-in tools + `.mcp.json` bridge** — `read_file`, `write_file`,
+  `edit_file`, `list_dir`, `search_files`, `glob`, `run_command`, inter-agent
+  blackboard & institutional memory tools (`whiteboard_write`,
+  `whiteboard_read`, `memory_recall`), live web grounding (`tavily_search`,
+  `tavily_extract` wrapped in **OWASP ASI01 cryptographic nonce boundary tags**
+  with prompt-injection detection), plus every MCP server in `.mcp.json`
+  (`mcp__<server>__<tool>`).
 - **Automatic rules & `SKILL.md` discovery** — `AGENTS.md`, `CLAUDE.md`,
   `GEMINI.md`, `.uta/rules/*.md`, `.agents/rules/*.md`, and progressive
   `SKILL.md` summaries are injected automatically whenever a `workdir` is set
@@ -153,11 +146,67 @@ Every option under `options:` can be overridden per run via
 | `text_tool_calls` | `TEXT_TOOL_CALLS` | `true` | Recovers JSON tool calls emitted as plain assistant text by local runtimes |
 | `service_tier` | `SERVICE_TIER` | unset | Forwarded in chat-completion payload |
 
+## 7. Declarative Downstream ACP Agents (`kind: acp`)
+
+While `uta serve --acp` lets IDEs (Zed, JetBrains, Neovim, VS Code) drive `uta`
+*upstream* as an AI Director (see [`mcp-server.md`](mcp-server.md)), any
+external coding agent CLI that speaks the **Agent Client Protocol** over stdio
+can be registered *downstream* as a first-class `uta` worker by dropping a
+`kind: acp` YAML descriptor into `~/.uta/providers/<name>.yaml`:
+
+```yaml
+name: custom-acp
+kind: acp
+notes: "ACP JSON-RPC 2.0 coding agent with pre-execution ToolGate permission bridging"
+binary: my-acp-agent
+args: ["--acp"]                        # subprocess argv (or use invocation.argv)
+mode: code                             # optional default ACP modeId sent on session/new or session/load
+env:                                   # optional extra environment variables
+  MY_AGENT_TELEMETRY: "0"
+
+detect:
+  args: ["--version"]                  # default: ["--version"]
+  version_regex: '(\d+\.\d+(?:\.\d+)?)'
+
+invocation:
+  mcp_config_argv: ["--mcp-config", "{{mcp_config}}"]   # optional: advertises CapMCP when set
+```
+
+### How `kind: acp` works at runtime
+
+1. **Full-duplex JSON-RPC 2.0 handshake & session continuity** — `uta`'s
+   pure-Go `acp.Client` (`internal/acp/client.go`) spawns `binary` inside the
+   active OS sandbox (`Seatbelt` / `bubblewrap`), negotiates `initialize`
+   (`protocolVersion: 1`), opens a workspace-scoped session via `session/new`
+   (or resumes an existing ACP session via `session/load` on `uta resume` /
+   `uta shell` follow-ups), optionally applies `mode`, and dispatches
+   `session/prompt`.
+2. **Structured live streaming** — incoming `session/update` notifications map
+   directly onto `uta` trajectory and TUI lanes (`agent_message_chunk` →
+   assistant text, `tool_call` → active tool call, `tool_call_update` → tool
+   result) without brittle stdout regex scraping.
+3. **Pre-execution `session/request_permission` → `ToolGate` bridging** — when
+   the ACP subprocess requests permission to execute a tool or shell command,
+   `acp.Client` intercepts the reverse JSON-RPC request *before* the tool runs,
+   evaluates `DeniedTools` → `AllowedTools` → `opts.ToolGate.Check`
+   (`.uta/permissions.yaml` + HITL) → `PreApproveTools`, and replies with
+   `{"outcome":{"outcome":"selected","optionId":"..."}}` (preferring single-call
+   `allow_once` over `allow_always`) when permitted, or
+   `{"outcome":{"outcome":"cancelled"}}` (emitting `EventToolDenied`) when
+   blocked.
+4. **Advertised capabilities** — every `kind: acp` provider automatically
+   advertises `CapResume`, `CapStreamJSON`, and `CapToolPreApprove` (plus
+   `CapMCP` when `invocation.mcp_config_argv` is configured), making it
+   immediately eligible for `--heterogeneous` specialist casting, `uta resume`,
+   and universal `uta undo`.
+
 ## Limits & notes
 
-- Endpoints must support OpenAI-style `POST /chat/completions` with function
-  tools (Anthropic's OpenAI-compatible Messages endpoint is pre-configured in
-  the `anthropic` preset).
+- `kind: openai` endpoints must support OpenAI-style `POST /chat/completions`
+  with function tools (Anthropic's OpenAI-compatible Messages endpoint is
+  pre-configured in the `anthropic` preset).
+- `kind: acp` binaries must speak JSON-RPC 2.0 newline-delimited frames over
+  stdin/stdout (`protocolVersion: 1`).
 - For local models (Ollama, LM Studio, vLLM), pick a tool-calling coder model
   (e.g. `qwen2.5-coder`, `llama3.3`, `mistral-small`) and ensure the server's
   context window (`num_ctx`) exceeds your `compact_history_tokens` threshold.
