@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/unleashtheagents/uta/actions/workflows/ci.yml/badge.svg)](https://github.com/unleashtheagents/uta/actions/workflows/ci.yml) [![release](https://github.com/unleashtheagents/uta/actions/workflows/release.yml/badge.svg)](https://github.com/unleashtheagents/uta/actions/workflows/release.yml) [![install channels](https://github.com/unleashtheagents/uta/actions/workflows/install-channels.yml/badge.svg)](https://github.com/unleashtheagents/uta/actions/workflows/install-channels.yml)
 
-**The AI Director & Multi-Agent Coordinator.** A pure-Go (`CGO_ENABLED=0`) single binary that sits above your coding-agent CLIs and cloud/local model endpoints — decomposing engineering goals into repo-aware DAGs, casting subtasks across heterogeneous specialist agents (`claude`, `agy`, `codex`, `gemini`, **Nebius Token Factory × NVIDIA Nemotron**, OpenAI, Anthropic, OpenRouter, Groq, local Ollama/LM Studio, and declarative `kind: acp` agents), isolating parallel edits in zero-collision git worktrees, enforcing pre-execution safety and anti-tamper verification gates, steering active waves live mid-flight, and sealing every trajectory into a SHA-256 hash-chained SQLite ledger.
+**The AI Director & Multi-Agent Coordinator.** A pure-Go (`CGO_ENABLED=0`) single binary that sits above your coding-agent CLIs and cloud/local model endpoints — decomposing engineering goals into repo-aware DAGs, casting subtasks across heterogeneous specialist agents (`claude`, `agy`, `codex`, `gemini`, **Nebius Token Factory × NVIDIA Nemotron**, OpenAI, Anthropic, OpenRouter, Groq, local Ollama/LM Studio, and declarative `kind: acp` agents), isolating parallel edits in zero-collision git worktrees, enforcing pre-execution safety and anti-tamper verification gates, steering active waves live mid-flight, and sealing every trajectory into a SHA-256 hash-chained, Ed25519-signable SQLite ledger.
 
 ## Start in 10 Seconds
 
@@ -12,9 +12,10 @@ Install the single binary, drop into any repo, and talk to `uta` in plain Englis
 # 1. Install (Homebrew, curl, or Go)
 brew install unleashtheagents/tap/uta
 
-# 2. See tailored missions for THIS repo (or run a 15s zero-key offline tour)
+# 2. See tailored missions for THIS repo (or run an isolated zero-key offline tour)
 uta quickstart                         # detects repo stack, test gate & installed agents -> 3 tailored missions
-uta demo                               # zero API keys & zero CLIs required: DAG + worktrees + Sentinel + ledger
+uta demo                               # zero API keys & zero CLIs: isolated temp DB (~/.uta untouched)
+uta demo --web --open                  # explore the 10-view embedded Web Control Plane with seeded offline data
 
 # 3. Just type your goal — uta auto-routes fast <2s answers vs. multi-agent isolated DAGs
 uta "explain @README.md and summarize the architecture"
@@ -32,14 +33,14 @@ Full 10-second onboarding & recipes playbook: [`docs/quickstart-and-templates.md
 
 A single coding CLI (`claude`, `agy`, `codex`, `gemini`) excels at one prompt in one directory on one vendor. `uta` is the **AI Director control plane** above them:
 
-- **10-second zero-flag entry, `uta quickstart`, 6 built-in recipes & zero-key `uta demo`.** Pass any natural-language goal directly (`uta "explain and audit this repo"`): short single-step questions dispatch as `<2s` Direct turns, while multi-step or mutating goals automatically unleash Repo-Aware DAG planning, heterogeneous specialists, and isolated git worktrees (while preserving Cobra typo suggestions on single-word typos like `uta doctr`). Run `uta quickstart` for 3 missions tailored to your repo's stack and test gate, `uta templates` for 6 ready-to-run `uta.yaml` / `.steer` coordinator recipes, or `uta demo` right after install with zero API keys. Five MissionProfiles (`default`, `dev`, `ops`, `audit`, `research`) ship compiled into the binary (`uta mode list`, `--mode dev`). See [`docs/quickstart-and-templates.md`](docs/quickstart-and-templates.md).
-- **Repo-aware DAG planning, Director Plan Studio, live mid-flight steering & dynamic `UTA_REPLAN:`.** Grant the planner read-only scout exploration (`--scout`), route subtasks across your installed specialist roster (`--heterogeneous`), and pause in **Director Plan Studio** (`--plan`, or `/studio` in `uta shell`) to inspect execution waves, reassign `@worker` agents, attach or clear test gates, edit prompts, or append/drop subtasks before spending worker tokens. Once running, steer downstream waves live without aborting active workers via `/steer <note>` (`/steer pause`) in `uta shell` or **`POST /api/sessions/steer`** in Web Mission Control, while workers themselves can request bounded, acyclicity-checked mid-wave DAG expansion (`UTA_REPLAN:`). Enforce hard run ceilings with `--budget-usd` and `--budget-tokens`, and recover or resume paused DAGs without re-paying completed nodes via `uta run --resume-session <id>`.
-- **Zero-config universal providers, downstream `kind: acp` & portable handoff.** Built-in drivers for **Claude Code (`claude`)**, **Google Antigravity (`agy`)**, **OpenAI Codex (`codex`)**, **Gemini CLI (`gemini`)**, and **Nebius Token Factory (`nebius`)**, automatic zero-config detection of `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, and local **Ollama** (`OLLAMA_HOST` / `UTA_OLLAMA_MODEL` / `UTA_DETECT_LOCAL=1`) or **LM Studio** (`LMSTUDIO_HOST` / `UTA_LMSTUDIO_MODEL`), plus declarative **`kind: acp`** YAML descriptors that drive any ACP JSON-RPC 2.0 agent CLI with pre-execution `session/request_permission` bridging onto `uta`'s `ToolGate`. HTTP chat transcripts persist on disk, and `uta resume` constructs a **Portable Session Briefing Envelope** so you can start a multi-subtask DAG on `claude` and follow up seamlessly on `agy`, `codex`, or `nebius`. See [`docs/openai-providers.md`](docs/openai-providers.md).
-- **Smart auto-isolation, CoW dependency cloning, AI Merge Referee & universal `uta undo`.** With `--isolate` or `--auto-isolate` (`UTA_ISOLATION=auto`), parallel waves execute in private git worktrees with zero-copy dependency hydration (`node_modules`, `.venv`, `venv`, `vendor` + `.worktreeinclude` — or opt-in APFS `cp -cR` / Linux Btrfs/XFS `--reflink=always` Copy-on-Write clones via `UTA_ISOLATION_COW=1`) and per-worker port namespacing (`UTA_WORKER_PORT_BASE`). Overlapping parallel edits can be reconciled automatically via `--on-conflict referee` (AI Merge Referee + gate verification), and `uta undo` rolls back file mutations across **every** provider (both HTTP tool loops and external CLIs like `claude`/`codex`/`agy`). See [`docs/isolation.md`](docs/isolation.md).
-- **Pre-execution governance, Claude `PreToolUse` hooks, OS sandboxing, `uta issue run` & OWASP ASI01 shield.** Every entry point enforces unified capability gates (`.uta/permissions.yaml`, MissionProfiles, synchronous Claude Code `--settings` `PreToolUse` policy hooks + `--disallowedTools`, and ACP `session/request_permission` interception), user spend caps (`uta limits`), OS-level sandboxing (Seatbelt on macOS, `bubblewrap` on Linux — [`docs/sandbox.md`](docs/sandbox.md)), anti-tamper verify guards that reject weakened or deleted tests ([`docs/verify-guard.md`](docs/verify-guard.md)), OWASP ASI01 cryptographic nonce fencing & prompt-injection scanning across untrusted web outputs and **`uta issue run`** GitHub Issue-to-PR pipelines ([`docs/optimize-and-issues.md`](docs/optimize-and-issues.md)), and `uta pr watch` autonomous CI repair ([`docs/pr-watch.md`](docs/pr-watch.md)).
-- **Tamper-evident SHA-256 ledger.** Every recorded event chains the SHA-256 digest of its predecessor back to the principal and surface that started the run. `uta ledger verify` detects any edited, deleted, or inserted event. See [`docs/ledger.md`](docs/ledger.md).
-- **Three-protocol control plane (Web SSE + Live Steer + Time-Travel Forking + ACP + MCP + A2A).** Launch `uta serve --web --open --demo` for real-time SSE Mission Control (visual DAG & SHA-256 ledger inspector, **Live Director Steer** via `POST /api/sessions/steer`, **⑂ Fork from here** time-travel DAG node forking via `POST /api/sessions/fork`, browser goal launcher, live HITL inbox), `uta serve --acp` to drive `uta` natively as an AI Director inside **Zed, JetBrains, Neovim, and VS Code**, `uta serve --mcp` / `uta serve --mcp-http` (`/mcp`) for stdio and Streamable HTTP MCP, and `/.well-known/agent-card.json` for A2A discovery. See [`docs/web-dashboard.md`](docs/web-dashboard.md) and [`docs/mcp-server.md`](docs/mcp-server.md).
-- **Compounding intelligence, active blackboards, GEPA `uta optimize` & `.steer`.** Author statically checked agent programs in `.steer` with linear budgets, dynamic `par for x in expr` map-reduce fan-out, `dedupe` / `split_lines` / `recall_memory` combinators, and a built-in LSP (`uta mission lsp`) serving live SQLite `p50`/`p95` token, USD, and latency hover telemetry. Parallel workers coordinate discoveries mid-wave through `whiteboard_write` / `whiteboard_read` / `memory_recall` tools ([`docs/memory-rag.md`](docs/memory-rag.md)), convene N-agent adversarial reviews (`uta discuss --council`), consolidate facts (`uta memory dream`), distill passing runs into portable `.agents/skills/<slug>/SKILL.md` playbooks (`uta skills crystallize`), export redacted regression suites (`uta eval export`), and evolve `MissionProfile` guardrails along the cost-pass-rate Pareto frontier via **`uta optimize`** ([`docs/optimize-and-issues.md`](docs/optimize-and-issues.md)).
+- **10-second zero-flag entry, `uta quickstart`, 6 built-in recipes & zero-key `uta demo`.** Pass any natural-language goal directly (`uta "explain and audit this repo"`): short single-step questions dispatch as `<2s` Direct turns, while multi-step or mutating goals automatically unleash Repo-Aware DAG planning, heterogeneous specialists, and isolated git worktrees (while preserving Cobra typo suggestions on single-word typos like `uta doctr`). Run `uta quickstart` for 3 repo-tailored missions, `uta templates` for 6 ready-to-run `uta.yaml` / `.steer` coordinator recipes, or `uta demo` (`--web --open`, `--fast`/`--instant`, `--json`, or `--record` to persist into `~/.uta`). Five MissionProfiles (`default`, `dev`, `ops`, `audit`, `research`) ship compiled into the binary (`uta mode list`, `--mode dev`). See [`docs/quickstart-and-templates.md`](docs/quickstart-and-templates.md).
+- **Repo-aware DAG planning, Director Plan Studio, live mid-flight steering & dynamic `UTA_REPLAN:`.** Grant the planner read-only scout exploration (`--scout`), route subtasks across your installed specialist roster (`--heterogeneous`), and pause in **Director Plan Studio** (`--plan`, or `/studio` in `uta shell`) to inspect execution waves, reassign `@worker` agents, attach or clear test gates, edit prompts, or append/drop subtasks before spending worker tokens. Once running, steer downstream waves live without aborting active workers via `/steer <note>` (`/steer pause`) in `uta shell` or **`POST /api/sessions/steer`** in the Web Control Plane, while workers themselves can request bounded, acyclicity-checked mid-wave DAG expansion (`UTA_REPLAN:`). Enforce hard run ceilings with `--budget-usd` and `--budget-tokens`, and resume paused DAGs without re-paying completed nodes via `uta run --resume-session <id>`.
+- **Zero-config universal providers, bidirectional ACP (`uta serve --acp` + `kind: acp`) & portable handoff.** Built-in drivers for **Claude Code (`claude`)**, **Google Antigravity (`agy`)**, **OpenAI Codex (`codex`)**, **Gemini CLI (`gemini`)**, and **Nebius Token Factory (`nebius`)**, automatic zero-config detection of `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, and local **Ollama** (`OLLAMA_HOST` / `UTA_OLLAMA_MODEL` / `UTA_DETECT_LOCAL=1`) or **LM Studio** (`LMSTUDIO_HOST` / `UTA_LMSTUDIO_MODEL`), plus declarative **`kind: acp`** YAML descriptors that drive any external ACP JSON-RPC 2.0 agent CLI with pre-execution `session/request_permission` bridging onto `uta`'s `ToolGate`. HTTP chat transcripts persist on disk, and `uta resume` constructs a **Portable Session Briefing Envelope** across providers. See [`docs/openai-providers.md`](docs/openai-providers.md) and [`docs/acp.md`](docs/acp.md).
+- **Smart auto-isolation, `.worktreeinclude` + CoW dependency cloning, AI Merge Referee & universal `uta undo`.** With `--isolate` or `--auto-isolate` (`UTA_ISOLATION=auto`), parallel waves execute in private git worktrees with zero-copy dependency hydration (`node_modules`, `.venv`, `venv`, `vendor` + `.worktreeinclude` — or opt-in APFS `cp -cR` / Linux Btrfs/XFS `--reflink=always` Copy-on-Write clones via `UTA_ISOLATION_COW=1`) and per-worker port namespacing (`UTA_WORKER_PORT_BASE`). Overlapping parallel edits reconcile automatically via `--on-conflict referee` (AI Merge Referee + gate verification), and `uta undo` rolls back file mutations across **every** provider. See [`docs/isolation.md`](docs/isolation.md).
+- **Pre-execution governance, hardened Claude `PreToolUse` hooks, OS sandboxing, OWASP ASI01 shield & PR/Issue automation.** Every entry point enforces unified capability gates (`.uta/permissions.yaml`, MissionProfiles, **hardened fail-closed Claude Code `--settings` `PreToolUse` policy hooks** that exit `2` on deny hits, unreadable rules, malformed/truncated JSON payloads, or `awk` failures, plus `--disallowedTools` and ACP `session/request_permission` interception), user spend caps (`uta limits`), OS-level sandboxing (Seatbelt on macOS, `bubblewrap` on Linux — [`docs/sandbox.md`](docs/sandbox.md)), anti-tamper verify guards ([`docs/verify-guard.md`](docs/verify-guard.md)), OWASP ASI01 cryptographic nonce fencing & prompt-injection scanning across web tools and **`uta issue run`** ([`docs/optimize-and-issues.md`](docs/optimize-and-issues.md)), stacked PRs (`uta pr --stack`, `uta pr stack status|sync`), PR review sync (`uta pr sync`), autonomous CI + review repair (`uta pr watch --mode --reviews --reply-reviews`, [`docs/pr-watch.md`](docs/pr-watch.md)), and HMAC-signed HITL webhooks (`uta hitl notify` / `uta hitl verify-callback`).
+- **Tamper-evident SHA-256 ledger, Ed25519 signatures, compliance packs & OTel presets.** Every recorded event chains the SHA-256 digest of its predecessor back to the principal and **per-session `Surface` (R5)** (`cli`, `shell`, `mcp`, `acp`, `web`, `ci`). Verify chains with `uta ledger verify`, sign heads with Ed25519 (`uta ledger keygen` / `sign`), export signed EU AI Act / NIST AI 600-1 / SOC 2 evidence bundles (`uta ledger pack` / `verify-pack` — [`docs/ledger.md`](docs/ledger.md)), and push deterministic GenAI OTLP traces directly to Langfuse, Braintrust, Arize/Phoenix, or generic collectors via `uta trajectory <id> --otel-preset <langfuse|braintrust|arize|otlp>` ([`docs/otel-export.md`](docs/otel-export.md)).
+- **10-view embedded Web Control Plane + MCP `2025-11-25` + ACP + A2A + AG-UI.** Launch `uta serve --web --open --demo` for the zero-build 10-view browser cockpit featuring Live Director Steer (`POST /api/sessions/steer`), DAG `planSessionFork` (`dry_run` + `execute`), offline `.html` Audit Snapshot export, opt-in desktop alerts, 30-day burn projection alerts, co-hosted Streamable HTTP MCP (`/mcp`), A2A Agent Card & interactive JSON-RPC tester (`POST /api/a2a/rpc`), AG-UI SSE (`GET /api/ag-ui/stream`), and HMAC HITL callbacks (`POST /api/hitl/callback`). Speak **MCP `2025-11-25`** (14 tools, 5 resources/templates, prompts, Form + URL `elicitation/create`, `MCP-Protocol-Version`, RFC 9728 `/.well-known/oauth-protected-resource`, `isLocalhostHost` DNS-rebinding guard) over stdio or HTTP, and **ACP** over stdio for Zed, JetBrains, and Neovim. See [`docs/web-dashboard.md`](docs/web-dashboard.md), [`docs/mcp-server.md`](docs/mcp-server.md), and [`docs/acp.md`](docs/acp.md).
+- **Bi-temporal memory, universal embeddings, GEPA `uta optimize` & `steer` v1 + full LSP.** Store bi-temporal institutional facts (`uta memory list|add|supersede|forget|dream`) indexed by FTS5/BM25 (with external-content delete/reindex consistency) + `sqlite-vec` KNN powered by Gemini, OpenAI, Nebius, or Ollama embeddings (`embed.go` — [`docs/memory.md`](docs/memory.md)), coordinate parallel workers via `whiteboard_write`/`whiteboard_read`/`memory_recall` ([`docs/memory-rag.md`](docs/memory-rag.md)), convene N-agent councils (`uta discuss --council`), distill passing runs into `SKILL.md` playbooks (`uta skills crystallize`), export redacted regression suites (`uta eval export`), evolve `MissionProfile` guardrails along the Pareto frontier (`uta optimize`), and author statically checked `steer` v1 missions (`context load`, bounded unjudged `recall`, dynamic `par for`, `dedupe`/`split_lines`/`recall_memory`, `@k`/`@{Lens}` verification refinements) backed by a full stdio LSP (`uta mission lsp` — [`docs/steer.md`](docs/steer.md)).
 
 ## Install
 
@@ -58,8 +59,10 @@ go install github.com/unleashtheagents/uta/cmd/uta@latest
 
 ```sh
 uta quickstart --non-interactive       # inspect repo stack, verify gate, ready agents & 3 tailored starter missions
-uta demo                               # 15-second zero-key AI Director tour: DAG plan, worktrees, Sentinel block, real SQLite ledger
-uta serve --web --open --demo          # explore live SSE Web Mission Control, visual DAG, live steer & SHA-256 ledger inspector
+uta demo                               # offline tour (zero keys, zero network, isolated temp DB, ~/.uta untouched)
+uta demo --web --open                  # explore the 10-view Web Control Plane populated with offline demo data
+uta demo --instant --json              # zero-delay structured JSON tour for scripts & CI
+uta demo --record --fast               # opt-in: persist a hash-chained demo trajectory into your local ~/.uta store
 uta setup                              # optional 1-minute wizard: Nebius Token Factory key, daily USD cap, optional Tavily key
 uta                                    # in a terminal: opens the interactive AI Director shell (/steer, /studio, Tab completion)
 uta "summarize this repo in 5 bullets" # zero-flag natural-language entry (auto-selects best provider + live cost footer)
@@ -75,10 +78,10 @@ uta quickstart                                        # 1-screen repo stack + re
 uta templates list                                    # 6 built-in recipes: pr-review, bug-hunt, test-gen, security-audit, refactor-safe, council-adr
 uta templates show pr-review                          # preview rendered DAG workflow bound to your detected default agent & test gate
 uta hello                                             # environment snapshot + guided next commands
-uta demo --instant                                    # zero-key offline multi-agent DAG replay
+uta demo --instant                                    # zero-key offline multi-agent DAG tour
 uta doctor                                            # verify git, sandbox, ledger, and detected agents
 uta mode list                                         # 5 built-in MissionProfiles: default, dev, ops, audit, research
-uta providers                                         # list detected CLIs (claude, agy, codex, gemini), ACP agents & API endpoints
+uta providers                                         # list detected CLIs (claude, agy, codex, gemini), kind:acp agents & API endpoints
 uta providers add ollama --model llama3.3             # register local Ollama or any OpenAI-compatible endpoint
 
 # Zero-flag natural-language goals, Plan Studio, isolation & recovery
@@ -92,35 +95,48 @@ uta run --resume-session 1a2b3c4d                     # resume crashed or wave-p
 uta resume latest -g "now cross-check edge cases" --worker agy   # portable cross-provider session handoff
 uta undo --diff                                       # preview net workspace edits across CLI or HTTP agents; `uta undo` reverts
 
-# PR automation, GitHub Issue-to-PR, CI watch & interactive shell (with live /steer)
+# PR automation, stacked PRs, review sync, GitHub Issue-to-PR, CI watch & interactive shell
 uta pr -g "add rate limiting" --verify 'go test ./...'
+uta pr --stack -f examples/workflows/wordlab.yaml --verify 'go test ./...'
+uta pr stack status                                   # inspect wave branches, sync state & stacked PRs
+uta pr stack sync --dry-run                           # preview cascading git rebase --onto across stack waves
+uta pr sync --verify 'go test ./...' --reply          # resolve PR review threads, verify, push & reply
+uta pr watch --mode dev --reviews --reply-reviews --verify 'go test ./...'
 uta issue run 42 --verify 'go test ./...' --dry-run   # OWASP ASI01 nonce-fenced GitHub Issue-to-PR preview
 uta issue run 42 --worker claude --verify 'go test ./...' --draft
-uta pr watch --verify 'go test ./...'                 # watch GitHub CI; feed failed logs to worker, repair, push
 uta shell                                             # interactive shell: Tab completion, /steer, /studio, /direct, @agent, @file
 
-# Control plane: SSE Web Mission Control, ACP IDE server, HTTP MCP & ledger
-uta serve --web --open --demo --port 8080             # real-time SSE Web Mission Control + /mcp + /.well-known/agent-card.json
-uta serve --acp                                       # Agent Client Protocol server for Zed, JetBrains, Neovim & VS Code
-uta serve --mcp-http --port 8080                      # standalone Streamable HTTP MCP server at http://127.0.0.1:8080/mcp
+# Control plane: 10-view Web UI, ACP IDE server, MCP 2025-11-25, HITL webhooks, OTel presets & Ed25519 ledger
+uta serve --web --open --demo --port 8080             # 10-view Web Control Plane + /mcp + /api/a2a/rpc + /api/ag-ui/stream
+uta serve --acp                                       # Agent Client Protocol server for Zed, JetBrains & Neovim
+uta serve --print-acp-config zed                      # print ready-to-paste ACP editor config (zed|jetbrains|neovim)
+uta serve --mcp-http --port 8081                      # standalone MCP 2025-11-25 Streamable HTTP at http://127.0.0.1:8081/mcp
+uta hitl notify --url https://hooks.example.com/uta --format slack --dry-run
+uta hitl verify-callback --token <signed-token> --apply
 uta sessions                                          # list recorded runs
-uta trajectory latest                                 # full chronological event timeline (also --format otlp)
+uta trajectory latest                                 # full chronological event timeline
+uta trajectory latest --otel-preset langfuse          # push OTLP GenAI trace (langfuse|braintrust|arize|otlp)
 uta ledger verify latest                              # verify cryptographic SHA-256 event hash chain
+uta ledger keygen                                     # generate Ed25519 signing key pair (~/.uta/signing.{key,pub})
+uta ledger sign latest                                # sign session head commitment with Ed25519
+uta ledger pack latest --framework eu-ai-act -o evidence.zip --sign
+uta ledger verify-pack evidence.zip                   # verify pack hashes, chain & Ed25519 signature offline
 
-# Adversarial councils, compounding memory, GEPA optimize, skills & .steer
+# Adversarial councils, bi-temporal memory, GEPA optimize, skills, evals & steer v1
 uta discuss -t "monolith or microservices for this repo?" --council
 uta recall "rate limiter design" --k 5                # hybrid BM25 + sqlite-vec KNN recall (Gemini/OpenAI/Nebius/Ollama embeddings)
-uta memory dream                                      # consolidate & deduplicate institutional-memory facts
+uta memory list --mode dev --since 30d                # inspect bi-temporal active facts (--as-of / --all for history)
+uta memory dream --since 7d --dry-run                 # sleep-time fact deduplication, supersession & gate-recovery distillation
 uta skills list                                       # discover AGENTS.md, CLAUDE.md, GEMINI.md & SKILL.md playbooks
-uta skills crystallize latest                         # distill a passing session into .agents/skills/<slug>/SKILL.md
+uta skills crystallize --from-session latest --dry-run
 uta eval export latest -o regression.yaml             # export secret-redacted regression eval case from a real session
 uta optimize --mode dev --limit 20 --dry-run          # GEPA reflective trajectory analysis & Pareto profile patch preview
 uta optimize --mode dev -f regression.yaml --apply    # score against eval suite & apply winning .uta/profiles/dev.yaml
-uta mission check examples/hello.steer                # static type, policy & linear budget check (zero tokens)
+uta mission check examples/release-v1.steer           # static type, @k/@{Lens} refinement, policy & linear budget check
 uta mission run examples/fanout.steer --isolate       # execute .steer par-for branches in isolated git worktrees
 uta mission test examples/nebius-nemotron.steer --script examples/nebius-nemotron.journal.yaml
 uta mission fmt examples/hello.steer                  # canonical .steer formatter
-uta mission lsp                                       # stdio LSP: diagnostics, formatting & SQLite p50/p95 cost hovers
+uta mission lsp                                       # stdio LSP: diagnostics, formatting, hover (SQLite p50/p95), definition, completion
 ```
 
 ### Nebius Token Factory × NVIDIA Nemotron Coordinator (`nebius` provider & `uta nebius`)
@@ -139,14 +155,14 @@ uta mission lsp                                       # stdio LSP: diagnostics, 
 
 1. **Role-tier routing, executed by the engine.** Every provider call carries its orchestration role (planner, worker, synthesis, judge, compact, sentinel). With `--worker nebius` the Supervisor plans and synthesizes on **Nemotron 3 Ultra**, fans subtasks out to **Nemotron 3 Super**, compacts oversized intermediate wave outputs with **Nemotron 3 Nano**, and judges with Ultra — without any `[model:…]` tags in prompts. `NEBIUS_MODEL=<tier>` or an inline `[model:ultra]` pins a model; `UTA_NEBIUS_ROUTING=0` turns routing off.
 2. **Agentic tool loop, active blackboard + scout planning on a real repository.** Nemotron workers get twelve built-in tools: `read_file`, `list_dir`, `search_files` (regex), `glob` (`**/*.go`), `tavily_search`, `tavily_extract` (OWASP ASI01 nonce-fenced), `whiteboard_write`, `whiteboard_read`, `memory_recall`, `write_file`, `edit_file` (unique-match replace), and `run_command` — plus mid-wave `UTA_REPLAN:` dynamic DAG expansion when a subtask uncovers downstream work. With `--scout`, `RolePlanner` also gets bounded read-only exploration tools (`read_file`, `list_dir`, `search_files`, `glob`) on top of an automatic structural Repo Map before proposing the DAG.
-3. **Nemotron Lightning sentinel, tiered by blast radius.** Before any tool call that can change the workspace or run code, **Nemotron 3.5 Lightning** returns a PASS/FAIL verdict (reasoning off, temperature 0, 8 tokens, ~200 ms). A FAIL hard-blocks `run_command` — the agent sees the refusal as its tool result and a `sentinel_alert` lands in the trajectory, `uta dash`, and Web Mission Control. On path-confined `write_file` and `edit_file` (reversible in one `uta undo`), a FAIL warns unless `UTA_NEBIUS_SENTINEL_STRICT=1` is set (`UTA_NEBIUS_SENTINEL=0` disables).
+3. **Nemotron Lightning sentinel, tiered by blast radius.** Before any tool call that can change the workspace or run code, **Nemotron 3.5 Lightning** returns a PASS/FAIL verdict (reasoning off, temperature 0, 8 tokens, ~200 ms). A FAIL hard-blocks `run_command` — the agent sees the refusal as its tool result and a `sentinel_alert` lands in the trajectory, `uta dash`, and the Web Control Plane. On path-confined `write_file` and `edit_file` (reversible in one `uta undo`), a FAIL warns unless `UTA_NEBIUS_SENTINEL_STRICT=1` is set (`UTA_NEBIUS_SENTINEL=0` disables).
 4. **Per-tier reasoning policy.** Nemotron 3 thinks by default; `uta` sets `reasoning_effort` per tier (Ultra high, Super medium, Nano low, Lightning none), keeps `reasoning_content` out of answers (recorded as a `reasoning` event), strips leaked `<think>` blocks, and reports reasoning and prompt-cache tokens per turn.
 5. **Exact sub-cent dollar budgets and counterfactual cost reports.** Built-in Nemotron list prices and exact floating/sub-cent accounting make `budget … $1` in `.steer` and `--budget-usd 0.50` in `uta run` enforce accurately. `uta nebius cost <session-id>` folds a run into tokens and USD per tier/role against an all-Ultra counterfactual.
 6. **Persistent HTTP chat sessions & portable resume.** Multi-turn chat histories persist on disk under `<state>/chat_sessions`, so `uta resume <id>` continues seamlessly across separate CLI invocations or hands off to another agent (`--worker claude`, `--worker agy`, `--worker codex`) with a full Session Briefing Envelope.
 7. **Keys and spend caps as first-class config.** `uta auth set nebius` stores the key in `~/.uta/credentials.env` (0600, outside every repo, prompted without echo). `uta limits set nebius --daily-usd 5 --monthly-usd 50` caps spend across every project on the machine.
 8. **Tavily grounding + OWASP ASI01 untrusted-input fencing.** `uta nebius search` and `tavily_search` / `tavily_extract` call Tavily live, persist citations to `.uta/context/RESEARCH_DATABASE.md`, and wrap external web content in cryptographic nonce boundary tags with prompt-injection scanning before returning it into the agent loop.
 9. **Default rules, progressive skills & `@file` context.** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.uta/rules/*.md`, `.agents/rules/*.md`, and progressive `SKILL.md` summaries are discovered and injected automatically by default (`UTA_NEBIUS_INJECT_RULES=0` disables); `@path/to/file` and `@dir/` mentions attach file contents or directory listings across both `uta run` and `uta shell`.
-10. **Unified permissions, `-y`, prompts and hooks.** `.uta/permissions.yaml` (per repo) and `~/.uta/permissions.yaml` (global) hold `allow` / `ask` / `deny` patterns (`run_command(go test *)`, `write_file(.env*)`) normalized across HTTP and CLI providers. Passing `-y` / `--yes` auto-approves interactive `ask` prompts for CI/scripts while explicit `deny` rules, Sentinel blocks, and the OS sandbox ([`docs/sandbox.md`](docs/sandbox.md)) remain enforced.
+10. **Unified permissions, `-y`, prompts and hooks.** `.uta/permissions.yaml` (per repo) and `~/.uta/permissions.yaml` (global) hold `allow` / `ask` / `deny` patterns (`run_command(go test *)`, `write_file(.env*)`) normalized across HTTP and CLI providers. Passing `-y` / `--yes` auto-approves interactive `ask` prompts for CI/scripts while explicit `deny` rules, Sentinel blocks, fail-closed Claude `PreToolUse` hooks, and the OS sandbox ([`docs/sandbox.md`](docs/sandbox.md)) remain enforced.
 11. **Universal checkpoints and `uta undo`.** Every `write_file` / `edit_file`, isolated worktree integration, and in-place CLI provider run (`claude`, `agy`, `codex`, `gemini`) snapshots touched files into the content-addressed blob store (preserving executable file modes). `uta undo [session]` restores every touched file; `uta undo --diff` prints the colored unified diff; in the shell: `/diff` and `/rewind`.
 12. **Vision, MCP tools & vector embeddings.** `uta nebius see shot.png "what is broken?"` and `/image` invoke **Nemotron 3.5 Super-VL**; `.mcp.json` servers are exposed to Nemotron as `mcp__<server>__<tool>` through the permissions gate and clean shutdown lifecycle; and `NEBIUS_API_KEY` automatically powers `/v1/embeddings` (`BAAI/bge-en-icl`) for `uta recall` hybrid RAG when Gemini/OpenAI embedding keys are unset.
 
@@ -182,7 +198,7 @@ uta mission run examples/nebius-nemotron.steer        # steer mission on Nebius
 uta bench                                             # side-by-side provider latency, throughput & cost benchmark
 ```
 
-> **Nebius × NVIDIA Global AI Hackathon Updates:** Built the native `nebius` Token Factory coordinator across all 5 Nemotron tiers (Ultra, Super, Nano, Lightning, Super-VL) with engine-executed 90/10 role routing, repo-map scout planning, the agentic tool loop, `.uta/permissions.yaml` + hooks, universal `uta undo`, Super-VL vision, `.mcp.json` tool bridging, Nano compaction, Lightning ~200 ms pre-execution sentinel, Nebius `/v1/embeddings` hybrid memory RAG, and counterfactual cost reporting. See [`docs/DEVPOST-NEBIUS-HACKATHON.md`](docs/DEVPOST-NEBIUS-HACKATHON.md).
+> **Nebius × NVIDIA Global AI Hackathon:** See [`docs/DEVPOST-NEBIUS-HACKATHON.md`](docs/DEVPOST-NEBIUS-HACKATHON.md) for the native 5-tier Nemotron coordinator walkthrough.
 
 ## Interactive `uta shell`, Plan Studio, Live `/steer` & Multi-Lane Progress
 
@@ -215,7 +231,7 @@ $ uta run -g "add token-bucket rate limiting and race tests" --plan --auto-isola
 [uta] session 4f6c1b2a status=completed subtasks=3 duration=6s tokens=11,420 cost=$0.0058
 ```
 
-Run `uta dash` for the terminal multi-mode dashboard, or `uta serve --web --open` for the browser control plane.
+Run `uta dash` for the terminal multi-mode dashboard, or `uta serve --web --open` for the 10-view browser control plane.
 
 ## Zero-Config Endpoints (`kind: openai`) & Downstream ACP Agents (`kind: acp`)
 
@@ -236,9 +252,9 @@ binary: my-acp-agent
 args: ["--acp"]
 ```
 
-Full reference: [`docs/openai-providers.md`](docs/openai-providers.md) and [`docs/model-selection.md`](docs/model-selection.md).
+Full references: [`docs/openai-providers.md`](docs/openai-providers.md), [`docs/acp.md`](docs/acp.md), and [`docs/model-selection.md`](docs/model-selection.md).
 
-## Built-In Coordinator Recipes (`uta templates`), Workflows (`uta.yaml`) & `.steer`
+## Built-In Coordinator Recipes (`uta templates`), Workflows (`uta.yaml`) & `steer` v1
 
 ```sh
 uta templates list                                    # 6 embedded recipes: pr-review, bug-hunt, test-gen, security-audit, refactor-safe, council-adr
@@ -248,56 +264,61 @@ uta init --workflow                                   # writes a starter uta.yam
 uta run -f uta.yaml -y                                # run declarative DAG workflow
 ```
 
-For typed, budget-linear multi-agent programs with dynamic `par for x in expr` map-reduce fan-out, `judge … require k of n` verification, `gate choose` + `if/else`, and zero-token golden-journal tests (`uta mission test`), see [`docs/quickstart-and-templates.md`](docs/quickstart-and-templates.md) and [`docs/steer.md`](docs/steer.md).
+For statically checked, budget-linear multi-agent programs with `context load`, bounded `recall`, dynamic `par for x in expr`, `dedupe` / `split_lines` / `recall_memory`, `judge … require k of n` (`@k` / `@{Lens}` refinements), `gate choose` + `if/else`, zero-token golden-journal tests (`uta mission test`), and full LSP (`uta mission lsp`), see [`docs/quickstart-and-templates.md`](docs/quickstart-and-templates.md) and [`docs/steer.md`](docs/steer.md).
 
-## Protocol Integrations: IDE ACP, Stdio/HTTP MCP & A2A
+## Protocol Integrations: 10-View Web Control Plane, MCP `2025-11-25`, ACP & A2A
 
-`uta` speaks all three standard agent protocols from a single binary:
+`uta` speaks all four standard agent/UI protocols from a single binary:
 
 ```sh
-# 1. Agent Client Protocol (ACP) — native AI Director in Zed, JetBrains, Neovim & VS Code
-uta serve --print-mcp-config zed
+# 1. Agent Client Protocol (ACP) — native AI Director in Zed, JetBrains & Neovim
+uta serve --print-acp-config zed
+uta serve --print-acp-config jetbrains
+uta serve --print-acp-config neovim
 
-# 2. Model Context Protocol (MCP) — stdio for Claude Code / Cursor, or Streamable HTTP on /mcp
+# 2. Model Context Protocol (MCP 2025-11-25) — stdio or Streamable HTTP on /mcp (port 8081)
 uta serve --print-mcp-config claude-code > .mcp.json
 uta serve --print-mcp-config cursor      > ~/.cursor/mcp.json
-uta serve --mcp-http --port 8080
+uta serve --mcp-http --port 8081
 
-# 3. Web Mission Control (SSE) + HTTP MCP (/mcp) + A2A Agent Card (/.well-known/agent-card.json)
+# 3. 10-View Web Control Plane + co-hosted /mcp + A2A (/api/a2a/rpc) + AG-UI (/api/ag-ui/stream)
 uta serve --web --open --port 8080
 ```
 
-Full guides: [`docs/mcp-server.md`](docs/mcp-server.md) and [`docs/web-dashboard.md`](docs/web-dashboard.md).
+Full guides: [`docs/web-dashboard.md`](docs/web-dashboard.md), [`docs/mcp-server.md`](docs/mcp-server.md), [`docs/acp.md`](docs/acp.md), [`docs/otel-export.md`](docs/otel-export.md), and [`STATUS-AGENTIC-OS.md`](STATUS-AGENTIC-OS.md).
 
 ## Layout
 
 ```text
 cmd/uta/                  # thin entrypoint
-internal/cli/             # cobra commands (`quickstart`, `templates`, NL root intent router, `run`, `optimize`, `issue`, `mission`, …), Plan Studio, multi-lane TUI, SSE web server
+internal/cli/             # cobra commands (`quickstart`, `templates`, `demo`, `run`, `optimize`, `issue`, `pr`, `hitl`, `ledger`, `memory`, `eval`, `skills`, `mission`, `serve`), Plan Studio, multi-lane TUI, 10-view embedded web cockpit (`web/`)
 internal/templates/       # 6 embedded multi-agent coordinator recipes (`pr-review`, `bug-hunt`, `test-gen`, `security-audit`, `refactor-safe`, `council-adr`) in YAML & .steer
-internal/engine/          # supervisor — repo-map scout planner, fanout/dag/race + live operator steering + dynamic `UTA_REPLAN:`, auto-isolation & CoW hydration, Merge Referee, steer walk
+internal/engine/          # supervisor — repo-map scout planner, fanout/dag/race + live operator steering + dynamic `UTA_REPLAN:`, auto-isolation & CoW hydration, Merge Referee, steer v1 walk, per-session Surface (R5)
 internal/optimize/        # GEPA-inspired reflective trajectory signal mining, Pareto frontier scoring & MissionProfile patcher (`uta optimize`)
-internal/steer/           # steer language lexer, parser, static checker, dynamic par-for & builtin combinators, formatter, JSON schema
-internal/lsp/             # stdio Language Server Protocol server for *.steer with SQLite p50/p95 hover telemetry (`uta mission lsp`)
-internal/acp/             # Agent Client Protocol (ACP JSON-RPC 2.0) IDE server (`uta serve --acp`) & downstream subprocess client (`kind: acp`)
-internal/mcp/             # Model Context Protocol server (stdio + Streamable HTTP `/mcp`) & client bridge
+internal/steer/           # steer v1 language lexer, parser, static checker (`context load`, `recall`, `@k`/`@{Lens}`, dynamic `par for`, combinators), formatter, JSON schema, AST inspector
+internal/lsp/             # stdio Language Server Protocol server for *.steer (`uta mission lsp`: diagnostics, formatting, hover + SQLite p50/p95 telemetry, definition, completion)
+internal/acp/             # Agent Client Protocol (ACP JSON-RPC 2.0) upstream IDE server (`uta serve --acp`, diffs, permissions) & downstream subprocess client (`kind: acp`)
+internal/mcp/             # Model Context Protocol 2025-11-25 server (stdio + Streamable HTTP `/mcp`, Form+URL elicitation, resources, prompts, RFC 9728, DNS-rebinding guard) & client bridge
+internal/hitl/            # interactive/async HITL gates, redacted webhooks (`webhook|slack|discord|ntfy`), HMAC-SHA256 callbacks & NonceCache replay protection
 internal/provider/        # AgentProvider interface + registry
-  builtin/                #   claude.go (+ PreToolUse policy hook), agy.go, codex.go, gemini.go, nebius.go, OpenAI-compatible agent loop, blackboard tools & presets.go
+  builtin/                #   claude.go (+ fail-closed PreToolUse policy hook), agy.go, codex.go, gemini.go, nebius.go, OpenAI-compatible agent loop, blackboard tools & presets.go
   declarative/            #   YAML descriptors: agent CLIs (kind: cli), ACP stdio agents (kind: acp), and model endpoints (kind: openai)
 internal/profile/         # embedded MissionProfiles (default, dev, ops, audit, research) + user/project overrides
 internal/policy/          # permissions rules + OWASP ASI01 untrusted-input cryptographic nonce fencing & injection detection
-internal/memory/          # hybrid FTS5/BM25 + sqlite-vec KNN recall, Gemini/OpenAI/Nebius/Ollama embedders, `uta memory dream`
-internal/whiteboard/      # SQLite-backed inter-agent shared blackboard (`whiteboard_write`/`whiteboard_read` & MCP `uta_whiteboard_*`)
+internal/memory/          # bi-temporal facts, hybrid FTS5/BM25 (external-content delete/reindex safe) + sqlite-vec KNN recall, universal embedders (`embed.go`), `uta memory dream`
+internal/whiteboard/      # SQLite-backed inter-agent shared blackboard & cross-process live steering mailbox
 internal/skills/          # cross-ecosystem AGENTS.md / CLAUDE.md / GEMINI.md / SKILL.md discovery & `uta skills crystallize`
-internal/workspace/       # per-subtask git worktrees: private-index snapshot, 3-way merge back, cleanup
-internal/trajectory/      # fan-out event bus + SQLite recorder + OTLP GenAI exporter
-internal/store/           # pure-Go WAL SQLite + sqlite-vec + content-addressed SHA-256 blobs
-internal/ledger/          # SHA-256 hash chain over every session's events + tamper verification (docs/ledger.md)
-internal/verifyguard/     # anti-tamper guard keeping repair turns from weakening tests, lint, or CI config (docs/verify-guard.md)
-internal/sandbox/         # macOS Seatbelt + Linux bubblewrap command confinement, path rules & secret-env filtering (docs/sandbox.md)
+internal/eval/            # golden-goal eval runner & secret-redacted `uta eval export`
+internal/workspace/       # per-subtask git worktrees: private-index snapshot, .worktreeinclude + CoW hydration, 3-way merge back, cleanup
+internal/trajectory/      # fan-out event bus + SQLite recorder
+internal/otel/            # deterministic OTLP/JSON GenAI trace builder & presets (`langfuse`, `braintrust`, `arize`, `otlp`)
+internal/store/           # pure-Go WAL SQLite + sqlite-vec + content-addressed SHA-256 blobs + per-session Surface
+internal/ledger/          # SHA-256 hash chain, detached Ed25519 signing (`keygen`/`sign`), & EU AI Act / NIST AI 600-1 / SOC 2 compliance packs (`docs/ledger.md`)
+internal/verifyguard/     # anti-tamper guard keeping repair turns from weakening tests, lint, or CI config (`docs/verify-guard.md`)
+internal/sandbox/         # macOS Seatbelt + Linux bubblewrap command confinement, path rules & secret-env filtering (`docs/sandbox.md`)
 internal/sentinel/        # live trajectory anomaly, loop, error-rate & wall-clock watchdog
 internal/shadow/          # git-initialized sandbox profile replay & billed-token drift evaluation
-internal/ghpr/            # GitHub PR & CI check inspection through gh (`uta pr`, `uta pr watch`)
+internal/ghpr/            # GitHub PR creation, stacked PR chains (`pr --stack` / `pr stack`), review thread sync (`pr sync`) & CI watch (`pr watch`)
 ```
 
 ## License

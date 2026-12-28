@@ -1,108 +1,158 @@
-# Protocol Server Guide: MCP (stdio & HTTP), ACP IDE Director & A2A
+# `uta` as an MCP Server (MCP `2025-11-25`)
 
-`uta serve` exposes the orchestrator over the modern three-protocol agent
-interoperability stack from a single pure-Go binary:
+`uta serve --mcp` (stdio) and `uta serve --mcp-http` (Streamable HTTP) expose
+`uta` to any [Model Context Protocol](https://modelcontextprotocol.io) host
+(Claude Code, Cursor, Windsurf, custom MCP clients). Co-hosted Streamable HTTP
+MCP is also served automatically at `/mcp` whenever `uta serve --web` is
+running.
 
-1. **MCP (Model Context Protocol)** — **stdio** (`uta serve --mcp`) and
-   **Streamable HTTP** (`uta serve --mcp-http` or `uta serve --web` at
-   `http://127.0.0.1:8080/mcp`) so external agents (Claude Code, Cursor,
-   Windsurf, custom MCP clients) can invoke `uta`'s DAG supervisor, `.steer`
-   compiler/runtime, Reflector auditor, backlog, and whiteboard.
-2. **ACP (Agent Client Protocol)** — **JSON-RPC 2.0 over stdio**
-   (`uta serve --acp`) so ACP-native editors (**Zed, JetBrains, Neovim,
-   VS Code**) can drive `uta` directly as an **AI Director**, receiving live
-   DAG plan checklists (`session/update`), subtask/tool call telemetry, and
-   streamed answers.
-3. **A2A (Agent-to-Agent Discovery)** — `GET /.well-known/agent-card.json` (and
-   `GET /api/a2a/card`) served by `uta serve --web` / `--mcp-http`, publishing
-   `uta`'s protocol capabilities, active MissionProfile modes, and endpoints.
-
----
-
-## 1. ACP IDE Server (`uta serve --acp`)
-
-Speak the **Agent Client Protocol** (`protocolVersion: 1`) over stdin/stdout so
-your editor treats `uta`'s multi-agent supervisor as a native coding agent:
-
-```sh
-# Print a ready-to-paste Zed agent_servers configuration block:
-uta serve --print-mcp-config zed
-```
-
-Paste into Zed's `settings.json`:
-
-```json
-{
-  "agent_servers": {
-    "uta": {
-      "command": "uta",
-      "args": ["serve", "--acp"]
-    }
-  }
-}
-```
-
-### What ACP streams into your IDE
-
-- **`initialize` / `session/new` / `session/set_mode`** — negotiates
-  capabilities, sets the workspace `cwd`, and lets the editor select a
-  MissionProfile mode (`default`, `dev`, `ops`, `audit`, `research`).
-- **`session/prompt`** — runs the first turn through `uta`'s Supervisor (with
-  `Sentinel`, `ToolGate`, `Usage` spend caps, `Memory`, and `Whiteboard`) and
-  automatically threads follow-up prompts in the same ACP session through
-  `Supervisor.Resume` (preserving context across multi-turn IDE chats).
-- **`session/update` notifications** — translates `trajectory.Bus` events live
-  into ACP `plan` entries (pending → in_progress → completed/failed per
-  subtask), `tool_call` / `tool_call_update` cards, and `agent_message_chunk`
-  text deltas.
-- **`session/cancel`** — cancels an in-flight multi-agent turn cleanly without
-  dropping the IDE session.
+- **Protocol version**: **`2025-11-25`** — negotiates cleanly with `2025-06-18`,
+  `2025-03-26`, and `2024-11-05` clients.
+- **Transports**:
+  - `uta serve --mcp` — newline-delimited JSON-RPC 2.0 over stdin/stdout.
+  - `uta serve --mcp-http [--port 8081]` — standalone MCP `2025-11-25`
+    Streamable HTTP (`POST /mcp`, `GET /mcp` SSE or server metadata, `DELETE /mcp`)
+    bound strictly to `127.0.0.1`.
+  - `uta serve --web [--port 8080]` — co-hosts the same `/mcp` Streamable HTTP
+    handler alongside the 10-view Web Control Plane and A2A endpoints.
+- **Capabilities advertised**: `tools`, `resources` (static + URI templates),
+  `prompts`, and bidirectional **`elicitation/create`** (both **Form mode** and
+  MCP `2025-11-25` **URL mode**).
+- **Per-session audit surface (R5)**: sessions created by MCP tools stamp
+  `surface = "mcp"` per session in the SHA-256 ledger — even when co-hosted
+  inside `uta serve --web` concurrently with browser sessions (`surface = "web"`).
 
 ---
 
-## 2. MCP Server — Stdio (`--mcp`) & Streamable HTTP (`--mcp-http`)
+## Tool Catalog (14 Tools)
 
-### Launch modes
+| Tool | Mutates? | Purpose |
+|---|---|---|
+| `uta_providers_list` | no | List detected agent CLIs, `kind: openai`, and `kind: acp` providers with capabilities and versions |
+| `uta_ideas_list` | no | Scan the project's improvement backlog (severity-sorted) |
+| `uta_ideas_add` | yes | Push a new idea to the backlog |
+| `uta_ideas_show` | no | Fetch one idea by ID |
+| `uta_sessions_list` | no | List recent orchestration runs (secret-scrubbed) |
+| `uta_trajectory_get` | no | Replay the full redacted event timeline for one session |
+| `uta_audit` | yes | Run one Reflector audit pass over a directory (audit-only, no auto-fix) |
+| `uta_run` | yes | Execute an orchestrated goal through the Supervisor (governed by `ToolGate`, `Sentinel`, `Usage`, and HITL/elicitation) |
+| `uta_mission_check` | no | Parse + static-check inline `.steer` source (`policy`, refinements, budgets; zero spend) |
+| `uta_mission_run` | yes | Execute inline `.steer` source bounded by its linear budget (supports `resume_session`) |
+| `uta_improve_pick` | no | Inspect the next actionable idea the improve loop would select |
+| `uta_whiteboard_set` | yes | Post a structured JSON note to the inter-agent whiteboard |
+| `uta_whiteboard_get` | no | Read the latest note for one key on the whiteboard |
+| `uta_whiteboard_list` | no | List the latest note per distinct key on the whiteboard |
+
+---
+
+## Resources (`resources/list`, `resources/templates/list`, `resources/read`)
+
+Every MCP resource payload is scrubbed through `internal/redact` before leaving
+the server so credentials never leak into host context windows.
+
+| URI / URI Template | MIME Type | Contents |
+|---|---|---|
+| `uta://sessions` | `application/json` | Up to 50 recent sessions in active project/global scope |
+| `uta://memory/facts` | `application/json` | Active bi-temporal institutional memory facts (`valid_until IS NULL`) |
+| `uta://sessions/{id}/trajectory` | `application/json` | Full trajectory event log for session `{id}` (full UUID or short prefix) |
+| `uta://whiteboard/{key}` | `application/json` | Latest entry for `{key}` on the inter-agent whiteboard |
+| `uta://context/{name}` | `text/markdown`, `application/json`, `application/yaml`, `text/plain` | Shared context file stored under `.uta/context/{name}` (path-traversal guarded) |
+
+---
+
+## Prompts (`prompts/list`, `prompts/get`)
+
+`uta` dynamically exposes reusable MCP prompt templates discovered from the
+active project and global `~/.uta/` home:
+
+- **`mode:<profile>`** (arguments: `goal` required) — frames a goal for
+  execution under any embedded or custom `MissionProfile` (`default`, `dev`,
+  `ops`, `audit`, `research`, or project overrides in `.uta/profiles/`),
+  including allowed/denied tools and active vibe guidance.
+- **`steer:<mission>`** (arguments: `worker` optional) — discovers `.steer`
+  mission files in the workspace and renders a ready-to-run prompt wrapping the
+  redacted `.steer` source for `uta_mission_check` / `uta_mission_run`.
+
+---
+
+## Interactive HITL Elicitation (`elicitation/create` — Form & URL Modes)
+
+`uta`'s MCP server (`internal/mcp/elicitation.go`) parses both Form and URL
+elicitation capabilities advertised by clients during `initialize`:
+
+- **Form Mode (`mode: "form"`)** — active whenever a client advertises
+  `capabilities.elicitation: {}` (backward-compatible) or
+  `capabilities.elicitation.form: {}`. When `uta_run` or `uta_mission_run` hits
+  an approval or choice gate:
+  - `gate human "..."` sends a Form-mode `elicitation/create` schema requesting
+    `{ "approved": boolean, "reason"?: string }`.
+  - `gate choose "..." of ["canary", "abort"]` requests `{ "option": string }`
+    constrained by a JSON Schema `enum` of the declared options.
+- **URL Mode (`mode: "url"`, MCP `2025-11-25`)** — active whenever a client
+  advertises `capabilities.elicitation.url: {}`. `Server.ElicitURL` sends a
+  URL-mode `elicitation/create` request carrying `mode: "url"`, `url`, and
+  `elicitationId` (omitting `requestedSchema`), validating that `url` uses an
+  `http` or `https` scheme with a non-empty host and non-empty `elicitationId`.
+- **Async fallback:** If a client does not advertise elicitation, gated runs
+  suspend cleanly with `status: "awaiting_signature"` so an operator can resolve
+  the gate out-of-band via `uta hitl approve <session>`, signed webhook callback
+  (`POST /api/hitl/callback`), or Web Control Plane (`#/approvals`), then resume
+  via `resume_session`.
+
+---
+
+## Streamable HTTP Transport (`--mcp-http` & Co-Hosted `/mcp`)
 
 ```sh
-# Stdio transport (spawned on demand by Claude Code, Cursor, etc.)
-uta serve --mcp
+# Standalone Streamable HTTP MCP server on http://127.0.0.1:8081/mcp
+uta serve --mcp-http
 
-# Standalone Streamable HTTP MCP transport on http://127.0.0.1:8080/mcp
-uta serve --mcp-http --port 8080
+# Custom port with Bearer authentication + RFC 9728 metadata
+UTA_MCP_TOKEN="$(openssl rand -hex 24)" uta serve --mcp-http --port 8081
 
-# Co-hosted with SSE Web Mission Control + A2A Agent Card
+# Or co-hosted at http://127.0.0.1:8080/mcp alongside the 10-view Web Control Plane
 uta serve --web --port 8080
+```
 
-# Emit ready-to-paste client configs (claude-code | cursor | zed | generic)
+### Wire semantics & HTTP security (`internal/mcp/http.go`)
+
+- **`POST /mcp`** — accepts a single JSON-RPC 2.0 request/notification/response
+  or a JSON batch array; `initialize` assigns a `Mcp-Session-Id` header echoed
+  on subsequent calls; notifications return `202 Accepted`.
+- **`GET /mcp`** — opens a Server-Sent Events stream (`Accept: text/event-stream`)
+  for server-initiated requests (such as `elicitation/create`) when paired with
+  `Mcp-Session-Id`, or returns server capability metadata JSON otherwise.
+- **`DELETE /mcp`** — tears down the active `Mcp-Session-Id` and returns `204 No Content`.
+- **`MCP-Protocol-Version` header** — every request declaring
+  `MCP-Protocol-Version` is validated against the supported protocol set
+  (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`); unsupported versions
+  return `400 Bad Request`, and valid responses echo the session's negotiated
+  `MCP-Protocol-Version`.
+- **RFC 9728 OAuth Protected Resource Metadata (`/.well-known/oauth-protected-resource`)** —
+  when Bearer auth is enabled (`UTA_MCP_TOKEN` on `--mcp-http`, or
+  `UTA_WEB_TOKEN` when co-hosted on `--web`), `GET /.well-known/oauth-protected-resource`
+  returns `{"resource": "<base>/mcp", "bearer_methods_supported": ["header"]}`
+  (returning `404` when no token is configured). Unauthenticated requests to
+  `/mcp` return `401 Unauthorized` with
+  `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource"`.
+- **DNS-rebinding & CSRF guard (`isLocalhostHost` + `isLocalhostOrigin`)** —
+  binds strictly to `127.0.0.1` and validates both `Host` and `Origin` (plus
+  `Sec-Fetch-Site`) against loopback addresses (`127.0.0.1`, `localhost`, `::1`),
+  rejecting non-loopback `Host` or cross-site `Origin` headers with `403 Forbidden`.
+
+---
+
+## Client Configuration Snippets
+
+Print ready-to-paste configs directly from the CLI:
+
+```sh
 uta serve --print-mcp-config claude-code > .mcp.json
 uta serve --print-mcp-config cursor      > ~/.cursor/mcp.json
+uta serve --print-mcp-config generic
 ```
 
-Protocol version advertised: `2024-11-05` (with Streamable HTTP `POST /mcp`
-JSON-RPC 2.0 request/batch/notification handling and localhost DNS-rebinding /
-cross-origin protection).
-
-### MCP Tool Catalog (14 tools)
-
-| Tool | Mutates? | Use it to |
-|---|---|---|
-| `uta_providers_list`    | no  | inspect detected agent CLIs and HTTP model endpoints with capabilities |
-| `uta_ideas_list`        | no  | scan the project's improvement backlog (severity-sorted) |
-| `uta_ideas_add`         | yes | push a new idea to the backlog |
-| `uta_ideas_show`        | no  | fetch one idea by id |
-| `uta_sessions_list`     | no  | list recent orchestration runs (secret-scrubbed) |
-| `uta_trajectory_get`    | no  | replay the full redacted event timeline for one session |
-| `uta_audit`             | yes | run one Reflector audit pass over a directory (audit-only, no auto-fix) |
-| `uta_run`               | yes | execute an orchestrated goal through the Supervisor (governed by `ToolGate`, `Sentinel`, `Usage`, and async `HITL`) |
-| `uta_mission_check`     | no  | parse + static-check inline `.steer` source (including `policy P` & capability raises; zero spend) |
-| `uta_mission_run`       | yes | execute an inline `.steer` program bounded by its mandatory linear budget (supports `resume_session`) |
-| `uta_improve_pick`      | no  | inspect the next actionable idea the improve loop would pick |
-| `uta_whiteboard_set`    | yes | post a structured JSON note to the inter-agent whiteboard |
-| `uta_whiteboard_get`    | no  | read the latest note for one key on the whiteboard |
-| `uta_whiteboard_list`   | no  | list the latest note per distinct key on the whiteboard |
-
-### Wire into Claude Code (`.mcp.json`) or Cursor (`~/.cursor/mcp.json`)
+For Claude Code (`.mcp.json`) or Cursor (`~/.cursor/mcp.json`):
 
 ```json
 {
@@ -115,46 +165,35 @@ cross-origin protection).
 }
 ```
 
-Ready-to-copy configs also live under [`examples/mcp/`](../examples/mcp/).
+Ready-to-copy templates also live under [`examples/mcp/`](../examples/mcp/).
+Startup stderr prints the active protocol version, tool/resource counts, and
+project scope:
+
+```text
+uta MCP server ready · proto=2025-11-25 · tools=14 · resources=5 · project=myrepo (/abs/path)
+```
 
 ---
 
-## 3. A2A Agent Card Discovery (`/.well-known/agent-card.json`)
+## Governance & Troubleshooting
 
-Whenever `uta serve --web` or `uta serve --mcp-http` is running, `uta` serves
-an A2A Agent Card at `http://127.0.0.1:<port>/.well-known/agent-card.json` (and
-`/api/a2a/card`) advertising:
+- **Full pre-execution governance:** `uta_run` and `uta_mission_run` run under
+  `ToolGate` (`.uta/permissions.yaml`), `Sentinel`, `Usage` spend caps
+  (`uta limits`), OS sandboxing (`Seatbelt` / `bubblewrap`), and HITL /
+  elicitation gates.
+- **`uta_audit` is audit-only:** runs one Reflector pass with zero automatic
+  code edits; use `uta improve` or `uta audit` at the terminal to apply fixes.
 
-- Agent identity, version, and streaming/state-history capabilities.
-- All available skills, dynamically populated from `dag-orchestration` plus
-  every loaded MissionProfile (`default`, `dev`, `ops`, `audit`, `research`,
-  and custom project profiles).
-- Endpoint URLs for `mcp_streamable_http` (`/mcp`), `sse_events`
-  (`/api/events/stream`), and `run` (`/api/run`).
-
----
-
-## Governance & Safety Posture
-
-- **Project & Git scoping**: Launched inside a `.uta/project.yaml` project (or
-  git workspace), session history, ideas, and whiteboard notes scope cleanly to
-  that workspace; every session created through MCP, ACP, or Web records its
-  cryptographic principal and surface (`mcp`, `acp`, `web`) at the root of its
-  SHA-256 ledger chain.
-- **Full pre-execution governance**: `uta_run`, `uta_mission_run`, and ACP
-  `session/prompt` runs wire `ToolGate` (`.uta/permissions.yaml`), `Sentinel`
-  anomaly/wall-clock watchdogs, user-level `Usage` spend caps (`uta limits`),
-  OS sandboxing (`Seatbelt` / `bubblewrap`), and non-blocking async `HITL`
-  gates (`uta hitl approve <session>` or Web Mission Control's HITL inbox).
-- **Redacted outputs & localhost boundary**: `uta_sessions_list` and
-  `uta_trajectory_get` scrub secret-shaped tokens before returning payloads to
-  calling agents, and HTTP endpoints (`/mcp`, `/api/run`, `/api/hitl/action`)
-  enforce localhost `Host` / `Origin` checks against cross-site or DNS-rebinding
-  requests.
+| Symptom | Likely Cause |
+|---|---|
+| `400 Bad Request` on `/mcp` | Unsupported `MCP-Protocol-Version` header value |
+| `401 Unauthorized` on `/mcp` | `UTA_MCP_TOKEN` (or `UTA_WEB_TOKEN`) is set; pass `Authorization: Bearer <token>` (metadata at `/.well-known/oauth-protected-resource`) |
+| `403 Forbidden` on `/mcp` | Non-loopback `Host` or foreign `Origin` blocked by `isLocalhostHost` / `isLocalhostOrigin` DNS-rebinding guard |
+| Client doesn't list `uta_*` tools | `uta` not on `PATH` in the host client's launch environment |
 
 ## See also
 
-- [`internal/acp/`](../internal/acp/) — Agent Client Protocol stdio server.
-- [`internal/mcp/`](../internal/mcp/) — MCP stdio + Streamable HTTP implementation.
-- [`internal/cli/serve.go`](../internal/cli/serve.go) & [`internal/cli/serve_web.go`](../internal/cli/serve_web.go) — server flags, tool registration, and HTTP routes.
-- [`docs/web-dashboard.md`](web-dashboard.md) — SSE Web Mission Control reference.
+- [`docs/acp.md`](acp.md) — Upstream ACP IDE server (`uta serve --acp`) and downstream `kind: acp` client driver.
+- [`docs/web-dashboard.md`](web-dashboard.md) — 10-view embedded Web Control Plane, co-hosted `/mcp`, A2A JSON-RPC, and AG-UI SSE.
+- [`internal/mcp/`](../internal/mcp/) — MCP `2025-11-25` server, resources, prompts, Form+URL elicitation, and Streamable HTTP implementation.
+- [`internal/cli/serve.go`](../internal/cli/serve.go) — Tool, resource, prompt registration, and CLI flags.

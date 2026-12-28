@@ -314,7 +314,7 @@ function updateChrome() {
   // Topbar project & active thread
   const projEl = document.getElementById('topbar-project');
   if (projEl) {
-    const project = state.dash?.project || state.dash?.summary?.project || window.location.host;
+    const project = state.dash?.project_name || state.dash?.project || state.dash?.summary?.project_name || state.dash?.summary?.project || window.location.host;
     projEl.textContent = project;
   }
   const threadEl = document.getElementById('topbar-thread');

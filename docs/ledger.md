@@ -1,11 +1,12 @@
-# The ledger
+# The Tamper-Evident Ledger (`uta ledger`)
 
-uta records every event of a run in SQLite: prompts, tool calls, gate
-results, approvals, token counts. The ledger makes that record
-tamper-evident. Each event carries the SHA-256 hash of the event before it,
-and the first event of a session is chained to who started the session and
-how. If an event is later edited, removed, inserted or reordered, the chain
-no longer holds, and `uta ledger verify` says where.
+`uta` records every event of a run in SQLite: prompts, tool calls, gate
+results, approvals, sentinel alerts, and token counts. The ledger makes that
+record cryptographically tamper-evident. Each event carries the SHA-256 hash of
+the event before it, and the first event of a session is chained to a seal
+capturing who started the session and on which surface. If any event is edited,
+deleted, inserted, or reordered, the chain breaks and `uta ledger verify`
+pinpoints every discrepancy.
 
 ```sh
 uta run -g "bump the version and update the changelog" --worker claude
@@ -13,72 +14,103 @@ uta ledger verify latest
 # 3f9a1c2e  verified   212 event(s), head 8d41c07be2a9
 ```
 
-Nothing has to be switched on. Every session created by a uta that has the
-ledger is chained from its first event.
+Nothing has to be switched on: every session created by `uta` is hash-chained
+from its first event, and can optionally be signed with **Ed25519** (`uta ledger
+keygen` / `sign`) or bundled into a framework-mapped **compliance evidence
+pack** (`uta ledger pack` / `verify-pack`).
 
-## What is chained
+---
 
-- **Each event**: its session, subtask, position, sequence number,
-  timestamp, kind and payload, together with the hash of the event before
-  it. The payload is hashed in a canonical form, so whitespace, key order
-  and the choice of string escapes do not matter; any change of content
-  does.
-- **The session's seal**: the session id, its start time, the principal and
-  the surface (below). The first event is chained to the seal, so the
-  attribution of a session cannot be rewritten without breaking the chain.
-- **The head**: the hash of the last event. The session row stores it with
-  the number of chained events, so events cannot be dropped from the end
-  unnoticed.
+## What Is Chained
 
-## Checking
+- **Each event**: its session ID, subtask ID, chain position, sequence number,
+  timestamp, event kind, and canonicalized payload JSON, chained to the hash of
+  the immediately preceding event. Because payloads are hashed in canonical
+  form, whitespace, key order, and string-escape representation do not matter —
+  any content change does.
+- **The session's seal**: session ID, start timestamp (`created_at`),
+  `principal_id`, `principal_source`, per-session `surface`, and `ledger_base`
+  (number of pre-ledger events if continuing a legacy session). The first event
+  chains directly to `ledger.Genesis(seal)`, so session attribution cannot be
+  rewritten without breaking the chain.
+- **The head**: the final event's SHA-256 hash plus the total count of chained
+  events stored on the `sessions` row, preventing silent tail truncation.
+
+---
+
+## Checking Chains (`uta ledger verify` & `uta ledger head`)
 
 ```sh
-uta ledger verify <session>      # an id, a unique prefix, or "latest"
-uta ledger verify --all          # every session in this database
-uta ledger verify --file run.json   # an export file; no database needed
-uta ledger verify <session> --json
+uta ledger verify latest               # an id, a unique prefix, or "latest"
+uta ledger verify --all                # every session in this database
+uta ledger verify --file run.json      # verify an export file without SQLite
+uta ledger verify latest --expect 8d41c07be2a9...
+uta ledger verify latest --json
+uta ledger head latest
 ```
 
 One line per session:
 
 | Result | Meaning |
 |---|---|
-| `verified` | Every chained event is intact and in place. |
-| `unchained` | The session was recorded before the ledger existed. Nothing can be said about it. |
-| `BROKEN` | At least one problem; each is listed with the event it was found at. |
+| `verified` | Every chained event (and detached signature, when checked) is intact and in place. |
+| `unchained` | The session was recorded before the ledger existed; nothing can be said about it. |
+| `BROKEN` | At least one integrity problem; every problem is listed with its event position and sequence number. |
 
-The exit status is 1 when any session is broken.
+Exit status is `1` when any checked session is `BROKEN`.
 
-```
+```text
 bbbb2222  BROKEN     2 problem(s) in 4 event(s)
     event 2 (seq 2, subtask_stdout): the event's content does not match its hash: it was changed after it was recorded
     event 5 (seq 5, subtask_stdout): 1 event(s) are missing between positions 3 and 5
 ```
 
-What the problems mean:
-
 | Problem | What happened |
 |---|---|
-| content does not match its hash | The event was changed after it was recorded. |
-| N event(s) are missing between positions | Events were deleted from the middle. |
-| N event(s) are missing from the end | Events were deleted from the end. |
-| does not follow the one before it | An event was replaced by another one. |
+| content does not match its hash | The event payload/metadata was modified after recording. |
+| N event(s) are missing between positions | Events were deleted from the middle of the session. |
+| N event(s) are missing from the end | Events were truncated from the end of the session. |
+| does not follow the one before it | An event was replaced or reordered. |
 | two events claim position N | An event was inserted. |
-| N event(s) carry no hash | Events were added by something other than uta. |
-| not chained to this session's seal | The recorded principal, surface or start time was changed. |
+| N event(s) carry no hash | Events were inserted outside `uta`'s chained writer. |
+| not chained to this session's seal | The recorded principal, surface, or start time was altered. |
 
-## Who a session is attributed to
+---
 
-When a session is created, uta records the *principal*: the person or
-service that started it. It takes the first of these that answers:
+## Principal Attribution & Per-Session Surface Sealing (R5)
 
-1. `UTA_PRINCIPAL`, when set. Use it for services and CI
-   (`UTA_PRINCIPAL=release-bot`, or the actor variable of your CI system).
-2. The e-mail address git is configured with in the working directory.
-3. The operating-system user and host name.
+When a session is created, `uta` resolves and seals the **principal** (the
+person or service that launched the process) from the first source that answers:
 
-It also records the *surface*: `cli`, `shell`, `mcp` (`uta serve --mcp`),
-`web` (`uta serve --web`), or `ci` when the `CI` variable is set.
+1. `UTA_PRINCIPAL`, when set (use this in services and CI, e.g.
+   `UTA_PRINCIPAL=release-bot`). Setting `export UTA_PRINCIPAL=` (empty string)
+   explicitly records source `withheld` without consulting git or OS identity.
+2. `git config --get user.email` in the working directory (`source = "git"`).
+3. Operating-system username and hostname (`source = "os"`).
+
+The principal is a declaration, not an identity proof: `uta` records what the
+environment declared and where it came from.
+
+### Per-session `Surface` attribution (R5)
+
+Every session also seals its originating **surface** into its genesis hash:
+
+| Surface | Origin |
+|---|---|
+| `cli` | Standard CLI invocations (`uta run`, `uta pr`, `uta issue run`, `uta mission run`, …) |
+| `shell` | Interactive `uta shell` sessions |
+| `mcp` | MCP tools (`uta_run`, `uta_audit`, `uta_mission_run`) via stdio or Streamable HTTP `/mcp` |
+| `acp` | Upstream ACP IDE server (`uta serve --acp`) |
+| `web` | Browser runs, forks, and A2A invocations via `uta serve --web` |
+| `ci` | Automatically selected when the `CI` environment variable is set (non-empty and not `false`/`0`) |
+
+Rather than relying on process-wide mutable state, `store.Session.Surface`
+(propagated via `engine.RunRequest.Surface` and `engine.MissionRequest.Surface`)
+stamps the entry surface **per session** at `CreateSession` time (falling back
+to the store's default only when empty). That guarantees co-hosted multi-surface
+servers — such as `uta serve --web` simultaneously handling Web Control Plane
+launches (`surface = "web"`) and co-hosted `/mcp` calls (`surface = "mcp"`) —
+never overwrite or cross-contaminate each other's genesis seals.
 
 ```sh
 uta ledger head latest
@@ -89,80 +121,167 @@ uta ledger head latest
 # surface    cli
 ```
 
-The principal is a declaration, not a proof. uta records what the
-environment says and where it read it; it does not authenticate anyone.
+---
 
-To record no principal, set the variable to the empty string
-(`export UTA_PRINCIPAL=`). The session is then marked `withheld`.
+## Keeping the Head Somewhere Else
 
-## Keeping the head somewhere else
+A hash chain stored on the same disk as the database has a fundamental limit:
+someone with write access to `uta.db` can edit an event and recompute every
+subsequent hash so the chain still validates locally. What they cannot do is
+make a rewritten chain match a head hash recorded outside the machine — or forge
+a signature under an Ed25519 private key they do not hold.
 
-A hash chain that lives on the same disk as the data it protects has a
-limit you should know: someone who can write to the database can change an
-event and then recompute every hash after it. The result is a chain that
-verifies.
+Two complementary mechanisms close that gap:
 
-What they cannot do is make the rebuilt chain end in the old head. So keep
-the head of a run outside the machine, and check against it:
+1. **Out-of-band head pinning (`--expect`)**: record `uta ledger head latest --json`
+   in a ticket, commit message, CI log, or OTLP trace (`uta.ledger.head`), then
+   verify locally with `uta ledger verify <session> --expect <head>`.
+2. **Detached Ed25519 signatures (`keygen` / `sign` / `verify`)** and **signed
+   compliance evidence packs (`pack` / `verify-pack`)** below.
+
+---
+
+## Detached Ed25519 Signatures (`keygen`, `sign`, `verify`)
+
+### 1. Generate a signing key pair (`uta ledger keygen`)
 
 ```sh
-uta ledger head latest --json            # store the "head" value
-uta ledger verify <session> --expect 8d41c07be2a9...
+# Default paths: <UTA_HOME>/signing.key (mode 0600) and <UTA_HOME>/signing.pub
+uta ledger keygen
+
+# Custom path prefix or directory, overwrite, or JSON metadata
+uta ledger keygen -o ./keys/ci.key --json
+uta ledger keygen --force
 ```
 
-Places that work: a ticket, a commit message, a CI log, a telemetry
-backend. `uta trajectory <session> --format otlp` puts the head on the
-session span as `uta.ledger.head` (with `uta.ledger.events`), so a
-collector that received the trace is such a record.
+`keygen` uses Go's standard library CSPRNG (`crypto/ed25519`) and prints
+`private_key`, `public_key`, `key_id`, and `public_hex`. Store `signing.pub`
+(or its hex fingerprint) outside the execution host so a compromised machine
+cannot substitute keys.
 
-## Exports and imports
+### 2. Sign a verified session (`uta ledger sign`)
 
-`uta exportdb` writes the chain into the file, and `uta ledger verify
---file` checks it without a database.
+```sh
+# Sign using <UTA_HOME>/signing.key; writes <StateDir>/ledger/<session>.sig
+uta ledger sign latest
 
-Exports are redacted by default: secret-shaped strings are scrubbed from
-payloads. A scrubbed event no longer matches its hash. The export marks
-those events, and verification reports them as *not checked* instead of
-changed, while still verifying their place in the chain:
-
+# Sign with an explicit private key and also write a portable copy
+uta ledger sign latest --key ./keys/ci.key -o run.sig --json
 ```
+
+`uta ledger sign <session>` refuses to sign an `unchained` or `BROKEN` session.
+It signs a canonical length-prefixed commitment binding:
+
+- ledger version (`uta-ledger-v1`),
+- `session_id`,
+- final chain `head` hash,
+- chained event count,
+- `principal_id` & `principal_source`, and
+- `surface`.
+
+### 3. Verify against a public key (`uta ledger verify --pub-key`)
+
+```sh
+# Verify stored session(s) against their sidecar <StateDir>/ledger/<id>.sig
+uta ledger verify latest --pub-key ~/.uta/signing.pub
+uta ledger verify --all --pub-key ~/.uta/signing.pub
+
+# Verify an offline export against a detached signature (no SQLite required)
+uta ledger sign latest -o run.sig
+uta exportdb latest -o run.json
+uta ledger verify --file run.json --sig run.sig --pub-key ~/.uta/signing.pub
+```
+
+Because `uta exportdb` redacts secret-shaped payloads without altering recorded
+event hashes or the session head, a signature produced before export continues
+to verify cleanly on a redacted export.
+
+---
+
+## Compliance Evidence Packs (`pack` & `verify-pack`)
+
+`uta ledger pack` builds a deterministic, self-contained `.zip` archive or
+directory bundling a redacted session export, chain verification report, and
+framework-mapped control checklist:
+
+```sh
+uta ledger pack latest --framework eu-ai-act -o evidence.zip --sign
+uta ledger pack latest --framework nist-ai-600-1 -o ./evidence-dir --sign --key ./keys/ci.key
+uta ledger pack latest --framework soc2 -o soc2-pack.zip --no-blobs --json
+```
+
+Supported frameworks (`--framework`):
+
+| `--framework` | Mapped Controls |
+|---|---|
+| `eu-ai-act` | Art. 12(1) automatic event logging, Art. 12(2)–(3) principal attribution, Art. 14 human oversight (`hitl_*`, halts), Art. 15(1) verification & adversarial `judge` gates, Art. 15(4)–(5) guardrails, secret redaction & budgets |
+| `nist-ai-600-1` | `GOVERN 1.2` accountability, `MAP 2.3` cryptographic provenance, `MEASURE 2.6` gates & evaluation, `MANAGE 2.4` human intervention, `MANAGE 4.1` guardrails, redaction & spend bounds |
+| `soc2` | `CC6.1` logical attribution, `CC7.2` tamper-evident logging, `CC7.3` guardrails & redaction, `CC7.4` human escalation, `CC8.1` pre-deployment verification |
+
+Every pack contains:
+
+- `manifest.json` — pack metadata and SHA-256 digests + byte sizes for every member file
+- `controls.md` & `controls.json` — framework control checklist with pass/warn status and trajectory `seq` citations
+- `verification.json` — `ledger.Verify` report for the session
+- `session.json` — secret-scrubbed session export (`internal/redact`; omit inlined blobs with `--no-blobs`)
+- `manifest.sig` & `signing.pub` — included when `--sign` or `--key <path>` is passed
+
+Verify any pack completely offline without SQLite:
+
+```sh
+uta ledger verify-pack evidence.zip --pub-key ~/.uta/signing.pub
+uta ledger verify-pack ./evidence-dir --json
+```
+
+`verify-pack` recomputes every member's SHA-256 against `manifest.json`, rejects
+missing or unlisted files, re-verifies the embedded hash chain inside
+`session.json`, and checks `manifest.sig` against `--pub-key` (or the bundled
+`signing.pub`). Exit status is `1` if any byte was modified.
+
+---
+
+## Exports and Imports
+
+`uta exportdb` writes the chain into JSON, and `uta ledger verify --file` checks
+it without a database. Exports are redacted by default: secret-shaped strings
+are scrubbed from event payloads, and scrubbed events are marked so verification
+reports them as *not checked (redacted)* while still verifying their position
+and linkage in the chain:
+
+```text
 eeee5555  verified   3 event(s), head 61b0e4a7c1d3, content of 1 not checked (redacted)
 ```
 
-`uta exportdb --no-redact` writes a file that verifies in full.
+`uta exportdb --no-redact` writes a full unredacted archive for local-only
+verification. `uta import` restores the chain verbatim and never recomputes
+hashes, preserving the original principal and surface.
 
-`uta import` restores the chain exactly as recorded and never recomputes
-it, so importing cannot make an edited event look genuine. An imported
-session keeps the principal it was recorded with.
+## Sessions from Before the Ledger
 
-## Sessions from before the ledger
-
-Sessions recorded by an older uta have no chain and are reported as
-`unchained`. If such a session is continued (for example with `uta shell
---session`), new events are chained from that point. The seal then holds
-the number of earlier events, so they cannot be removed or added to
-unnoticed, although their content is not protected.
+Sessions recorded by an older `uta` have no chain and report as `unchained`. If
+such a session is continued, new events chain starting from that point; the seal
+records `ledger_base` (the count of pre-ledger events) so earlier rows cannot be
+added or removed unnoticed.
 
 ## Limits
 
-- The ledger detects changes. It does not prevent them, and it does not
-  encrypt anything.
-- Without a head kept elsewhere, it detects edits by someone who did not
-  rebuild the chain. With one, it also detects a rebuilt chain.
-- It covers trajectory events and the session's attribution. Subtask rows,
-  blobs (full prompts and raw outputs) and file checkpoints are not chained.
-- The principal is declared by the environment, not verified.
-- The chain is per session. Deleting a whole session leaves no trace in the
-  other sessions.
+- The ledger detects tampering; it does not prevent database edits or encrypt SQLite contents at rest.
+- Without an out-of-band head (`--expect`) or Ed25519 public key (`--pub-key`), a chain only detects edits made without rebuilding the chain.
+- The chain covers trajectory events and session attribution; subtask rows, blobs, and file checkpoints are not individually chained.
+- The principal is declared by the environment, not authenticated by an identity provider.
+- Each session has an independent chain; deleting an entire session leaves no trace in other sessions.
 
-## In telemetry
+## In Telemetry
 
-The OTLP export adds to the session span:
+OTLP trace export (`uta trajectory <session> --format otlp` / `--otel-preset`)
+adds the session's ledger state to the root span:
 
-| Attribute | |
+| Attribute | Description |
 |---|---|
-| `uta.ledger.head` | Head hash of the session's chain. |
-| `uta.ledger.events` | Number of chained events. |
-| `uta.surface` | How the session was started. |
-| `uta.principal.source` | `env`, `git`, `os` or `withheld`. |
-| `uta.principal.id` | The principal, **only** when it was declared with `UTA_PRINCIPAL`. An address uta merely found in the git configuration stays on the machine. |
+| `uta.ledger.head` | Head SHA-256 hash of the session's chain |
+| `uta.ledger.events` | Number of chained events |
+| `uta.surface` | Per-session entry surface (`cli`, `shell`, `mcp`, `acp`, `web`, `ci`) |
+| `uta.principal.source` | `env`, `git`, `os`, or `withheld` |
+| `uta.principal.id` | Declared principal, **only** when set via `UTA_PRINCIPAL` |
+
+See [`docs/otel-export.md`](otel-export.md).

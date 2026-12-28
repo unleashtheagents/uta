@@ -500,6 +500,24 @@ export async function mount(root, ctx, initialParam = '') {
     const execCheck = el('input', { type: 'checkbox' });
     const resultBox = el('div', { class: 'mt-3' });
     const submitBtn = el('button', { type: 'button', class: 'btn btn-primary', text: 'Create Fork' });
+    const scopeBadge = el('span', { class: 'badge' });
+
+    const syncScopeBadge = () => {
+      const chosenVal = spans.length ? subtaskSel.value : subtaskId;
+      const chosenSpan = chosenVal ? spans.find((sp) => sp.id === chosenVal || sp.spec_id === chosenVal) : null;
+      if (chosenSpan) {
+        scopeBadge.className = 'badge badge-info';
+        scopeBadge.textContent = `through ${chosenSpan.spec_id || shortID(chosenSpan.id)}`;
+      } else if (chosenVal) {
+        scopeBadge.className = 'badge badge-info';
+        scopeBadge.textContent = `through ${shortID(chosenVal)}`;
+      } else {
+        scopeBadge.className = 'badge';
+        scopeBadge.textContent = 'all completed subtasks';
+      }
+    };
+    syncScopeBadge();
+    subtaskSel.addEventListener('change', syncScopeBadge);
 
     const syncButtons = () => {
       const isDry = dryRunCheck.checked;
@@ -669,9 +687,7 @@ export async function mount(root, ctx, initialParam = '') {
       body: el('div', null, [
         el('div', { class: 'mb-3 flex items-center gap-2 wrap' }, [
           badge(`parent ${shortID(selectedId)}`, 'accent'),
-          matchedInitial
-            ? badge(`up to ${matchedInitial.spec_id || shortID(matchedInitial.id)}`, 'info')
-            : (subtaskId ? badge(`up to ${shortID(subtaskId)}`, 'info') : badge('all completed subtasks', 'default')),
+          scopeBadge,
         ]),
         spans.length ? el('div', { class: 'field' }, [
           el('label', { class: 'field-label', text: 'Preserve Through Subtask' }),
