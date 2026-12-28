@@ -37,6 +37,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+
+	"github.com/unleashtheagents/uta/internal/paths"
 )
 
 // MainWorkdirEnv names the variable the engine sets for a subtask that runs
@@ -208,6 +210,10 @@ func (s *Sandbox) policy(rules *Rules, workdir string, env []string, commands bo
 	if commands {
 		base = append(os.Environ(), env...)
 	}
+	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
+	if runtimeDir == "" && runtime.GOOS == "linux" {
+		runtimeDir = fmt.Sprintf("/run/user/%d", os.Geteuid())
+	}
 	scope := Scope{
 		Workdir:    workdir,
 		Tmp:        tmp,
@@ -215,7 +221,7 @@ func (s *Sandbox) policy(rules *Rules, workdir string, env []string, commands bo
 		UTAHome:    s.opts.UTAHome,
 		StateDir:   s.opts.StateDir,
 		UserHome:   userHome,
-		RuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
+		RuntimeDir: runtimeDir,
 	}
 	var via *proxy
 	var right *grant
@@ -354,10 +360,47 @@ func (s *Sandbox) Provider(ctx context.Context, name, workdir string, env []stri
 			return nil, fmt.Errorf("sandbox: a sandbox is required, and %s", why)
 		}
 		c := asBefore()
+		// Even when no OS sandbox profile covers this provider, avoid leaking
+		// unrelated secrets into known built-in CLIs, and never leak keys
+		// loaded from ~/.uta/credentials.env into arbitrary uncovered CLIs.
+		if ownKeys := providerOwnEnvKeys(name); len(ownKeys) > 0 {
+			filteredRules := &Rules{
+				access: access{
+					EnvDrop: append([]string(nil), rules.EnvDrop...),
+					EnvKeep: append(append([]string(nil), rules.EnvKeep...), ownKeys...),
+				},
+			}
+			c.Env = filteredRules.environ(append(os.Environ(), env...), map[string]string{"workdir": workdir}, os.TempDir())
+		} else if loaded := paths.LoadedCredentialKeys(); len(loaded) > 0 {
+			var scrubbed []string
+			for _, kv := range os.Environ() {
+				k, _, _ := strings.Cut(kv, "=")
+				if loaded[k] {
+					continue
+				}
+				scrubbed = append(scrubbed, kv)
+			}
+			c.Env = append(scrubbed, env...)
+		}
 		c.uncovered = true
 		return c, nil
 	}
 	return s.confine(ctx, own, workdir, env, argv)
+}
+
+func providerOwnEnvKeys(name string) []string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "claude":
+		return []string{"ANTHROPIC_API_KEY", "ANTHROPIC_*", "CLAUDE_*"}
+	case "codex":
+		return []string{"OPENAI_API_KEY", "OPENAI_*", "CODEX_*"}
+	case "gemini":
+		return []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_*", "GOOGLE_CLOUD_*"}
+	case "agy":
+		return []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_*", "ANTIGRAVITY_*"}
+	default:
+		return nil
+	}
 }
 
 // confine returns argv as a command under rules, which are on.

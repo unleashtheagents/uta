@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -105,7 +106,8 @@ func NewStdioClient(ctx context.Context, command string, args []string, env map[
 		return nil, errors.New("mcp client: command is empty")
 	}
 	cmd := exec.CommandContext(ctx, command, args...)
-	cmd.Env = append(os.Environ(), envMapToSlice(env)...)
+	setProcGroup(cmd)
+	cmd.Env = append(filterAmbientSecrets(os.Environ()), envMapToSlice(env)...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("mcp client stdin pipe: %w", err)
@@ -414,11 +416,11 @@ func (c *Client) Close() error {
 			// may flush local state on SIGINT but get corrupted when
 			// killed mid-write. On Windows, Signal(os.Interrupt) is a
 			// no-op; the follow-up Kill still fires after the timeout.
-			_ = c.cmd.Process.Signal(os.Interrupt)
+			signalProcGroup(c.cmd, syscall.SIGINT)
 			select {
 			case <-done:
 			case <-time.After(1 * time.Second):
-				_ = c.cmd.Process.Kill()
+				killProcGroup(c.cmd)
 				<-done
 			}
 		}
@@ -443,4 +445,49 @@ func envMapToSlice(in map[string]string) []string {
 		out = append(out, k+"="+in[k])
 	}
 	return out
+}
+
+// filterAmbientSecrets removes secret-like ambient environment variables from
+// the inherited process environment before spawning an MCP subprocess. Any
+// secret an MCP server explicitly needs is still passed via its `env` map.
+func filterAmbientSecrets(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(name)
+		if isAmbientSecretEnv(upper) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func isAmbientSecretEnv(upper string) bool {
+	for _, exact := range []string{
+		"DATABASE_URL", "POSTGRES_URL", "REDIS_URL", "MONGODB_URI", "AMQP_URL",
+		"DOCKER_AUTH_CONFIG", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO",
+		"GIT_ASKPASS", "SSH_ASKPASS",
+	} {
+		if upper == exact {
+			return true
+		}
+	}
+	for _, sub := range []string{
+		"_API_KEY", "_ACCESS_KEY", "PRIVATE_KEY", "SECRET",
+		"PASSWORD", "PASSWD", "CREDENTIAL", "_WEBHOOK", "_DSN",
+	} {
+		if strings.Contains(upper, sub) {
+			return true
+		}
+	}
+	for _, suffix := range []string{"_KEY", "_TOKEN", "_TOKENS", "_PAT", "_PWD", "_AUTH"} {
+		if strings.HasSuffix(upper, suffix) {
+			return true
+		}
+	}
+	return false
 }

@@ -127,7 +127,21 @@ env:
     - "SSH_AGENT_PID"
     - "GPG_AGENT_INFO"
     - "DOCKER_HOST"
+    - "DOCKER_AUTH_CONFIG"
     - "KUBECONFIG"
+    - "DATABASE_URL"
+    - "POSTGRES_URL"
+    - "REDIS_URL"
+    - "MONGODB_URI"
+    - "AMQP_URL"
+    - "*_PAT"
+    - "*_WEBHOOK"
+    - "*_DSN"
+    - "*_AUTH"
+    - "GIT_ASKPASS"
+    - "SSH_ASKPASS"
+    - "LD_PRELOAD"
+    - "DYLD_INSERT_LIBRARIES"
   keep: []
   # Build tools keep caches outside the project. A sandboxed command cannot
   # write there, and should not: what it puts in a shared cache would be used

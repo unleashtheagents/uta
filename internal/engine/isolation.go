@@ -168,7 +168,6 @@ var orchestratorCarried = []string{
 	paths.ProjectStateName + "/skills",
 	paths.ProjectStateName + "/agents",
 	paths.ProjectStateName + "/hooks.json",
-	".mcp.json",
 }
 
 // isolation is one run's workspace manager and policy.

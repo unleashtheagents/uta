@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -192,7 +193,7 @@ func startProxy() (*proxy, error) {
 		return nil, fmt.Errorf("sandbox: the proxy for network: hosts cannot listen: %w", err)
 	}
 	p := &proxy{tcp: tcp, grants: map[string]*grant{}}
-	p.dial = (&net.Dialer{Timeout: 30 * time.Second}).DialContext
+	p.dial = safeHostDial
 	p.srv = &http.Server{Handler: http.HandlerFunc(p.serve), ReadHeaderTimeout: 30 * time.Second}
 	if needsBridge {
 		// The directory is the proxy's alone: a socket in a directory a
@@ -213,6 +214,51 @@ func startProxy() (*proxy, error) {
 	}
 	go p.srv.Serve(tcp)
 	return p, nil
+}
+
+// safeHostDial dials addr while preventing DNS-rebinding or malicious A/AAAA
+// records on allowlisted hostnames from pivoting through the host proxy into
+// host loopback, cloud metadata (169.254.169.254), or private RFC1918/ULA nets.
+// Literal IP targets explicitly listed in `hosts:` are still permitted.
+func safeHostDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	explicitIP := net.ParseIP(strings.Trim(host, "[]")) != nil
+	d := &net.Dialer{
+		Timeout: 30 * time.Second,
+		Control: func(_, resolvedAddr string, _ syscall.RawConn) error {
+			if explicitIP {
+				return nil
+			}
+			rHost, _, herr := net.SplitHostPort(resolvedAddr)
+			if herr != nil {
+				return herr
+			}
+			ip := net.ParseIP(strings.Trim(rHost, "[]"))
+			if ip == nil || isBlockedResolvedIP(ip) {
+				return fmt.Errorf("sandbox: proxy refused resolved private/loopback address %s for %s", rHost, host)
+			}
+			return nil
+		},
+	}
+	return d.DialContext(ctx, network, addr)
+}
+
+func isBlockedResolvedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	return ip.IsLoopback() ||
+		ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsPrivate()
 }
 
 func (p *proxy) close() {

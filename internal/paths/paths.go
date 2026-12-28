@@ -18,9 +18,30 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	credKeysMu sync.RWMutex
+	credKeys   = map[string]bool{}
+)
+
+// LoadedCredentialKeys returns a snapshot of env var names that were populated
+// into the process environment from credentials.env (not pre-existing in the
+// caller's shell). Sandbox helpers use this to keep stored credentials from
+// leaking into unrelated unconfined subprocesses.
+func LoadedCredentialKeys() map[string]bool {
+	credKeysMu.RLock()
+	defer credKeysMu.RUnlock()
+	out := make(map[string]bool, len(credKeys))
+	for k := range credKeys {
+		out[k] = true
+	}
+	return out
+}
 
 // ProjectStateName is the directory uta creates inside a project root.
 const ProjectStateName = ".uta"
@@ -30,7 +51,7 @@ const ProjectStateName = ".uta"
 // regardless of cwd — used for provider descriptors and fallback state.
 func Home() (string, error) {
 	if h := os.Getenv("UTA_HOME"); h != "" {
-		if err := os.MkdirAll(h, 0o755); err != nil {
+		if err := os.MkdirAll(h, 0o700); err != nil {
 			return "", err
 		}
 		return h, nil
@@ -43,7 +64,7 @@ func Home() (string, error) {
 		return "", errors.New("user home directory unknown")
 	}
 	p := filepath.Join(u, ".uta")
-	if err := os.MkdirAll(p, 0o755); err != nil {
+	if err := os.MkdirAll(p, 0o700); err != nil {
 		return "", err
 	}
 	return p, nil
@@ -67,7 +88,7 @@ func DB(stateDir string) string { return filepath.Join(stateDir, "uta.db") }
 // needed.
 func Blobs(stateDir string) (string, error) {
 	p := filepath.Join(stateDir, "blobs")
-	if err := os.MkdirAll(p, 0o755); err != nil {
+	if err := os.MkdirAll(p, 0o700); err != nil {
 		return "", err
 	}
 	return p, nil
@@ -78,7 +99,7 @@ func Blobs(stateDir string) (string, error) {
 // providers are user-wide.
 func ProvidersDir(globalHome string) (string, error) {
 	p := filepath.Join(globalHome, "providers")
-	if err := os.MkdirAll(p, 0o755); err != nil {
+	if err := os.MkdirAll(p, 0o700); err != nil {
 		return "", err
 	}
 	return p, nil
@@ -227,7 +248,13 @@ func LoadCredentialsFromFile(path string) error {
 		}
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
-		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			if unq, uerr := strconv.Unquote(v); uerr == nil {
+				v = unq
+			} else {
+				v = v[1 : len(v)-1]
+			}
+		} else if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
 			v = v[1 : len(v)-1]
 		}
 		if k == "" {
@@ -235,6 +262,9 @@ func LoadCredentialsFromFile(path string) error {
 		}
 		if _, exists := os.LookupEnv(k); !exists {
 			_ = os.Setenv(k, v)
+			credKeysMu.Lock()
+			credKeys[k] = true
+			credKeysMu.Unlock()
 		}
 	}
 	return scanner.Err()

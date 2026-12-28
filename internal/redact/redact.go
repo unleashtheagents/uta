@@ -33,8 +33,8 @@ type rule struct {
 // Order matters only for overlapping matches (earlier wins via the
 // sequential pass); keep the more specific shapes first.
 var rules = []rule{
-	// Private key blocks — PEM-armored. Multiline; match the whole block.
-	{"private-key", regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)},
+	// Private key blocks — PEM-armored and PGP. Multiline; match the whole block.
+	{"private-key", regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----`)},
 
 	// AWS access key id (AKIA/ASIA + 16 uppercase alnum) and secret pairs.
 	{"aws-key", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
@@ -42,6 +42,9 @@ var rules = []rule{
 	// GitHub tokens: classic (ghp_), fine-grained (github_pat_), app
 	// (ghs_/ghu_), OAuth (gho_), refresh (ghr_).
 	{"github-token", regexp.MustCompile(`\b(?:ghp|ghs|ghu|gho|ghr)_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b`)},
+
+	// GitLab personal/project access tokens.
+	{"gitlab-token", regexp.MustCompile(`\bglpat-[A-Za-z0-9\-_]{20,}\b`)},
 
 	// Google API key.
 	{"google-api-key", regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35}\b`)},
@@ -53,11 +56,26 @@ var rules = []rule{
 	// more specific label wins for Anthropic keys).
 	{"sk-key", regexp.MustCompile(`\bsk-[A-Za-z0-9\-_]{20,}\b`)},
 
+	// Nebius Token Factory API keys (v1.<base64url/payload>).
+	{"nebius-key", regexp.MustCompile(`\bv1\.[A-Za-z0-9\-_+/=.]{24,}\b`)},
+
+	// Tavily API keys.
+	{"tavily-key", regexp.MustCompile(`\btvly-[A-Za-z0-9\-_]{16,}\b`)},
+
+	// Groq, HuggingFace, npm, PyPI tokens.
+	{"groq-key", regexp.MustCompile(`\bgsk_[A-Za-z0-9]{20,}\b`)},
+	{"hf-token", regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}\b`)},
+	{"npm-token", regexp.MustCompile(`\bnpm_[A-Za-z0-9]{20,}\b`)},
+	{"pypi-token", regexp.MustCompile(`\bpypi-[A-Za-z0-9\-_]{20,}\b`)},
+
 	// Slack tokens (bot/user/app-level).
 	{"slack-token", regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9\-]{10,}\b`)},
 
 	// Stripe live/test secret keys.
 	{"stripe-key", regexp.MustCompile(`\b[sr]k_(?:live|test)_[A-Za-z0-9]{20,}\b`)},
+
+	// URL-embedded credentials (e.g. https://user:pass@host, postgres://..., proxy tokens).
+	{"url-credentials", regexp.MustCompile(`\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/@:]+:[^\s/@]+@`)},
 
 	// JWTs — three dot-separated base64url segments, header starts eyJ.
 	{"jwt", regexp.MustCompile(`\beyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\b`)},

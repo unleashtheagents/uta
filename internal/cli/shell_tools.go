@@ -14,6 +14,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/policy"
 	"github.com/unleashtheagents/uta/internal/provider/builtin"
+	"github.com/unleashtheagents/uta/internal/sandbox"
 )
 
 // fileRefRe finds @path tokens: "@main.go", "@src/", "@docs/plan.md,".
@@ -36,6 +37,10 @@ func expandFileRefs(goal, workdir string) (string, []string) {
 	if workdir == "" {
 		workdir, _ = os.Getwd()
 	}
+	rootAbs, _ := filepath.Abs(workdir)
+	if r, err := filepath.EvalSymlinks(rootAbs); err == nil {
+		rootAbs = r
+	}
 	var blocks, labels []string
 	seen := map[string]bool{}
 	out := fileRefRe.ReplaceAllStringFunc(goal, func(tok string) string {
@@ -46,11 +51,27 @@ func expandFileRefs(goal, workdir string) (string, []string) {
 		if p == "" || filepath.IsAbs(p) || strings.HasPrefix(p, "..") {
 			return tok
 		}
-		full := filepath.Join(workdir, p)
-		st, err := os.Stat(full)
+		full := filepath.Join(rootAbs, p)
+		resolved := full
+		if r, err := filepath.EvalSymlinks(full); err == nil {
+			resolved = r
+		} else {
+			resolved = filepath.Clean(full)
+		}
+		rel, rerr := filepath.Rel(rootAbs, resolved)
+		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return tok
+		}
+		if sb := sandbox.Current(); sb != nil {
+			if err := sb.CheckRead(rootAbs, nil, resolved); err != nil {
+				return tok
+			}
+		}
+		st, err := os.Stat(resolved)
 		if err != nil {
 			return tok
 		}
+		full = resolved
 		if !seen[p] {
 			seen[p] = true
 			if st.IsDir() {

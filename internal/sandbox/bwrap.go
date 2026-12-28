@@ -20,6 +20,8 @@ func bwrapArgs(p *Policy, lookup func(path string) (exists, dir, link bool)) (ar
 		"--new-session",
 		"--unshare-pid",
 		"--unshare-ipc",
+		"--unshare-uts",
+		"--cap-drop", "ALL",
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
@@ -41,7 +43,7 @@ func bwrapArgs(p *Policy, lookup func(path string) (exists, dir, link bool)) (ar
 				continue // already out of sight
 			}
 			if dir {
-				args = append(args, "--tmpfs", target)
+				args = append(args, "--size", "1048576", "--tmpfs", target)
 			} else {
 				args = append(args, "--ro-bind", "/dev/null", target)
 			}

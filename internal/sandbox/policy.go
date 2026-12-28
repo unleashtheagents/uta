@@ -128,13 +128,24 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 	add(kindWrite, "{tmp}", "{cache}")
 	always := ruleOrigin{source: Always, layer: alwaysLayer}
 	p.addRuleFrom(kindDenyWrite, filepath.Join(sc.Workdir, ".uta"), "{workdir}/.uta", always)
+	p.addRuleFrom(kindDenyWrite, filepath.Join(sc.Workdir, ".mcp.json"), "{workdir}/.mcp.json", always)
+	p.addRuleFrom(kindDenyWrite, filepath.Join(sc.Workdir, ".claude", "settings.json"), "{workdir}/.claude/settings.json", always)
+	p.addRuleFrom(kindDenyWrite, filepath.Join(sc.Workdir, ".claude", "settings.local.json"), "{workdir}/.claude/settings.local.json", always)
+	p.addRuleFrom(kindDenyWrite, filepath.Join(sc.Workdir, ".agents", "hooks.json"), "{workdir}/.agents/hooks.json", always)
 	if sc.StateDir != "" {
 		p.addRuleFrom(kindDenyWrite, absolute(sc.StateDir, sc.Workdir), "uta's database", always)
 	}
 	add(kindDenyRead, "{uta_home}")
 
+	// Escape expanded placeholder values so workdir/home names containing
+	// quotes or newlines cannot break or inject Seatbelt S-expressions.
+	sbVars := make(map[string]string, len(vars))
+	for k, v := range vars {
+		v = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", "", "\r", "").Replace(v)
+		sbVars[k] = v
+	}
 	for _, line := range r.Seatbelt {
-		if line, ok := expandPlaceholders(line, vars); ok {
+		if line, ok := expandPlaceholders(line, sbVars); ok {
 			p.Seatbelt = append(p.Seatbelt, line)
 		}
 	}

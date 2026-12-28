@@ -18,6 +18,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/unleashtheagents/uta/internal/sandbox"
 )
 
 // Kind identifies the customization category.
@@ -344,6 +346,11 @@ func ExpandFileMentions(prompt, workdir string) (expanded string, attached []str
 		candReal := resolveRealPath(candidate)
 		if !isWithinDir(candReal, rootReal) {
 			continue
+		}
+		if sb := sandbox.Current(); sb != nil {
+			if err := sb.CheckRead(rootReal, nil, candReal); err != nil {
+				continue
+			}
 		}
 		info, err := os.Stat(candReal)
 		if err != nil || info.IsDir() || !info.Mode().IsRegular() {

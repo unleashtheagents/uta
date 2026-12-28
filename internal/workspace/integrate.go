@@ -383,7 +383,8 @@ func (m *Manager) plan(ctx context.Context, ws *Workspace, entries []diffEntry) 
 		}
 	}
 
-	// Symlink targets are read now so apply cannot fail on them halfway.
+	// Symlink targets are read now so apply cannot fail on them halfway, and
+	// rejected if they escape the repository or point into protected state dirs.
 	for i := range steps {
 		if !steps[i].symlink {
 			continue
@@ -392,9 +393,60 @@ func (m *Manager) plan(ctx context.Context, ws *Workspace, entries []diffEntry) 
 		if rerr != nil {
 			return nil, nil, nil, rerr
 		}
+		if err := m.validateSymlinkTarget(steps[i].path, target); err != nil {
+			return nil, nil, nil, err
+		}
 		steps[i].target = target
 	}
 	return steps, conflicts, skipped, nil
+}
+
+// validateSymlinkTarget ensures a workspace-created symlink stays within m.top
+// and does not point into .git or .uta.
+func (m *Manager) validateSymlinkTarget(relPath, target string) error {
+	var resolved string
+	if filepath.IsAbs(target) {
+		resolved = filepath.Clean(target)
+	} else {
+		linkDir := filepath.Dir(m.mainPath(relPath))
+		resolved = filepath.Clean(filepath.Join(linkDir, target))
+	}
+	if !isWithin(resolved, m.top) {
+		return fmt.Errorf("workspace: refusing symlink %q targeting outside repository (%q)", relPath, target)
+	}
+	rel, err := filepath.Rel(m.top, resolved)
+	if err == nil {
+		slash := filepath.ToSlash(rel)
+		if slash == ".git" || strings.HasPrefix(slash, ".git/") || slash == ".uta" || strings.HasPrefix(slash, ".uta/") {
+			return fmt.Errorf("workspace: refusing symlink %q targeting protected path (%q)", relPath, target)
+		}
+	}
+	return nil
+}
+
+// hasSymlinkParent reports whether any existing ancestor directory between
+// top and target (exclusive of both) is a symbolic link.
+func hasSymlinkParent(top, target string) bool {
+	rel, err := filepath.Rel(top, target)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return true
+	}
+	parts := strings.Split(filepath.ToSlash(filepath.Dir(rel)), "/")
+	cur := top
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			break
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // hashMain returns, for each regular file in the main tree, the blob id git
@@ -501,6 +553,10 @@ func (m *Manager) apply(ws *Workspace, steps []step, opts IntegrateOptions) ([]C
 	var changes []Change
 	for _, st := range steps {
 		target := m.mainPath(st.path)
+		if hasSymlinkParent(m.top, target) {
+			rollback()
+			return nil, fmt.Errorf("workspace: refusing to write %q through symlinked parent directory", st.path)
+		}
 		var before []byte
 		if st.main.exists && !st.main.symlink {
 			data, err := os.ReadFile(target)
