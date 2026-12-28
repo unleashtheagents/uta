@@ -281,44 +281,175 @@ export async function copyText(text, label = 'Copied to clipboard') {
   return ok;
 }
 
-export function openDrawer({ eyebrow = 'INSPECTOR', title = 'Details', body = null }) {
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'area[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  'summary',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+const trapStack = [];
+let trapListenerBound = false;
+let drawerOnClose = null;
+let modalOnClose = null;
+
+function getFocusableElements(container) {
+  if (!container) return [];
+  const nodes = container.querySelectorAll(FOCUSABLE_SELECTOR);
+  const out = [];
+  for (const node of nodes) {
+    if (node.hasAttribute('hidden') || node.closest('[hidden]')) continue;
+    if (node.getAttribute('aria-hidden') === 'true') continue;
+    if (typeof node.getClientRects === 'function' && node.getClientRects().length === 0) continue;
+    out.push(node);
+  }
+  return out;
+}
+
+function handleFocusTrapKeydown(e) {
+  if (e.key !== 'Tab' || !trapStack.length) return;
+  const top = trapStack[trapStack.length - 1];
+  if (!top || !top.container || top.container.hidden || top.container.closest('[hidden]')) return;
+  const focusables = getFocusableElements(top.container);
+  if (!focusables.length) {
+    e.preventDefault();
+    if (!top.container.hasAttribute('tabindex')) top.container.setAttribute('tabindex', '-1');
+    try { top.container.focus({ preventScroll: true }); } catch { /* ignore */ }
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey) {
+    if (active === first || !top.container.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || !top.container.contains(active)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
+export function activateFocusTrap(container, { initialFocus = null } = {}) {
+  if (!container) return;
+  if (!trapListenerBound && typeof document !== 'undefined') {
+    document.addEventListener('keydown', handleFocusTrapKeydown, true);
+    trapListenerBound = true;
+  }
+  const existingIdx = trapStack.findIndex((entry) => entry.container === container);
+  let entry;
+  if (existingIdx !== -1) {
+    [entry] = trapStack.splice(existingIdx, 1);
+  } else {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const prevFocus = active && !container.contains(active) ? active : null;
+    entry = { container, prevFocus };
+  }
+  trapStack.push(entry);
+
+  const focusTarget = () => {
+    if (container.hidden || container.closest('[hidden]')) return;
+    if (initialFocus && container.contains(initialFocus) && !initialFocus.disabled) {
+      try { initialFocus.focus({ preventScroll: true }); } catch { /* ignore */ }
+      return;
+    }
+    const focusables = getFocusableElements(container);
+    if (focusables.length) {
+      try { focusables[0].focus({ preventScroll: true }); } catch { /* ignore */ }
+    } else {
+      if (!container.hasAttribute('tabindex')) container.setAttribute('tabindex', '-1');
+      try { container.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
+  };
+  focusTarget();
+}
+
+export function deactivateFocusTrap(container) {
+  if (!container) return;
+  const idx = trapStack.findIndex((entry) => entry.container === container);
+  if (idx === -1) return;
+  const [entry] = trapStack.splice(idx, 1);
+  const prev = entry?.prevFocus;
+  if (prev && prev.isConnected && !prev.closest?.('[hidden]') && typeof prev.focus === 'function') {
+    try {
+      prev.focus({ preventScroll: true });
+    } catch {
+      // ignore focus restore errors
+    }
+  }
+}
+
+export function openDrawer({ eyebrow = 'INSPECTOR', title = 'Details', body = null, onClose = null, initialFocus = null }) {
   const backdrop = document.getElementById('drawer-backdrop');
   const drawer = document.getElementById('drawer');
   const eyeEl = document.getElementById('drawer-eyebrow');
   const titleEl = document.getElementById('drawer-title');
   const bodyEl = document.getElementById('drawer-body');
   if (!drawer || !bodyEl) return;
+  const prevCb = drawerOnClose;
+  drawerOnClose = typeof onClose === 'function' ? onClose : null;
+  if (prevCb && !drawer.hidden) {
+    try { prevCb(); } catch { /* ignore */ }
+  }
   if (eyeEl) eyeEl.textContent = eyebrow;
   if (titleEl) titleEl.textContent = title;
   replace(bodyEl, body);
-  backdrop.hidden = false;
+  if (backdrop) backdrop.hidden = false;
   drawer.hidden = false;
+  activateFocusTrap(drawer, { initialFocus });
 }
 
 export function closeDrawer() {
   const backdrop = document.getElementById('drawer-backdrop');
   const drawer = document.getElementById('drawer');
+  const wasOpen = Boolean(drawer && !drawer.hidden);
   if (backdrop) backdrop.hidden = true;
   if (drawer) drawer.hidden = true;
+  const cb = drawerOnClose;
+  drawerOnClose = null;
+  if (wasOpen && cb) {
+    try { cb(); } catch { /* ignore */ }
+  }
+  if (drawer) deactivateFocusTrap(drawer);
 }
 
-export function openModal({ title = 'Dialog', body = null, footer = [] }) {
+export function openModal({ title = 'Dialog', body = null, footer = [], onClose = null, initialFocus = null }) {
   const backdrop = document.getElementById('modal-backdrop');
+  const modal = document.getElementById('modal') || backdrop;
   const titleEl = document.getElementById('modal-title');
   const bodyEl = document.getElementById('modal-body');
   const footEl = document.getElementById('modal-foot');
   if (!backdrop || !bodyEl) return;
+  const prevCb = modalOnClose;
+  modalOnClose = typeof onClose === 'function' ? onClose : null;
+  if (prevCb && !backdrop.hidden) {
+    try { prevCb(); } catch { /* ignore */ }
+  }
   if (titleEl) titleEl.textContent = title;
   replace(bodyEl, body);
   replace(footEl, ...(footer.length ? footer : [
     el('button', { type: 'button', class: 'btn', 'data-action': 'close-modal', text: 'Close' }),
   ]));
   backdrop.hidden = false;
+  activateFocusTrap(modal, { initialFocus });
 }
 
 export function closeModal() {
   const backdrop = document.getElementById('modal-backdrop');
+  const modal = document.getElementById('modal') || backdrop;
+  const wasOpen = Boolean(backdrop && !backdrop.hidden);
   if (backdrop) backdrop.hidden = true;
+  const cb = modalOnClose;
+  modalOnClose = null;
+  if (wasOpen && cb) {
+    try { cb(); } catch { /* ignore */ }
+  }
+  if (modal) deactivateFocusTrap(modal);
 }
 
 export function isOverlayOpen() {

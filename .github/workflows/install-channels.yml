@@ -76,11 +76,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: |
-          if docker pull ghcr.io/unleashtheagents/uta:${{ needs.latest.outputs.version }}; then
-            docker run --rm ghcr.io/unleashtheagents/uta:${{ needs.latest.outputs.version }} --version | grep -q "${{ needs.latest.outputs.version }}"
-          else
-            echo "::warning::no container image for ${{ needs.latest.outputs.tag }} yet (first published by release.yml from v0.17.0 on)"
+          image="ghcr.io/unleashtheagents/uta:${{ needs.latest.outputs.version }}"
+          if ! docker pull "$image"; then
+            echo "::error::failed to pull container image $image for ${{ needs.latest.outputs.tag }}"
+            exit 1
           fi
+          docker run --rm "$image" --version | grep -q "${{ needs.latest.outputs.version }}"
 
   live-nebius:
     needs: latest

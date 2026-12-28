@@ -535,9 +535,10 @@ func longestCommonPrefix(items []string) string {
 var shellSlashCommands = []string{
 	"/agents", "/cd", "/clear", "/compact", "/cost", "/diff", "/direct",
 	"/exit", "/fanout", "/help", "/image", "/mission", "/mode", "/model",
-	"/nebius", "/new", "/orchestrate", "/permissions", "/plan", "/providers",
-	"/quit", "/resume", "/rewind", "/rules", "/see", "/sessions", "/skills",
-	"/status", "/studio", "/tools", "/undo", "/use", "/worker",
+	"/nebius", "/new", "/orchestrate", "/permissions", "/perms", "/plan",
+	"/providers", "/quit", "/resume", "/rewind", "/rules", "/see",
+	"/sessions", "/skills", "/status", "/steer", "/studio", "/tools",
+	"/undo", "/use", "/worker",
 }
 
 // buildShellCompleter creates a LineCompleter for uta shell supporting:

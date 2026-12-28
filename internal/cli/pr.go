@@ -41,6 +41,7 @@ func newPRCmdWithRunner(ghRun ghpr.Runner) *cobra.Command {
 		guardFlags     verifyGuardFlags
 		draft          bool
 		dryRun         bool
+		yes            bool
 		watchCI        bool
 		watchReviews   bool
 		replyReviews   bool
@@ -75,6 +76,11 @@ Examples:
   uta pr watch --verify 'go test ./...'
   uta pr sync --isolate --verify 'go test ./...' --reply`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			effectivePreApprove := append([]string(nil), preApprove...)
+			if yes && len(effectivePreApprove) == 0 {
+				effectivePreApprove = []string{"*"}
+			}
+
 			if stackMode {
 				if strings.TrimSpace(workflowFile) == "" {
 					return errors.New("--stack requires a workflow file (-f <dag.yaml>)")
@@ -93,7 +99,7 @@ Examples:
 					verifyRetries:  verifyRetries,
 					draft:          draft,
 					dryRun:         dryRun,
-					preApprove:     preApprove,
+					preApprove:     effectivePreApprove,
 					workdir:        workdir,
 					subtaskTimeout: subtaskTimeout,
 					runTimeout:     runTimeout,
@@ -238,7 +244,7 @@ Examples:
 				WorkerName:      workerName,
 				SubtaskTimeout:  subtaskTimeout,
 				RunTimeout:      runTimeout,
-				PreApproveTools: append([]string(nil), preApprove...),
+				PreApproveTools: effectivePreApprove,
 				Workdir:         workdir,
 				WorkflowPath:    workflowFile,
 				PreSetSubtasks:  preSet,
@@ -254,6 +260,7 @@ Examples:
 				Cancel:          cancel,
 				Workdir:         workdir,
 				BudgetWallClock: runTimeout,
+				AutoApprove:     yes,
 				Surface:         principal.SurfaceCLI,
 				Stdin:           cmd.InOrStdin(),
 				ErrOut:          cmd.ErrOrStderr(),
@@ -415,6 +422,7 @@ Examples:
 	guardFlags.register(cmd)
 	cmd.Flags().BoolVar(&draft, "draft", false, "create Pull Request as draft")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "run mission and commit, but print proposed PR instead of calling gh")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "auto-approve interactive tool prompts (explicit deny rules, sentinel, and sandbox still enforce)")
 	cmd.Flags().BoolVar(&watchCI, "watch-ci", false, "after creating the Pull Request, watch CI checks and repair failures")
 	cmd.Flags().BoolVar(&watchReviews, "reviews", false, "with --watch-ci, also intake unresolved PR review threads into repair turns")
 	cmd.Flags().BoolVar(&replyReviews, "reply-reviews", false, "with --watch-ci --reviews, post replies to addressed review threads")

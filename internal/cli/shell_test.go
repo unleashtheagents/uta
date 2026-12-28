@@ -2,11 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -916,5 +918,260 @@ mission hi {
 	}
 	if err := sh.RunMissionFile(context.Background(), steerPath, false); err == nil || !strings.Contains(err.Error(), "permissions:") {
 		t.Fatalf("expected permissions error from RunMissionFile, got %v", err)
+	}
+}
+
+func TestUtaShell_PromptShowsWorkerAndNonDefaultMode(t *testing.T) {
+	cases := []struct {
+		name string
+		b    fakeShellBackend
+		want string
+	}{
+		{
+			name: "default_empty",
+			b:    fakeShellBackend{},
+			want: "uta> ",
+		},
+		{
+			name: "default_mode_name_stays_clean",
+			b:    fakeShellBackend{worker: "claude", mode: "default"},
+			want: "uta> ",
+		},
+		{
+			name: "non_default_mode_with_worker",
+			b:    fakeShellBackend{worker: "claude", mode: "audit"},
+			want: "uta [claude · audit]> ",
+		},
+		{
+			name: "non_default_mode_with_worker_and_session",
+			b:    fakeShellBackend{worker: "codex", mode: "dev", session: "1a2b3c4d"},
+			want: "uta [codex · dev · 1a2b3c4d]> ",
+		},
+		{
+			name: "non_default_mode_without_worker",
+			b:    fakeShellBackend{mode: "ops"},
+			want: "uta [ops]> ",
+		},
+		{
+			name: "direct_with_worker_and_mode",
+			b:    fakeShellBackend{worker: "gemini", mode: "research", direct: true},
+			want: "uta direct [gemini · research]> ",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shellPrompt(&tc.b); got != tc.want {
+				t.Errorf("shellPrompt() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUtaShell_PlanProviderAgnostic(t *testing.T) {
+	for _, worker := range []string{"claude", "codex", "gemini", "openai", "anthropic", "openrouter", "groq", "ollama"} {
+		t.Run(worker, func(t *testing.T) {
+			f := &fakeShellBackend{worker: worker, mode: "dev"}
+			out, errw, _ := dispatch(t, f, "/plan refactor auth middleware across internal/")
+			if errw != "" {
+				t.Fatalf("unexpected stderr: %q", errw)
+			}
+			if !strings.Contains(out, "worker:    "+worker) {
+				t.Errorf("plan output missing worker %q:\n%s", worker, out)
+			}
+			if !strings.Contains(out, "mode:      dev") {
+				t.Errorf("plan output missing active mode:\n%s", out)
+			}
+			if !strings.Contains(out, "isolation: auto-worktree") {
+				t.Errorf("plan output missing auto-worktree isolation:\n%s", out)
+			}
+			low := strings.ToLower(out)
+			if strings.Contains(low, "nebius") || strings.Contains(low, "nemotron") || strings.Contains(low, "nvidia/") {
+				t.Errorf("/plan for %s leaked Nebius-only copy:\n%s", worker, out)
+			}
+		})
+	}
+
+	t.Run("nebius_keeps_tier_routing", func(t *testing.T) {
+		f := &fakeShellBackend{worker: "nebius"}
+		out, errw, _ := dispatch(t, f, "/plan audit all packages for concurrency bugs")
+		if errw != "" {
+			t.Fatalf("unexpected stderr: %q", errw)
+		}
+		if !strings.Contains(out, "nebius") || !strings.Contains(out, "planner:") || !strings.Contains(out, "sentinel:") {
+			t.Errorf("nebius /plan should retain tier breakdown:\n%s", out)
+		}
+	})
+
+	t.Run("direct_mode_reflected", func(t *testing.T) {
+		f := &fakeShellBackend{worker: "claude", direct: true}
+		out, errw, _ := dispatch(t, f, "/plan refactor everything")
+		if errw != "" {
+			t.Fatalf("unexpected stderr: %q", errw)
+		}
+		if !strings.Contains(out, "direct turn (/direct on)") {
+			t.Errorf("expected direct turn indicator in /plan output:\n%s", out)
+		}
+	})
+}
+
+func TestUtaShell_CostProviderAgnostic(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "shell_cost.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Non-Nebius CLI + API mixed session (Claude + OpenAI + local Ollama).
+	const mixedID = "cost1111-2222-3333-4444-555555555555"
+	if err := st.CreateSession(store.Session{
+		ID: mixedID, Goal: "add tests and benchmark", Worker: "claude", Status: "completed", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// Claude subtask usage stored in subtasks.meta_json.
+	if err := st.CreateSubtask(store.Subtask{
+		ID: "sub-claude", SessionID: mixedID, Ord: 1, Title: "write tests", Worker: "claude", Status: "completed",
+		MetaJSON: `{"tokens_in":12000,"tokens_out":3000,"usd_cents":15,"exact_usd":0.152}`,
+	}); err != nil {
+		t.Fatalf("CreateSubtask claude: %v", err)
+	}
+	// OpenAI subtask with per-call subtask_stdout usage event AND meta_json (must NOT double-count!).
+	if err := st.CreateSubtask(store.Subtask{
+		ID: "sub-openai", SessionID: mixedID, Ord: 2, Title: "review", Worker: "openai", Status: "completed",
+		MetaJSON: `{"tokens_in":4000,"tokens_out":1000,"usd_cents":2,"exact_usd":0.02}`,
+	}); err != nil {
+		t.Fatalf("CreateSubtask openai: %v", err)
+	}
+	openaiUsage, _ := json.Marshal(map[string]any{
+		"type": "usage", "provider": "openai", "model": "gpt-4o", "role": "worker",
+		"tokens_in": 4000, "tokens_out": 1000, "usd": 0.02,
+	})
+	if err := st.InsertEvent(mixedID, "sub-openai", 1, time.Now(), "subtask_stdout", openaiUsage); err != nil {
+		t.Fatalf("InsertEvent openai: %v", err)
+	}
+	ollamaUsage, _ := json.Marshal(map[string]any{
+		"type": "usage", "provider": "ollama", "model": "llama3.3", "role": "planner",
+		"tokens_in": 800, "tokens_out": 200, "usd": 0,
+	})
+	if err := st.InsertEvent(mixedID, "", 2, time.Now(), "subtask_stdout", ollamaUsage); err != nil {
+		t.Fatalf("InsertEvent ollama: %v", err)
+	}
+
+	sh := &utaShell{app: &App{Store: st}, worker: "claude", lastSession: mixedID, models: map[string]string{}}
+	var out strings.Builder
+	if err := sh.Cost(&out); err != nil {
+		t.Fatalf("Cost(mixed): %v", err)
+	}
+	got := out.String()
+	for _, want := range []string{"claude", "openai", "gpt-4o", "ollama", "llama3.3", "21000 tokens", "$0.1720"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("mixed /cost output missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(strings.ToLower(got), "nebius") || strings.Contains(strings.ToLower(got), "nemotron") {
+		t.Errorf("non-Nebius /cost output leaked Nebius copy:\n%s", got)
+	}
+
+	// 2. Empty usage session must report provider-agnostic message (never "made no Nebius calls").
+	const emptyID = "cost2222-2222-3333-4444-555555555555"
+	if err := st.CreateSession(store.Session{
+		ID: emptyID, Goal: "quick question", Worker: "gemini", Status: "completed", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("CreateSession empty: %v", err)
+	}
+	sh.lastSession = emptyID
+	out.Reset()
+	if err := sh.Cost(&out); err != nil {
+		t.Fatalf("Cost(empty): %v", err)
+	}
+	if strings.Contains(strings.ToLower(out.String()), "nebius") {
+		t.Errorf("empty /cost output leaked Nebius message: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "no token or cost usage recorded") || !strings.Contains(out.String(), "gemini") {
+		t.Errorf("empty /cost output unexpected: %q", out.String())
+	}
+}
+
+func TestAudit_PreApproveSliceAndYesFlag(t *testing.T) {
+	cmd := newAuditCmd()
+	if err := cmd.ParseFlags([]string{"--pre-approve", "Read,Bash,Edit", "-y"}); err != nil {
+		t.Fatalf("ParseFlags: %v", err)
+	}
+	got, err := cmd.Flags().GetStringSlice("pre-approve")
+	if err != nil {
+		t.Fatalf("GetStringSlice(pre-approve): %v", err)
+	}
+	want := []string{"Read", "Bash", "Edit"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("audit --pre-approve = %v, want %v", got, want)
+	}
+	yes, err := cmd.Flags().GetBool("yes")
+	if err != nil || !yes {
+		t.Errorf("audit -y/--yes = (%v, %v), want (true, nil)", yes, err)
+	}
+}
+
+func TestImprove_SkipVerifyAliasPreApproveSliceAndYesFlag(t *testing.T) {
+	cmd := newImproveCmd()
+	if err := cmd.ParseFlags([]string{"--skip-verify", "--pre-approve", "Read,Bash", "-y"}); err != nil {
+		t.Fatalf("ParseFlags: %v", err)
+	}
+	got, err := cmd.Flags().GetStringSlice("pre-approve")
+	if err != nil {
+		t.Fatalf("GetStringSlice(pre-approve): %v", err)
+	}
+	if !reflect.DeepEqual(got, []string{"Read", "Bash"}) {
+		t.Errorf("improve --pre-approve = %v, want [Read Bash]", got)
+	}
+	skipVerify, err := cmd.Flags().GetBool("skip-verify")
+	if err != nil || !skipVerify {
+		t.Errorf("improve --skip-verify = (%v, %v), want (true, nil)", skipVerify, err)
+	}
+	yes, err := cmd.Flags().GetBool("yes")
+	if err != nil || !yes {
+		t.Errorf("improve -y/--yes = (%v, %v), want (true, nil)", yes, err)
+	}
+
+	// Backward-compatible --dry-run alias remains registered and explains --skip-verify.
+	dryFlag := cmd.Flags().Lookup("dry-run")
+	if dryFlag == nil {
+		t.Fatal("improve --dry-run alias missing")
+	}
+	if !strings.Contains(dryFlag.Usage, "skip-verify") && !strings.Contains(strings.ToLower(dryFlag.Usage), "verify") {
+		t.Errorf("improve --dry-run usage should explain it skips verify, got %q", dryFlag.Usage)
+	}
+
+	// --skip-verify bypasses the --verify requirement (fails on unknown worker instead).
+	setupImproveHome(t)
+	_, _, err = runImprove(t, "--skip-verify", "--worker", "no-such-worker")
+	if err == nil || !strings.Contains(err.Error(), "no-such-worker") {
+		t.Errorf("expected --skip-verify to bypass --verify check and reach worker check, got %v", err)
+	}
+}
+
+func TestPR_YesFlagAndPreApproveSlice(t *testing.T) {
+	cmd := newPRCmd()
+	if err := cmd.ParseFlags([]string{"-y", "--pre-approve", "Read,Bash"}); err != nil {
+		t.Fatalf("ParseFlags: %v", err)
+	}
+	yes, err := cmd.Flags().GetBool("yes")
+	if err != nil || !yes {
+		t.Errorf("pr -y/--yes = (%v, %v), want (true, nil)", yes, err)
+	}
+	got, err := cmd.Flags().GetStringSlice("pre-approve")
+	if err != nil || !reflect.DeepEqual(got, []string{"Read", "Bash"}) {
+		t.Errorf("pr --pre-approve = (%v, %v), want ([Read Bash], nil)", got, err)
+	}
+}
+
+func TestMission_RunYesFlag(t *testing.T) {
+	cmd := newMissionRunCmd()
+	if err := cmd.ParseFlags([]string{"-y"}); err != nil {
+		t.Fatalf("ParseFlags: %v", err)
+	}
+	yes, err := cmd.Flags().GetBool("yes")
+	if err != nil || !yes {
+		t.Errorf("mission run -y/--yes = (%v, %v), want (true, nil)", yes, err)
 	}
 }

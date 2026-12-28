@@ -54,6 +54,7 @@ func newAuditCmd() *cobra.Command {
 		runTimeout    time.Duration
 		budgetTime    time.Duration
 		preApprove    []string
+		yes           bool
 		printJSONL    bool
 		outputJSON    string
 		outputSARIF   string
@@ -134,6 +135,11 @@ your own workflow YAML and using 'uta run -f' instead.`,
 				)
 			}
 
+			effectivePreApprove := append([]string(nil), preApprove...)
+			if yes && len(effectivePreApprove) == 0 {
+				effectivePreApprove = []string{"*"}
+			}
+
 			req, err := audit.BuildReflectorRequest(audit.Options{
 				TargetPath:      absPath,
 				ProjectRoot:     app.ProjectRoot,
@@ -155,7 +161,7 @@ your own workflow YAML and using 'uta run -f' instead.`,
 				ToolTimeout:     toolTimeout,
 				ReviseTimeout:   reviseTimeout,
 				RunTimeout:      runTimeout,
-				PreApproveTools: preApprove,
+				PreApproveTools: effectivePreApprove,
 				Env:             extraEnv,
 				WorkflowPath:    fileFlag,
 			})
@@ -213,6 +219,7 @@ your own workflow YAML and using 'uta run -f' instead.`,
 				BudgetWallClock: budgetTime,
 				Mode:            mode,
 				ModePreloaded:   true,
+				AutoApprove:     yes,
 				Surface:         principal.SurfaceCLI,
 			}, forAuditRequest(&req))
 			if err != nil {
@@ -321,7 +328,8 @@ your own workflow YAML and using 'uta run -f' instead.`,
 	cmd.Flags().DurationVar(&toolTimeout, "tool-timeout", 10*time.Minute, "per-tool timeout (slither/mythril/forge can be slow on large repos)")
 	cmd.Flags().DurationVar(&reviseTimeout, "revise-timeout", 15*time.Minute, "per-revise timeout")
 	cmd.Flags().DurationVar(&runTimeout, "timeout", 2*time.Hour, "overall audit timeout")
-	cmd.Flags().StringArrayVar(&preApprove, "pre-approve", nil, "tools the worker may use without prompting (provider-specific). Repeat the flag.")
+	cmd.Flags().StringSliceVar(&preApprove, "pre-approve", nil, "comma-separated tools the worker may use without prompting (provider-specific; may also be repeated)")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "auto-approve interactive tool prompts (explicit deny rules, sentinel, and sandbox still enforce)")
 	cmd.Flags().BoolVar(&printJSONL, "print-jsonl", false, "stream every trajectory event to stdout as JSONL")
 	cmd.Flags().StringVar(&outputJSON, "output-json", "", "write the final FindingsReport JSON to this path ('-' for stdout)")
 	cmd.Flags().StringVar(&outputSARIF, "output-sarif", "", "also write a SARIF 2.1.0 report to this path ('-' for stdout)")

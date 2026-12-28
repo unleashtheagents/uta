@@ -694,3 +694,71 @@ a.status-chip:hover {
     display: none;
   }
 }
+
+@media (max-width: 640px) {
+  .topbar {
+    padding: 0 var(--s-2);
+    gap: var(--s-1);
+  }
+
+  .topbar-left,
+  .topbar-right {
+    gap: 4px;
+  }
+
+  .topbar-sep,
+  .topbar-project,
+  #shortcuts-trigger {
+    display: none;
+  }
+
+  .chip-hitl .chip-label,
+  .chip-conn #conn-label {
+    display: none;
+  }
+
+  .status-chip {
+    padding: 0 7px;
+    gap: 4px;
+  }
+
+  .kbd-trigger {
+    padding: 0 6px;
+    gap: 0;
+  }
+
+  .workspace {
+    padding: var(--s-3);
+  }
+
+  .view-head {
+    gap: var(--s-2);
+    padding-bottom: var(--s-3);
+    margin-bottom: var(--s-4);
+  }
+
+  .view-title {
+    font-size: 20px;
+  }
+
+  .palette-backdrop {
+    padding: 6vh var(--s-2) var(--s-2);
+  }
+
+  .palette-foot {
+    gap: var(--s-2);
+    flex-wrap: wrap;
+  }
+
+  .toast-region {
+    left: var(--s-3);
+    right: var(--s-3);
+    bottom: var(--s-3);
+  }
+
+  .toast {
+    min-width: 0;
+    max-width: none;
+    width: 100%;
+  }
+}

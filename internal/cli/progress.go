@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mattn/go-isatty"
 
@@ -57,8 +58,10 @@ type Renderer struct {
 	streaming bool
 	// width is the terminal column count (0 when not a terminal). Gutter
 	// prose and diffs are wrapped to it so no renderer-owned line ever
-	// soft-wraps in the terminal.
-	width int
+	// soft-wraps in the terminal. widthFn optionally overrides terminal size
+	// lookup (used in unit tests to simulate terminal resizes).
+	width   int
+	widthFn func() int
 	// streamCol tracks the current column on the open gutter line.
 	streamCol int
 	// TTY spinner / live lane heartbeat state (active only when isTTY is true).
@@ -223,6 +226,20 @@ func (r *Renderer) heartbeatTickAt(now time.Time) {
 	r.heartbeatTickLocked(now)
 }
 
+func (r *Renderer) refreshWidthLocked() {
+	if r.widthFn != nil {
+		if cols := r.widthFn(); cols > 0 {
+			r.width = cols
+		}
+		return
+	}
+	if r.isTTY {
+		if cols := termWidth(r.w); cols > 0 {
+			r.width = cols
+		}
+	}
+}
+
 func (r *Renderer) heartbeatTickLocked(now time.Time) {
 	if !r.isTTY || r.phase == "" || r.streaming {
 		return
@@ -230,6 +247,7 @@ func (r *Renderer) heartbeatTickLocked(now time.Time) {
 	if r.heartbeatInterval > 0 && !r.lastEventAt.IsZero() && now.Sub(r.lastEventAt) < r.heartbeatInterval/2 {
 		return
 	}
+	r.refreshWidthLocked()
 	frame := ttySpinnerFrames[r.spinIdx%len(ttySpinnerFrames)]
 	r.spinIdx++
 
@@ -352,6 +370,7 @@ func (r *Renderer) endStreamLocked() {
 // hold r.mu.
 func (r *Renderer) interjectLocked(line string) {
 	r.clearSpinnerLocked()
+	r.refreshWidthLocked()
 	if r.width > 12 {
 		line = truncateRunes(line, r.width-8)
 	}
@@ -374,6 +393,7 @@ func (r *Renderer) interjectLocked(line string) {
 // hold r.mu and ensure a phase is active.
 func (r *Renderer) streamTextLocked(text string) {
 	r.clearSpinnerLocked()
+	r.refreshWidthLocked()
 	const gutter = 4 // "  │ "
 	// Prefer breaking at a space once past softLimit; never let the line
 	// reach the terminal edge (hardLimit), even mid-word.
@@ -381,6 +401,8 @@ func (r *Renderer) streamTextLocked(text string) {
 	hardLimit := r.width - gutter - 2
 	if r.width <= 0 {
 		softLimit, hardLimit = 1<<30, 1<<30
+	} else if hardLimit < 8 {
+		hardLimit = 8
 	}
 	if softLimit < 20 {
 		softLimit = hardLimit - 1
@@ -967,12 +989,70 @@ func toolArgSummary(arguments string) string {
 	return ""
 }
 
+// truncateRunes truncates s to at most n visible runes, appending "…".
+// ANSI CSI escape sequences (such as "\x1b[31m" and "\x1b[0m") are preserved
+// intact and do not count toward visible width; if truncation occurs while an
+// ANSI style sequence is open, "\x1b[0m" is appended so color never bleeds
+// into the user's terminal.
 func truncateRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
+	if n <= 0 {
+		if s == "" {
+			return ""
+		}
+		return "…"
+	}
+	if !strings.ContainsRune(s, '\x1b') {
+		r := []rune(s)
+		if len(r) <= n {
+			return s
+		}
+		return string(r[:n]) + "…"
+	}
+
+	var out strings.Builder
+	out.Grow(len(s) + len(ansiReset))
+	visible := 0
+	ansiOpen := false
+	truncated := false
+
+	for i := 0; i < len(s); {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+				j++
+			}
+			if j < len(s) {
+				j++
+			}
+			seq := s[i:j]
+			if visible < n {
+				out.WriteString(seq)
+				if seq == ansiReset || seq == "\x1b[m" {
+					ansiOpen = false
+				} else if strings.HasSuffix(seq, "m") {
+					ansiOpen = true
+				}
+			}
+			i = j
+			continue
+		}
+		ru, size := utf8.DecodeRuneInString(s[i:])
+		if visible >= n {
+			truncated = true
+			break
+		}
+		out.WriteRune(ru)
+		visible++
+		i += size
+	}
+	if !truncated {
 		return s
 	}
-	return string(r[:n]) + "…"
+	out.WriteString("…")
+	if ansiOpen {
+		out.WriteString(ansiReset)
+	}
+	return out.String()
 }
 
 // toolCallLocked prints "  ⚙ run_command go test ./..." on its own line.
@@ -993,6 +1073,7 @@ func (r *Renderer) toolCallLocked(tool, arg string) {
 // rewrite does not flood the terminal.
 func (r *Renderer) diffLocked(diff string) {
 	r.clearSpinnerLocked()
+	r.refreshWidthLocked()
 	if r.streaming {
 		r.streaming = false
 		fmt.Fprintln(r.w)
@@ -1002,6 +1083,8 @@ func (r *Renderer) diffLocked(diff string) {
 	maxCol := r.width - 8 // never reach the last column: exact-width rows leave terminals in pending-wrap
 	if r.width <= 0 {
 		maxCol = 1 << 30
+	} else if maxCol < 8 {
+		maxCol = 8
 	}
 	for i, ln := range lines {
 		if rs := []rune(ln); len(rs) > maxCol {

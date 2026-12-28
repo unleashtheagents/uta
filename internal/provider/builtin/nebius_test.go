@@ -243,7 +243,10 @@ func TestNebius_RetriesOn429ThenSucceeds(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
 		if hits <= 2 {
-			w.Header().Set("Retry-After", "0")
+			// nebiusRetryDelay parses Retry-After as "<v>s" and requires secs > 0
+			// ("0" falls back to exponential 500ms+1s sleep); use 0.001s (1ms) so
+			// the real retry loop executes without a 1.5s wall-clock stall.
+			w.Header().Set("Retry-After", "0.001")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = w.Write([]byte(`{"error":{"message":"slow down"}}`))
 			return
@@ -288,6 +291,9 @@ func TestNebius_RetriesOn429ThenSucceeds(t *testing.T) {
 	}
 	if d := nebiusRetryDelay(0, "2"); d != 2*time.Second {
 		t.Errorf("Retry-After honoured: %v", d)
+	}
+	if d := nebiusRetryDelay(0, ""); d != 500*time.Millisecond {
+		t.Errorf("initial backoff: %v", d)
 	}
 	if d := nebiusRetryDelay(10, ""); d != 8*time.Second {
 		t.Errorf("backoff cap: %v", d)

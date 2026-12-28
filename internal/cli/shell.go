@@ -167,6 +167,7 @@ inspect providers. Lines starting with '!' run locally in the workdir.`,
 				models:         map[string]string{},
 				preApprove:     preApprove,
 				direct:         direct,
+				availableCount: len(available),
 				maxParallel:    maxParallel,
 				maxSubtasks:    maxSubtasks,
 				subtaskTimeout: subtaskTimeout,
@@ -260,8 +261,19 @@ func shellPrompt(b shellBackend) string {
 	if b.Direct() {
 		name = "uta direct"
 	}
-	if s := b.SessionShort(); s != "" {
-		return fmt.Sprintf("%s [%s]> ", name, s)
+	var parts []string
+	mode := strings.TrimSpace(b.ModeName())
+	if mode != "" && mode != profile.DefaultProfileName {
+		if worker := strings.TrimSpace(b.Worker()); worker != "" {
+			parts = append(parts, worker)
+		}
+		parts = append(parts, mode)
+	}
+	if s := strings.TrimSpace(b.SessionShort()); s != "" {
+		parts = append(parts, s)
+	}
+	if len(parts) > 0 {
+		return fmt.Sprintf("%s [%s]> ", name, strings.Join(parts, " · "))
 	}
 	return name + "> "
 }
@@ -568,9 +580,7 @@ func handleShellCommand(ctx context.Context, line string, b shellBackend, out, e
 			return
 		}
 		goal := strings.Join(args, " ")
-		dec := builtin.RouteNebiusGoal(goal)
-		fmt.Fprintf(out, "plan (%s):\n  planner:  %s\n  worker:   %s\n  sentinel: %s\n  reason:   %s\n",
-			dec.Tier, dec.PlannerModel, dec.WorkerModel, dec.SentinelModel, dec.Reason)
+		renderShellPlanPreview(out, b, goal)
 	case "nebius":
 		if len(args) == 0 || args[0] == "status" || args[0] == "models" {
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
@@ -629,11 +639,10 @@ conversation
                       answer rides along with your next goal
   /diff               what the last run changed, as a colored diff
   /rewind             put every file the last run touched back (uta undo)
-  /cost               per-tier cost report for the last run (uta nebius cost)
-  /permissions        effective tool rules (uta permissions status)
+  /cost               token & cost report for the last run across all providers
+  /permissions        effective tool rules (uta permissions status; /perms)
   /direct [on|off]    direct mode: talk to one worker with tools, no planner;
-                      the conversation continues and Nano compacts it when it
-                      grows (what claude/agy feel like, on Nemotron)
+                      the conversation continues across turns (single-worker chat)
   /fanout <goal>      plan + parallel workers + synthesis for one goal, even
                       in direct mode
   /new  /clear        start a fresh conversation
@@ -693,9 +702,10 @@ type utaShell struct {
 
 	// direct skips planner and synthesis: one worker, tools, continuing
 	// conversation.
-	direct      bool
-	planStudio  bool
-	forceFanout bool
+	direct         bool
+	planStudio     bool
+	forceFanout    bool
+	availableCount int
 	// pendingContext is text (/image analyses) prepended to the next goal.
 	pendingContext []string
 	// lastSession is the most recent completed turn, for /diff /rewind /cost.
@@ -899,6 +909,61 @@ func (s *utaShell) LocalExec(ctx context.Context, cmdline string) error {
 	c.Stdout = s.out
 	c.Stderr = s.errw
 	return c.Run()
+}
+
+type availableCountBackend interface {
+	AvailableProviderCount() int
+}
+
+func (s *utaShell) AvailableProviderCount() int { return s.availableCount }
+
+func renderShellPlanPreview(out io.Writer, b shellBackend, goal string) {
+	rawWorker := strings.TrimSpace(b.Worker())
+	worker := rawWorker
+	if worker == "" {
+		worker = "(auto)"
+	}
+	model := strings.TrimSpace(b.Model())
+	if model == "" {
+		model = "provider default"
+	}
+	modeName := strings.TrimSpace(b.ModeName())
+	if modeName == "" {
+		modeName = profile.DefaultProfileName
+	}
+	availCount := 1
+	if ac, ok := b.(availableCountBackend); ok && ac.AvailableProviderCount() > 0 {
+		availCount = ac.AvailableProviderCount()
+	}
+
+	intent := ClassifyGoalIntent(goal, availCount)
+	route := "director dag"
+	reason := intent.Reason
+	switch {
+	case b.Direct():
+		route = "direct turn (/direct on)"
+		reason = "direct mode is enabled — single worker turn with tools, no planner"
+	case intent.Direct && shouldAutoDirect(goal):
+		route = "direct turn (auto)"
+	}
+	isolation := "in-place"
+	if !b.Direct() && intent.AutoIsolate {
+		isolation = "auto-worktree"
+	}
+
+	if rawWorker == "nebius" || (rawWorker == "" && b.HasAgent("nebius")) {
+		dec := builtin.RouteNebiusGoal(goal)
+		fmt.Fprintf(out, "plan (%s · nebius %s):\n  planner:   %s\n  worker:    %s\n  sentinel:  %s\n  mode:      %s\n  isolation: %s\n  reason:    %s\n",
+			route, dec.Tier, dec.PlannerModel, dec.WorkerModel, dec.SentinelModel, modeName, isolation, dec.Reason)
+		return
+	}
+
+	fmt.Fprintf(out, "plan (%s):\n  worker:    %s (%s)\n  mode:      %s\n  isolation: %s\n",
+		route, worker, model, modeName, isolation)
+	if !b.Direct() && !intent.Direct && intent.Heterogeneous {
+		fmt.Fprintf(out, "  routing:   heterogeneous (%d providers available)\n", availCount)
+	}
+	fmt.Fprintf(out, "  reason:    %s\n", reason)
 }
 
 func (s *utaShell) Direct() bool      { return s.direct }

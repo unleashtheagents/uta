@@ -257,3 +257,50 @@ func TestEditLineFull_TabCompletionSlashAgentAndFile(t *testing.T) {
 		t.Fatalf("@dir completion: line=%q err=%v", line, err)
 	}
 }
+
+func TestLineEdit_TabCompletionSteerAndPerms(t *testing.T) {
+	comp := buildShellCompleter(
+		func() string { return t.TempDir() },
+		func() []string { return []string{"claude", "codex"} },
+		func() []string { return []string{"dev", "audit"} },
+	)
+
+	// /ste<Tab> -> "/steer "
+	var out strings.Builder
+	line, err := editLineFull(strings.NewReader("/ste\t\r"), &out, "uta> ", nil, 0, comp)
+	if err != nil || line != "/steer " {
+		t.Fatalf("/steer completion: line=%q err=%v", line, err)
+	}
+
+	// /perms<Tab> -> "/perms "
+	out.Reset()
+	line, err = editLineFull(strings.NewReader("/perms\t\r"), &out, "uta> ", nil, 0, comp)
+	if err != nil || line != "/perms " {
+		t.Fatalf("/perms completion: line=%q err=%v", line, err)
+	}
+
+	// /permi<Tab> -> "/permissions "
+	out.Reset()
+	line, err = editLineFull(strings.NewReader("/permi\t\r"), &out, "uta> ", nil, 0, comp)
+	if err != nil || line != "/permissions " {
+		t.Fatalf("/permissions completion: line=%q err=%v", line, err)
+	}
+
+	// /perm<Tab> is ambiguous between /permissions and /perms: lists both candidates.
+	out.Reset()
+	line, err = editLineFull(strings.NewReader("/perm\t\r"), &out, "uta> ", nil, 0, comp)
+	if err != nil || line != "/perm" {
+		t.Fatalf("/perm ambiguous completion: line=%q err=%v", line, err)
+	}
+	if !strings.Contains(out.String(), "/permissions") || !strings.Contains(out.String(), "/perms") {
+		t.Errorf("expected both /permissions and /perms listed, got %q", out.String())
+	}
+
+	// Verify shellSlashCommands is sorted and deduplicated.
+	for i := 1; i < len(shellSlashCommands); i++ {
+		if shellSlashCommands[i-1] >= shellSlashCommands[i] {
+			t.Errorf("shellSlashCommands not strictly sorted at index %d: %q >= %q",
+				i, shellSlashCommands[i-1], shellSlashCommands[i])
+		}
+	}
+}

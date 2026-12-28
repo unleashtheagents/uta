@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # uta installer -- downloads the latest release for your OS+arch from GitHub,
 # verifies its sha256, and drops the binary in /usr/local/bin (or
 # $HOME/.local/bin if /usr/local/bin isn't writable).
@@ -87,16 +87,24 @@ fi
 [ "$GOT" = "$EXPECTED" ] || err "checksum mismatch for $ASSET (got $GOT, expected $EXPECTED)"
 
 tar -xzf "$TMP/$ASSET" -C "$TMP"
-install -m 0755 "$TMP/uta" "$INSTALL_DIR/uta"
+if command -v install >/dev/null 2>&1; then
+  install -m 0755 "$TMP/uta" "$INSTALL_DIR/uta"
+else
+  cp "$TMP/uta" "$INSTALL_DIR/uta"
+  chmod 0755 "$INSTALL_DIR/uta"
+fi
 
 note ""
 note "installed uta ${TAG} to ${INSTALL_DIR}/uta"
-if ! echo ":$PATH:" | grep -q ":$INSTALL_DIR:"; then
-  note ""
-  note "warning: $INSTALL_DIR is not on your PATH."
-  note "add this to your shell profile:"
-  note "  export PATH=\"$INSTALL_DIR:\$PATH\""
-fi
+case ":$PATH:" in
+  *":$INSTALL_DIR:"*) ;;
+  *)
+    note ""
+    note "warning: $INSTALL_DIR is not on your PATH."
+    note "add this to your shell profile:"
+    note "  export PATH=\"$INSTALL_DIR:\$PATH\""
+    ;;
+esac
 
 # PATH-shadowing check: if `uta` already resolves to a DIFFERENT
 # executable (a conda/pip entry point from an old prototype, a stale
@@ -110,7 +118,7 @@ if [ -n "$RESOLVED" ] && [ "$RESOLVED" != "$INSTALL_DIR/uta" ]; then
   note "    $RESOLVED"
   note "  which shadows the binary just installed at:"
   note "    $INSTALL_DIR/uta"
-  if head -c 100 "$RESOLVED" 2>/dev/null | grep -q "python"; then
+  if dd if="$RESOLVED" bs=100 count=1 2>/dev/null | tr -cd '[:alnum:]_/. -' | grep -q "python"; then
     note "  The shadowing file is a Python entry point (likely an old 'uta'"
     note "  package installed with pip/conda). Remove it with:"
     note "    pip uninstall uta        # or: rm \"$RESOLVED\""
@@ -122,4 +130,8 @@ if [ -n "$RESOLVED" ] && [ "$RESOLVED" != "$INSTALL_DIR/uta" ]; then
 fi
 
 note ""
-note "next: uta doctor"
+note "try it now:"
+note "  uta demo                      # instant offline walkthrough, no API key needed"
+note "  uta serve --web --demo --open # interactive 10-view web cockpit"
+note "  uta doctor                    # check installed CLIs & API keys"
+note "  uta run -g \"...\"              # run against your own repo"

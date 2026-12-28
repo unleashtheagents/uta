@@ -1,7 +1,7 @@
 // Main bootstrap, hash router, global state store, SSE wiring, and event delegation.
 
-import { api, LiveStream } from './api.js';
-import { el, svgEl, replace, loadingState, emptyState, fmtUSD, closeDrawer, closeModal, toast, shortID } from './ui.js';
+import { api, LiveStream, onTokenChange } from './api.js';
+import { el, svgEl, replace, loadingState, emptyState, badge, fmtUSD, closeDrawer, closeModal, toast, shortID } from './ui.js';
 import { PaletteAndKeys } from './palette.js';
 
 import * as overviewView from './views/overview.js';
@@ -51,10 +51,93 @@ const state = {
   activeRuns: [],
   connStatus: 'connecting',
   connLabel: 'CONNECTING',
+  backendError: '',
 };
 
 let activeView = null;
 let renderSeq = 0;
+let lastErrToast = { msg: '', at: 0 };
+let activeRunsFailed = false;
+
+function formatFetchError(err) {
+  const raw = String(err?.message || '').trim();
+  if (!raw) return 'Request failed';
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+      return parsed.error.trim();
+    }
+  } catch {
+    // non-JSON error text
+  }
+  return raw;
+}
+
+function syncBackendErrorBanner() {
+  const workspace = document.getElementById('workspace');
+  if (!workspace) return;
+  const existing = document.getElementById('backend-error-banner');
+  if (!state.backendError) {
+    if (existing) existing.remove();
+    return;
+  }
+  const banner = el('div', {
+    id: 'backend-error-banner',
+    class: 'backend-err-banner',
+    role: 'alert',
+  }, [
+    el('div', { class: 'backend-err-main' }, [
+      badge('backend notice', 'warn'),
+      el('span', { class: 'text-xs', text: state.backendError }),
+    ]),
+    el('div', { class: 'flex items-center gap-2' }, [
+      el('button', {
+        type: 'button',
+        class: 'btn btn-sm',
+        text: 'Retry',
+        onClick: () => {
+          ctx.refreshBase();
+        },
+      }),
+      el('button', {
+        type: 'button',
+        class: 'icon-btn',
+        'aria-label': 'Dismiss backend notice',
+        text: '✕',
+        onClick: () => {
+          state.backendError = '';
+          syncBackendErrorBanner();
+        },
+      }),
+    ]),
+  ]);
+  if (existing) {
+    existing.replaceWith(banner);
+  } else {
+    workspace.prepend(banner);
+  }
+}
+
+function clearBackendError() {
+  if (!state.backendError) return;
+  state.backendError = '';
+  syncBackendErrorBanner();
+}
+
+function reportBackendError(contextLabel, err, { showInline = true, tone = 'warn' } = {}) {
+  if (err?.name === 'AbortError') return;
+  const detail = formatFetchError(err);
+  const fullMsg = contextLabel ? `${contextLabel}: ${detail}` : detail;
+  const now = Date.now();
+  if (lastErrToast.msg !== fullMsg || now - lastErrToast.at > 15000) {
+    lastErrToast = { msg: fullMsg, at: now };
+    toast(fullMsg, tone, 4200);
+  }
+  if (showInline) {
+    state.backendError = fullMsg;
+    syncBackendErrorBanner();
+  }
+}
 
 function notificationsSupported() {
   return typeof window !== 'undefined' && 'Notification' in window && typeof window.Notification === 'function';
@@ -306,9 +389,12 @@ function navigate(path) {
 }
 
 function updateChrome() {
-  // Active nav highlight
+  // Active nav highlight + ARIA current page
   document.querySelectorAll('.rail-item').forEach((node) => {
-    node.classList.toggle('is-active', node.dataset.route === state.route);
+    const isActive = node.dataset.route === state.route;
+    node.classList.toggle('is-active', isActive);
+    if (isActive) node.setAttribute('aria-current', 'page');
+    else node.removeAttribute('aria-current');
   });
 
   // Topbar project & active thread
@@ -390,25 +476,38 @@ const ctx = {
   updateChrome,
   openNewRun: (initialTab = 'goal') => openNewRunModal(ctx, { initialTab }),
   refreshActiveRuns: async () => {
-    const res = await api.runsActive().catch(() => null);
-    if (res && Array.isArray(res.runs)) {
-      const prevKey = (state.activeRuns || []).map((r) => r.session_id).sort().join(',');
-      const nextKey = res.runs.map((r) => r.session_id).sort().join(',');
-      state.activeRuns = res.runs;
-      updateChrome();
-      if (prevKey !== nextKey && activeView && typeof activeView.onActiveRuns === 'function') {
-        activeView.onActiveRuns(state.activeRuns);
+    try {
+      const res = await api.runsActive();
+      activeRunsFailed = false;
+      if (res && Array.isArray(res.runs)) {
+        const prevKey = (state.activeRuns || []).map((r) => r.session_id).sort().join(',');
+        const nextKey = res.runs.map((r) => r.session_id).sort().join(',');
+        state.activeRuns = res.runs;
+        updateChrome();
+        if (prevKey !== nextKey && activeView && typeof activeView.onActiveRuns === 'function') {
+          activeView.onActiveRuns(state.activeRuns);
+        }
+      }
+    } catch (err) {
+      if (!activeRunsFailed && err?.status !== 401) {
+        activeRunsFailed = true;
+        reportBackendError('Active runs poll failed', err, { showInline: false, tone: 'warn' });
       }
     }
     return state.activeRuns;
   },
   refreshBase: async () => {
+    const errors = [];
+    const capture = (label, promise) => promise.catch((err) => {
+      errors.push({ label, err });
+      return null;
+    });
     const [dash, sessions, providers, pending, activeRes] = await Promise.all([
-      api.dash().catch(() => null),
-      api.sessions().catch(() => null),
-      api.providers().catch(() => null),
-      api.hitlPending().catch(() => null),
-      api.runsActive().catch(() => null),
+      capture('dash', api.dash()),
+      capture('sessions', api.sessions()),
+      capture('providers', api.providers()),
+      capture('approvals', api.hitlPending()),
+      capture('runs', api.runsActive()),
     ]);
     if (dash) state.dash = dash;
     if (Array.isArray(sessions)) {
@@ -420,9 +519,23 @@ const ctx = {
       state.hitlPending = pending;
       processHitlNotifications(pending, { allowNotify: notifSeededHitl });
     }
-    if (activeRes && Array.isArray(activeRes.runs)) state.activeRuns = activeRes.runs;
+    if (activeRes && Array.isArray(activeRes.runs)) {
+      state.activeRuns = activeRes.runs;
+      activeRunsFailed = false;
+    }
     if (dash?.summary?.sessions_total !== undefined) {
       state.sessionsTotal = dash.summary.sessions_total;
+    }
+    if (errors.length === 0) {
+      clearBackendError();
+    } else {
+      const allFailed = errors.length === 5;
+      const labels = errors.map((e) => e.label).join(', ');
+      const contextLabel = allFailed ? 'Backend unreachable' : `Partial sync error (${labels})`;
+      reportBackendError(contextLabel, errors[0].err, {
+        showInline: true,
+        tone: allFailed ? 'err' : 'warn',
+      });
     }
     updateChrome();
   },
@@ -460,9 +573,11 @@ async function renderRoute() {
       return;
     }
     activeView = handle || null;
+    syncBackendErrorBanner();
   } catch (err) {
     if (seq !== renderSeq) return;
     replace(workspace, emptyState(`Could not load ${route}`, err?.message || 'Unexpected error communicating with uta backend.'));
+    syncBackendErrorBanner();
   }
 }
 
@@ -496,7 +611,9 @@ function handleSSE(eventName, payload) {
           updateChrome();
           if (activeView?.onEvent) activeView.onEvent('hitl_updated', { pending: list, pending_count: list.length });
         }
-      }).catch(() => {});
+      }).catch((err) => {
+        reportBackendError('HITL sync failed', err, { showInline: false, tone: 'warn' });
+      });
     }
     updateChrome();
   }
@@ -566,11 +683,22 @@ async function init() {
     onStatus: (status, label) => {
       state.connStatus = status;
       state.connLabel = label;
+      if (status === 'live') clearBackendError();
       updateChrome();
     },
     onEvent: handleSSE,
+    onError: (err) => {
+      reportBackendError('Live stream poll failed', err, { showInline: true, tone: 'err' });
+    },
   });
   stream.start();
+
+  // Immediately clear stale auth notices once a Bearer token is saved (LiveStream reconnects SSE itself).
+  onTokenChange((token) => {
+    if (token) {
+      clearBackendError();
+    }
+  });
 
   // Lightweight polling for active in-server runs so Cancel Run stays fresh
   setInterval(() => {

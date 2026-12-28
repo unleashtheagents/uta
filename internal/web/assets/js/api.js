@@ -3,7 +3,14 @@
 import { el, openModal, closeModal, toast } from './ui.js';
 
 const TOKEN_KEY = 'uta.web.token';
-let authPromptOpen = false;
+let authPromptPromise = null;
+const tokenListeners = new Set();
+
+export function onTokenChange(listener) {
+  if (typeof listener !== 'function') return () => {};
+  tokenListeners.add(listener);
+  return () => tokenListeners.delete(listener);
+}
 
 export function getToken() {
   try {
@@ -14,11 +21,19 @@ export function getToken() {
 }
 
 export function setToken(token) {
+  const cleaned = token ? String(token).trim() : '';
   try {
-    if (token) localStorage.setItem(TOKEN_KEY, token.trim());
+    if (cleaned) localStorage.setItem(TOKEN_KEY, cleaned);
     else localStorage.removeItem(TOKEN_KEY);
   } catch {
     // ignore storage errors
+  }
+  for (const listener of [...tokenListeners]) {
+    try {
+      listener(cleaned);
+    } catch {
+      // isolate listener failures
+    }
   }
 }
 
@@ -30,19 +45,24 @@ function authHeaders(extra = {}) {
 }
 
 function promptForToken() {
-  if (authPromptOpen) return Promise.resolve(false);
-  authPromptOpen = true;
-  return new Promise((resolve) => {
+  if (authPromptPromise) return authPromptPromise;
+  authPromptPromise = new Promise((resolve) => {
+    let settled = false;
     const input = el('input', {
       type: 'password',
       class: 'input',
       placeholder: 'Paste UTA_WEB_TOKEN bearer token…',
       autocomplete: 'off',
     });
-    const finish = (saved) => {
-      authPromptOpen = false;
-      closeModal();
+    const settle = (saved) => {
+      if (settled) return;
+      settled = true;
+      authPromptPromise = null;
       resolve(saved);
+    };
+    const finish = (saved) => {
+      settle(saved);
+      closeModal();
     };
     const save = () => {
       const val = input.value.trim();
@@ -55,6 +75,8 @@ function promptForToken() {
     });
     openModal({
       title: 'Authentication Required',
+      initialFocus: input,
+      onClose: () => settle(false),
       body: el('div', null, [
         el('p', { class: 'text-sm muted mb-3', text: 'This uta web server requires a Bearer token (UTA_WEB_TOKEN). It is stored only in this browser’s localStorage.' }),
         el('div', { class: 'field' }, [
@@ -67,23 +89,30 @@ function promptForToken() {
         el('button', { type: 'button', class: 'btn btn-primary', text: 'Save & Retry', onClick: save }),
       ],
     });
-    setTimeout(() => input.focus(), 30);
   });
+  return authPromptPromise;
 }
 
 async function request(path, options = {}, retried = false) {
   const method = options.method || 'GET';
   const headers = authHeaders(options.headers || {});
   const fetchOpts = { method, headers, credentials: 'same-origin' };
+  if (options.signal) {
+    fetchOpts.signal = options.signal;
+  }
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
     fetchOpts.body = JSON.stringify(options.body);
   }
   const resp = await fetch(path, fetchOpts);
   if (resp.status === 401 && !retried) {
-    const saved = await promptForToken();
-    if (saved) return request(path, options, true);
-    throw new Error('Unauthorized (401) — Bearer token required');
+    if (!options.noAuthPrompt) {
+      const saved = await promptForToken();
+      if (saved) return request(path, options, true);
+    }
+    const err = new Error('Unauthorized (401) — Bearer token required');
+    err.status = 401;
+    throw err;
   }
   if (!resp.ok) {
     const text = (await resp.text().catch(() => '')).trim();
@@ -144,8 +173,10 @@ export const api = {
   missionCheck: (payload) => request('/api/missions/check', { method: 'POST', body: payload }),
   worktrees: () => request('/api/worktrees'),
   worktreeDiff: (id) => request(`/api/worktrees/${encodeURIComponent(id)}/diff`),
+  worktreeReview: (id, payload) => request(`/api/worktrees/${encodeURIComponent(id)}/review`, { method: 'POST', body: payload }),
   worktreeIntegrate: (id) => request(`/api/worktrees/${encodeURIComponent(id)}/integrate`, { method: 'POST', body: {} }),
   worktreeDiscard: (id, payload = {}) => request(`/api/worktrees/${encodeURIComponent(id)}/discard`, { method: 'POST', body: payload }),
+  search: (q, limit = 20, options = {}) => request(`/api/search${qs({ q, limit })}`, options),
   sessionCheckpoints: (id) => request(`/api/sessions/${encodeURIComponent(id)}/checkpoints`),
   prs: () => request('/api/prs'),
   prDetail: (num) => request(`/api/prs/${encodeURIComponent(num)}`),
@@ -163,9 +194,10 @@ export const api = {
 // Stream manager: prefers SSE with Last-Event-ID + exponential backoff; falls back to 3s polling.
 // Uses fetch streaming when Bearer token is configured (EventSource cannot send Authorization headers).
 export class LiveStream {
-  constructor({ onStatus, onEvent }) {
+  constructor({ onStatus, onEvent, onError = null }) {
     this.onStatus = onStatus;
     this.onEvent = onEvent;
+    this.onError = onError;
     this.lastEventId = '';
     this.retryMs = 1000;
     this.maxRetryMs = 15000;
@@ -175,15 +207,37 @@ export class LiveStream {
     this.pollTimer = null;
     this.reconnectTimer = null;
     this.failures = 0;
+    this._unsubToken = null;
   }
 
   start() {
     this.stopped = false;
+    if (!this._unsubToken) {
+      this._unsubToken = onTokenChange((token) => {
+        if (!this.stopped && token) {
+          this.reconnect();
+        }
+      });
+    }
+    this._connect();
+  }
+
+  reconnect() {
+    if (this.stopped) return;
+    this._clearTimers();
+    this._closeCurrent();
+    this.failures = 0;
+    this.retryMs = 1000;
+    this.onStatus('poll', 'RECONNECTING');
     this._connect();
   }
 
   stop() {
     this.stopped = true;
+    if (this._unsubToken) {
+      this._unsubToken();
+      this._unsubToken = null;
+    }
     this._clearTimers();
     this._closeCurrent();
   }
@@ -226,12 +280,12 @@ export class LiveStream {
     try {
       const es = new EventSource(url);
       this.es = es;
-      es.onopen = () => {
+      es.addEventListener('open', () => {
         this.failures = 0;
         this.retryMs = 1000;
         this._stopPolling();
         this.onStatus('live', 'LIVE · SSE');
-      };
+      });
       for (const evtName of ['snapshot', 'trajectory', 'sessions_updated', 'hitl_updated']) {
         es.addEventListener(evtName, (ev) => {
           if (ev.lastEventId) this.lastEventId = ev.lastEventId;
@@ -244,11 +298,11 @@ export class LiveStream {
           if (parsed !== null) this.onEvent(evtName, parsed);
         });
       }
-      es.onerror = () => {
+      es.addEventListener('error', () => {
         es.close();
         this.es = null;
         this._scheduleReconnect();
-      };
+      });
     } catch {
       this._scheduleReconnect();
     }
@@ -328,25 +382,39 @@ export class LiveStream {
     if (this.pollTimer || this.stopped) return;
     this.onStatus('poll', 'POLL · 3s');
     const tick = async () => {
-      try {
-        const [sessions, pending] = await Promise.all([
-          api.sessions().catch(() => null),
-          api.hitlPending().catch(() => null),
-        ]);
-        if (Array.isArray(sessions)) {
-          this.onEvent('sessions_updated', {
-            sessions,
-            sessions_count: sessions.length,
-          });
+      let firstErr = null;
+      const [sessions, pending] = await Promise.all([
+        request('/api/sessions', { noAuthPrompt: true }).catch((err) => {
+          if (!firstErr) firstErr = err;
+          return null;
+        }),
+        request('/api/hitl/pending', { noAuthPrompt: true }).catch((err) => {
+          if (!firstErr) firstErr = err;
+          return null;
+        }),
+      ]);
+      if (this.stopped) return;
+      if (sessions === null && pending === null) {
+        this.onStatus('error', firstErr?.status === 401 ? 'AUTH · 401' : 'OFFLINE');
+        if (firstErr && typeof this.onError === 'function') {
+          this.onError(firstErr);
         }
-        if (Array.isArray(pending)) {
-          this.onEvent('hitl_updated', {
-            pending,
-            pending_count: pending.length,
-          });
-        }
-      } catch {
-        this.onStatus('error', 'OFFLINE');
+        return;
+      }
+      if (!this.es && !this.abort) {
+        this.onStatus('poll', 'POLL · 3s');
+      }
+      if (Array.isArray(sessions)) {
+        this.onEvent('sessions_updated', {
+          sessions,
+          sessions_count: sessions.length,
+        });
+      }
+      if (Array.isArray(pending)) {
+        this.onEvent('hitl_updated', {
+          pending,
+          pending_count: pending.length,
+        });
       }
     };
     tick();

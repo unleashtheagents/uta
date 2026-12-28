@@ -51,20 +51,27 @@ that is installed but does not work is reported as not working.
 
 - **Write** the working directory, a private temporary directory (`$TMPDIR`)
   and uta's sandbox cache. Everything else is read-only, `/tmp` included.
-- **Not write** `.uta/` in the working directory, `.git/hooks` and
-  `.git/config`. These are the files uta and git read later to decide what
-  to run outside the sandbox: permission rules with their hooks, these
-  sandbox rules, the verify guard's rules, git hooks. The rest of `.git` is
-  writable, so a worker can commit.
+- **Not write** `.uta/` in the working directory, `.git/hooks`,
+  `.git/config`, `.git/config.worktree`, and submodule `hooks`/`config`
+  under `.git/modules/*/`. These are the files uta and git read later to
+  decide what to run outside the sandbox: permission rules with their hooks,
+  these sandbox rules, the verify guard's rules, git hooks and git config.
+  The rest of `.git` is writable, so a worker can commit.
 - **Read** everything except the files that hold credentials (`~/.ssh`,
   `~/.aws`, `~/.config/gh`, `~/.npmrc`, browser profiles, the login files of
   other agents, …) and uta's own home with its API keys.
 - **Reach** this machine over the network and nothing else. That is what a
   test suite that starts a server on `127.0.0.1` needs. The rules can
   [name hosts](#dependencies-and-the-network) a command may reach as well.
-- **See** the environment without variables named like secrets (`*_KEY`,
-  `*_TOKEN`, `*SECRET*`, `*PASSWORD*`, `SSH_AUTH_SOCK`, …). The keys uta
-  itself runs with do not reach a command.
+- **See** the environment without variables named like secrets (matched
+  case-insensitively by default in `internal/sandbox/default.yaml`):
+  `*_KEY`, `*_API_KEY*`, `*_ACCESS_KEY*`, `*PRIVATE_KEY*`, `*SECRET*`,
+  `*_TOKEN`, `*_TOKENS`, `*_TOKEN_*`, `*PASSWORD*`, `*PASSWD*`, `*_PWD`,
+  `*CREDENTIAL*`, `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `GPG_AGENT_INFO`,
+  `DOCKER_HOST`, `KUBECONFIG`, `DATABASE_URL`, `POSTGRES_URL`, `REDIS_URL`,
+  `MONGODB_URI`, `*_DSN`, `*_AUTH`, `AUTHORIZATION`, `BEARER*`,
+  `UTA_WEB_TOKEN`, `UTA_MCP_TOKEN`, and `UTA_HITL_WEBHOOK_SECRET`. The keys
+  and control-plane secrets uta itself runs with do not reach a command.
 
 It also has no terminal (it cannot type into the one you started uta from),
 cannot signal or inspect processes outside the sandbox, and on macOS cannot
@@ -281,7 +288,10 @@ directory entries; the list then says that there may be more.
 ## Rules
 
 Rules are layered: uta's built-in rules, then `~/.uta/sandbox.yaml`, then
-`<workdir>/.uta/sandbox.yaml`. Each file adds to the ones before it.
+an optional explicit `--sandbox-config` file, then `<workdir>/.uta/sandbox.yaml`.
+Each trusted layer adds to the ones before it; unless the repository is
+explicitly trusted, `<workdir>/.uta/sandbox.yaml` is clamped so it can only
+monotonically tighten the active policy (see [Who is trusted](#who-is-trusted)).
 `uta sandbox init` writes a commented starter file.
 
 ```yaml
@@ -320,11 +330,13 @@ So `deny_read: [secrets]` with `read: [secrets/public]` hides `secrets/` and
 shows `secrets/public/`.
 
 When two rules name the same path, the file that is read later decides: the
-built-in rules are read first, then `~/.uta/sandbox.yaml`, then the
-project's file. That is how `read: ["~/.config/gh"]` in your file gives back
-a path the built-in rules hide, and how a project can take back what your
-file gave. Within one file a deny decides. `uta sandbox why <path>` shows
-which rule decided and where it is written.
+built-in rules are read first, then `~/.uta/sandbox.yaml` (and any explicit
+`--sandbox-config`), then the project's file — except that an untrusted
+project file can never override a trusted layer's origin or weaken it (see
+[Who is trusted](#who-is-trusted)). That is how `read: ["~/.config/gh"]` in
+your user file gives back a path the built-in rules hide, and how a project
+can still narrow what your file gave. Within one file a deny decides.
+`uta sandbox why <path>` shows which rule decided and where it is written.
 
 **Modes.** `auto` confines commands where the system can and says once where
 it cannot. `require` refuses to run a command that cannot be confined; use
@@ -332,11 +344,13 @@ it for unattended runs. `off` runs everything as before the sandbox existed.
 For one invocation: `uta --sandbox off run …`, or `UTA_SANDBOX=require`.
 The flag decides over the variable, the variable over the rules files.
 
-**`extends: none`** in a rules file drops everything that came before it,
-including the built-in lists of credential files and secret variable names.
-Three things are not in any rules file and always hold while the sandbox is
-on: `.uta/` in the working directory and uta's database are not writable,
-uta's home is not readable, and `$TMPDIR` and the sandbox cache are writable.
+**`extends: none`** in a trusted rules file drops everything that came before
+it, including the built-in lists of credential files and secret variable
+names (in an untrusted `<workdir>/.uta/sandbox.yaml`, `extends: none` is
+ignored with a warning). Three things are not in any rules file and always
+hold while the sandbox is on: `.uta/` in the working directory and uta's
+database are not writable, uta's home is not readable, and `$TMPDIR` and
+the sandbox cache are writable.
 
 Everything specific to a tool or an operating system is data in the
 built-in rules file (`internal/sandbox/default.yaml`), not code: which files
@@ -393,6 +407,24 @@ the proxy sees its name and passes the rest on unread.
 - **Each list has a key.** The address a command gets carries a key for its
   list of hosts, so a command with a shorter list cannot use the proxy with
   a longer one.
+- **SSRF & DNS-rebinding defense (`net.Dialer.Control`).** Before `connect(2)`,
+  the proxy (`internal/sandbox/hosts.go`) validates the resolved destination
+  IP inside `net.Dialer.Control` (`safeDialContext`) for both `CONNECT`
+  tunnels and plain HTTP forwarding. Any host whose DNS resolves to a
+  blocked address — loopback (`127.0.0.0/8`, `::1`), link-local and cloud
+  metadata (`169.254.0.0/16`, `fe80::/10`), private RFC 1918 / IPv6 ULA
+  (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`),
+  unspecified (`0.0.0.0/8`, `::`), CGNAT (`100.64.0.0/10`), IPv4 reserved
+  (`240.0.0.0/4`), IPv6 NAT64 (`64:ff9b::/96`), multicast, or IPv4-mapped
+  IPv6 equivalents — is rejected with `403 Forbidden` (`ErrBlockedAddress`),
+  even if the hostname itself is on `hosts:`.
+- **Tunnel concurrency and lifetime caps.** The proxy caps concurrent
+  `CONNECT` tunnels at **64** (`defaultMaxTunnels = 64`; excess tunnels
+  receive `429 Too Many Requests`) and enforces a **5-minute idle timeout**
+  and **30-minute hard maximum duration** per tunnel so stuck or runaway
+  connections cannot exhaust file descriptors. Plain HTTP forwarding strips
+  hop-by-hop headers, ignores ambient proxy env vars, disables keep-alives,
+  and applies a 30-second response header timeout.
 - **On Linux** the sandbox has a network of its own and cannot reach a proxy
   on the machine. uta starts the command through a bridge, which is uta
   itself started again inside the sandbox; nothing has to be installed.
@@ -402,11 +434,82 @@ Docker socket, an SSH agent): they lead to services that run unconfined.
 
 ## Who is trusted
 
-The model is not. The repository's `.uta/` directory is: uta already runs
-the hooks in `.uta/permissions.yaml`, so a rules file there may also widen
-the sandbox. What the sandbox guarantees is that a *model* cannot change
-those files, by command or by file tool. Rules are read once per run; a
-change during a run has no effect on it.
+Neither the model nor an untrusted repository is trusted by default.
+Cloning or opening a third-party repository with files in `.uta/` or
+`.mcp.json` cannot silently widen the sandbox, run shell hooks, or spawn
+local MCP server processes.
+
+### Workspace trust store (`~/.uta/trusted_repos.json`) & `UTA_TRUST_REPO`
+
+Repository trust is fail-closed (`internal/sandbox/trust.go`):
+
+- **Persistent trust store:** `~/.uta/trusted_repos.json` (or
+  `$UTA_HOME/trusted_repos.json`, written atomically with `0600`
+  permissions). Canonical symlink-resolved repository paths are matched
+  against `{"version": 1, "repos": [{"path": "/abs/path/to/repo", "trusted_at": "..."}]}`
+  (plain JSON arrays `["/abs/path"]` and boolean maps `{"/abs/path": true}`
+  are also accepted when edited by hand). A missing, unreadable, or
+  malformed file fails closed as untrusted.
+- **Per-invocation environment override (`UTA_TRUST_REPO`):**
+  - `UTA_TRUST_REPO=1` (`true`, `yes`, `on`) explicitly trusts the current
+    repository for that invocation.
+  - `UTA_TRUST_REPO=0` (`false`, `no`, `off`) explicitly marks the
+    repository untrusted for that invocation, **overriding**
+    `~/.uta/trusted_repos.json`.
+
+### Monotonic tightening for untrusted `.uta/sandbox.yaml`
+
+Built-in rules, `~/.uta/sandbox.yaml`, and an explicit `--sandbox-config`
+file are trusted layers. Unless the repository is explicitly trusted,
+`<workdir>/.uta/sandbox.yaml` is clamped to **monotonic tightening**
+(`internal/sandbox/config.go`):
+
+- **Allowed (tightening):** stricter `mode` (e.g. `require` over `auto`),
+  `checks: true`, narrower `network` (e.g. `none` over `local`, or `hosts`
+  over `full`), `deny_write`, `deny_read`, `env.drop`, additional
+  `secret_files` patterns, and `write`/`read` entries syntactically scoped
+  within `{workdir}` (without overriding any trusted layer's origin).
+- **Ignored with a warning (weakening):** `extends: none`, weakening `mode`
+  (e.g. `off` or `auto` over `require`), `checks: false`, widening
+  `network`, adding `hosts:` (unless narrowing `network: full` to
+  `network: hosts`), `write:` or `read:` entries pointing outside
+  `{workdir}` (absolute paths, `~/`, `..` traversal, or external
+  placeholders), `env.keep`, `env.set`, `seatbelt:` rules, new
+  `providers.<name>` sections, `providers.<name>.confine: false`,
+  `providers.<name>.systems`, and `secret_files` `!` negations.
+
+When any weakening directive is ignored, uta logs a one-time warning naming
+the ignored directives and explaining how to opt in via `UTA_TRUST_REPO=1`
+or `~/.uta/trusted_repos.json`.
+
+### Trust guards for repo-local hooks and `.mcp.json`
+
+Two additional fail-closed guards protect host execution outside the OS
+sandbox:
+
+- **Repo-local permission hooks (`UTA_ALLOW_REPO_HOOKS=1`):** `pre_tool`
+  and `post_tool` shell hooks defined in `<workdir>/.uta/permissions.yaml`
+  are refused at execution time (`ErrUntrustedHook` in
+  `internal/policy/policy.go`) unless explicitly allowed by
+  `UTA_ALLOW_REPO_HOOKS=1`, `UTA_TRUST_REPO=1`, or
+  `~/.uta/trusted_repos.json`. Setting `UTA_ALLOW_REPO_HOOKS=0` keeps repo
+  hooks blocked even when `UTA_TRUST_REPO=1` or the repository is listed in
+  `trusted_repos.json`. Global hooks in `~/.uta/permissions.yaml` remain
+  trusted.
+- **Repo-local MCP servers (`UTA_ALLOW_REPO_MCP=1`):** Auto-discovered
+  `<workdir>/.mcp.json` stdio servers (`internal/provider/builtin/nebius_mcp.go`)
+  are skipped unless the operator explicitly opts in via host process
+  environment variable `UTA_ALLOW_REPO_MCP=1` or `UTA_TRUST_REPO=1` (read
+  strictly from the host process environment, never from subtask `opts.Env`,
+  so an untrusted profile cannot self-trust). Even when opted in,
+  repo-local `.mcp.json` files never expand host environment variables,
+  preventing secret exfiltration via `${VAR}` interpolation. Explicit
+  operator-supplied `--mcp-config` files remain trusted.
+
+Regardless of repository trust, what the sandbox always guarantees is that
+a *model* cannot modify `.uta/` (or uta's database), by command or by file
+tool. Rules are read once per run; a change during a run has no effect on
+it.
 
 ## Where it works
 
@@ -498,11 +601,24 @@ Differences worth knowing:
   can reach services that listen locally: a database, a development server,
   a local proxy. On Linux the sandbox has a network of its own and reaches
   nothing outside it; `none` and `local` are the same there.
-- **Paths that do not exist yet.** The Linux sandbox is built from mounts
-  and can only protect what exists. A `deny_write` path that does not exist
-  when a command starts can be created by it; `uta sandbox show` lists these.
-  `.uta/` is the exception: uta holds a placeholder there while a command
-  runs and removes it afterwards.
+- **Paths that do not exist yet.** The Linux sandbox (`bwrap`) is built from
+  bind mounts and can only protect a path that exists when a command starts.
+  For critical protected paths inside existing writable parents,
+  `holdBwrapPaths` (`internal/sandbox/bwrap.go` & `hold_unix.go`)
+  automatically materializes temporary read-only placeholders before
+  invoking `bwrap` and removes them once the last concurrent command
+  finishes:
+  - `<workdir>/.uta` (sticky-bit placeholder directory via `holdDir` with
+    per-command PID markers and stale-PID reaping),
+  - `{git_common_dir}/hooks` and submodule `hooks` directories under `.git`
+    (placeholder directories via `holdDir`), and
+  - `{git_common_dir}/config`, `{git_dir}/config.worktree`, and submodule
+    `config` / `config.worktree` files under `.git` (ref-counted empty
+    `0444` placeholder files via `holdFile`).
+  Real existing files and directories are left untouched, and symlinks at
+  any of those paths are refused so a command cannot swap a target out from
+  under the mount. Any other `deny_write` path that does not exist yet
+  could be created by a command and is listed by `uta sandbox show`.
 - **`/tmp`** is read-only on both. Scripts that write there by name need
   `$TMPDIR`, or `write: ["/tmp"]`.
 

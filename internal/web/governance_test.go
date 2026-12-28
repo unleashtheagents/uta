@@ -558,3 +558,115 @@ func TestGovernance_HITLCallback(t *testing.T) {
 		t.Fatalf("expected denial reason in %s, got %q", deniedPath, string(b))
 	}
 }
+
+func TestGovernance_HITLCallback_PersistentNoncesAcrossRestart(t *testing.T) {
+	deps, tmp := newTestDeps(t)
+	dbPath := filepath.Join(tmp, "uta.db")
+	secret := "persistent-hitl-nonce-secret-key-32b"
+	deps.HITLSecret = secret
+
+	future := time.Now().UTC().Add(10 * time.Minute).Unix()
+	expired := time.Now().UTC().Add(-2 * time.Minute).Unix()
+
+	// Seed an expired nonce row to verify atomic pruning on claim.
+	if _, err := deps.Store.DB.Exec(`INSERT INTO hitl_nonces(nonce, expires_at) VALUES(?, ?)`, "expired-nonce-1", expired); err != nil {
+		t.Fatalf("seed expired nonce (migration 0013_hitl_nonces missing?): %v", err)
+	}
+
+	writePendingHITLFixture(t, deps.StateDir, hitl.Pending{
+		SessionID: "sess-restart",
+		ActionID:  "act-restart",
+		Action:    "deploy",
+		Severity:  "high",
+		Prompt:    "Approve restart-safe deploy?",
+	})
+
+	tok, err := hitl.SignAction(secret, hitl.SignedAction{
+		SessionID: "sess-restart",
+		ActionID:  "act-restart",
+		Decision:  "approve",
+		ExpiresAt: future,
+		Nonce:     "nonce-survives-restart-1",
+	})
+	if err != nil {
+		t.Fatalf("SignAction: %v", err)
+	}
+	payload, _ := json.Marshal(map[string]string{"token": tok})
+
+	// 1. First handler accepts the signed callback.
+	handler1 := NewHandler(deps)
+	rec1 := doWebReq(t, handler1, http.MethodPost, "/api/hitl/callback", string(payload), "")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("initial callback = %d (want 200): %s", rec1.Code, rec1.Body.String())
+	}
+
+	// Verify expired row was pruned and fresh nonce was persisted in SQLite.
+	var expCount, freshCount int
+	if err := deps.Store.DB.QueryRow(`SELECT COUNT(*) FROM hitl_nonces WHERE nonce = ?`, "expired-nonce-1").Scan(&expCount); err != nil {
+		t.Fatalf("count expired nonce: %v", err)
+	}
+	if expCount != 0 {
+		t.Errorf("expired nonce count = %d, want 0 (should be pruned)", expCount)
+	}
+	if err := deps.Store.DB.QueryRow(`SELECT COUNT(*) FROM hitl_nonces WHERE nonce = ?`, "nonce-survives-restart-1").Scan(&freshCount); err != nil {
+		t.Fatalf("count persisted nonce: %v", err)
+	}
+	if freshCount != 1 {
+		t.Errorf("persisted nonce count = %d, want 1", freshCount)
+	}
+
+	// 2. Brand-new NewHandler against the same SQLite store (simulating server
+	//    restart with empty in-memory NonceCache) must still reject replay with 409.
+	handler2 := NewHandler(deps)
+	rec2 := doWebReq(t, handler2, http.MethodPost, "/api/hitl/callback", string(payload), "")
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("replayed callback on fresh NewHandler = %d (want 409): %s", rec2.Code, rec2.Body.String())
+	}
+	var errResp map[string]string
+	if err := json.Unmarshal(rec2.Body.Bytes(), &errResp); err != nil || errResp["error"] != "nonce already used" {
+		t.Errorf("409 response body = %q, want {\"error\":\"nonce already used\"}", rec2.Body.String())
+	}
+
+	// 3. Reopening the SQLite file from disk into a new Store + NewHandler still rejects replay.
+	reopened, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite store: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	depsReopened := deps
+	depsReopened.Store = reopened
+	handler3 := NewHandler(depsReopened)
+	rec3 := doWebReq(t, handler3, http.MethodPost, "/api/hitl/callback", string(payload), "")
+	if rec3.Code != http.StatusConflict {
+		t.Fatalf("replayed callback after store reopen = %d (want 409): %s", rec3.Code, rec3.Body.String())
+	}
+
+	// 4. Fallback to in-memory NonceCache when Store == nil still rejects replay with 409.
+	writePendingHITLFixture(t, deps.StateDir, hitl.Pending{
+		SessionID: "sess-mem-nonce",
+		ActionID:  "act-mem-nonce",
+		Action:    "deploy",
+		Severity:  "medium",
+		Prompt:    "Approve mem fallback?",
+	})
+	memTok, err := hitl.SignAction(secret, hitl.SignedAction{
+		SessionID: "sess-mem-nonce",
+		ActionID:  "act-mem-nonce",
+		Decision:  "approve",
+		ExpiresAt: future,
+		Nonce:     "nonce-mem-only-1",
+	})
+	if err != nil {
+		t.Fatalf("SignAction mem: %v", err)
+	}
+	memBody, _ := json.Marshal(map[string]string{"token": memTok})
+	nilStoreDeps := deps
+	nilStoreDeps.Store = nil
+	memHandler := NewHandler(nilStoreDeps)
+	if r := doWebReq(t, memHandler, http.MethodPost, "/api/hitl/callback", string(memBody), ""); r.Code != http.StatusOK {
+		t.Fatalf("nil-store first callback = %d (want 200): %s", r.Code, r.Body.String())
+	}
+	if r := doWebReq(t, memHandler, http.MethodPost, "/api/hitl/callback", string(memBody), ""); r.Code != http.StatusConflict {
+		t.Fatalf("nil-store replay callback = %d (want 409): %s", r.Code, r.Body.String())
+	}
+}

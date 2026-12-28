@@ -2201,3 +2201,427 @@ td.diff-del {
   background: var(--warn-bg);
   color: var(--ink);
 }
+
+/* ============================================================
+   Sprint S3-B: Inline Diff Comments, Unified Palette Groups,
+   DAG Live Status Patching, Backend Notice & <=640px Stacking
+   ============================================================ */
+
+/* Backend error inline notice */
+.backend-err-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: var(--s-4);
+  border-radius: var(--r-sm);
+  border: 1px solid rgba(255, 181, 71, 0.42);
+  background: var(--warn-bg);
+  color: var(--ink);
+}
+
+.backend-err-main {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+}
+
+/* Unified Command Palette Search Groups */
+.palette-group-head {
+  padding: 8px 10px 4px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  border-top: 1px solid var(--rule);
+  margin-top: 4px;
+  user-select: none;
+}
+
+.palette-group-head:first-child {
+  border-top: none;
+  margin-top: 0;
+  padding-top: 4px;
+}
+
+.palette-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.palette-status.is-warn {
+  color: var(--warn);
+}
+
+.palette-spinner {
+  width: 12px;
+  height: 12px;
+  border-width: 1.5px;
+  flex-shrink: 0;
+}
+
+/* DAG Node Live Status Classes */
+.dag-node {
+  outline: none;
+}
+
+.dag-node:focus-visible .dag-node-box {
+  stroke: var(--accent);
+  stroke-width: 2.2;
+}
+
+.dag-node.dag-status-ok .dag-node-box { stroke: var(--mint); }
+.dag-node.dag-status-ok .dag-node-stripe { fill: var(--mint); }
+.dag-node.dag-status-info .dag-node-box { stroke: var(--info); }
+.dag-node.dag-status-info .dag-node-stripe { fill: var(--info); }
+.dag-node.dag-status-warn .dag-node-box { stroke: var(--warn); }
+.dag-node.dag-status-warn .dag-node-stripe { fill: var(--warn); }
+.dag-node.dag-status-hot .dag-node-box { stroke: var(--hot); }
+.dag-node.dag-status-hot .dag-node-stripe { fill: var(--hot); }
+.dag-node.dag-status-default .dag-node-box { stroke: var(--ink-3); }
+.dag-node.dag-status-default .dag-node-stripe { fill: var(--ink-3); }
+
+/* Diff Panel Sticky Support & Inline Comments */
+.diff-panel {
+  overflow: visible;
+}
+
+.diff-panel > .panel-head {
+  border-top-left-radius: var(--r-md);
+  border-top-right-radius: var(--r-md);
+}
+
+.diff-hint-row {
+  padding: 0 2px;
+}
+
+.diff-act {
+  width: 26px;
+  min-width: 26px;
+  padding: 1px 3px;
+  text-align: center;
+  background: var(--bg-1);
+  border-right: 1px solid var(--rule);
+  user-select: none;
+}
+
+.diff-num-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+}
+
+.diff-split-table .diff-col-num {
+  width: 58px;
+}
+
+.diff-split-table .diff-num {
+  width: 58px;
+  min-width: 58px;
+  max-width: 58px;
+  padding: 1px 5px;
+}
+
+.diff-add-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0.36;
+  transition: opacity 100ms ease, background 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+tr.diff-line:hover .diff-add-btn,
+tr.diff-line.has-comments .diff-add-btn,
+.diff-add-btn:focus-visible {
+  opacity: 1;
+  border-color: rgba(124, 92, 255, 0.45);
+  background: var(--accent-bg);
+  color: var(--accent-2);
+}
+
+.diff-add-btn:hover {
+  opacity: 1;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.diff-inline-row td.diff-inline-cell {
+  padding: 8px 12px;
+  background: var(--bg-1);
+  border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
+  font-family: var(--sans);
+}
+
+.diff-comment-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diff-comment-card {
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid rgba(124, 92, 255, 0.34);
+  border-left: 3px solid var(--accent);
+  background: var(--bg-2);
+}
+
+.diff-comment-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  margin-bottom: 5px;
+}
+
+.diff-comment-body {
+  font-size: 12.5px;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.48;
+}
+
+.diff-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--accent);
+  background: var(--bg-2);
+}
+
+.diff-composer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+
+.diff-composer-input {
+  width: 100%;
+  min-height: 68px;
+  font-family: var(--sans);
+}
+
+.diff-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+
+/* Sticky Review Bar */
+.diff-review-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  flex-wrap: wrap;
+  padding: 10px var(--s-4);
+  border-top: 1px solid rgba(124, 92, 255, 0.38);
+  border-bottom-left-radius: var(--r-md);
+  border-bottom-right-radius: var(--r-md);
+  background: var(--bg-2);
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.28);
+}
+
+[data-theme="light"] .diff-review-bar {
+  box-shadow: 0 -8px 20px rgba(17, 17, 24, 0.08);
+}
+
+.diff-review-bar-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.diff-review-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.diff-review-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--rule-2);
+  background: var(--bg);
+  color: var(--ink-2);
+  font-size: 10.5px;
+  max-width: 100%;
+}
+
+.diff-review-chip-rm {
+  border: none;
+  background: transparent;
+  color: var(--ink-3);
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.diff-review-chip-rm:hover:not(:disabled) {
+  color: var(--hot);
+}
+
+.diff-review-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.diff-review-worker {
+  height: 26px;
+  font-size: 11.5px;
+  max-width: 180px;
+}
+
+/* Narrow-Viewport Responsiveness (<= 640px): Split-diff stacking & zero horizontal overflow */
+@media (max-width: 640px) {
+  .grid-2,
+  .grid-cards,
+  .wt-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .panel-head {
+    flex-wrap: wrap;
+    padding: 10px var(--s-3);
+  }
+
+  .panel-body {
+    padding: var(--s-3);
+  }
+
+  .detail-kv {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .steer-bar-input,
+  .proto-tool-select,
+  .proto-uri-input {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .diff-add-btn {
+    opacity: 0.78;
+  }
+
+  .diff-table .diff-code {
+    white-space: pre-wrap;
+    word-break: break-word;
+    padding-right: 8px;
+  }
+
+  /* Stack split-diff left/right columns vertically with zero horizontal overflow */
+  .diff-split-table,
+  .diff-split-table tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .diff-split-table colgroup {
+    display: none;
+  }
+
+  .diff-split-table tr.diff-line {
+    display: grid;
+    grid-template-columns: 54px minmax(0, 1fr);
+    width: 100%;
+  }
+
+  .diff-split-table tr.diff-line.diff-meta td,
+  .diff-split-table tr.diff-line.diff-hunk td {
+    grid-column: 1 / -1;
+  }
+
+  .diff-split-table tr.diff-inline-row,
+  .diff-split-table tr.diff-inline-row > td {
+    display: block;
+    width: 100%;
+  }
+
+  .diff-split-table .diff-split-mid {
+    border-left: none;
+    border-top: 1px dashed var(--rule);
+  }
+
+  .diff-split-table .diff-empty-cell {
+    display: none;
+  }
+
+  .diff-split-table .diff-num,
+  .diff-split-table .diff-split-cell {
+    width: auto;
+    min-width: 0;
+    max-width: none;
+  }
+
+  .diff-split-table .diff-split-cell {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .diff-review-bar {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 10px var(--s-3);
+  }
+
+  .diff-review-bar-actions {
+    justify-content: flex-end;
+  }
+
+  .diff-review-worker {
+    flex: 1;
+    max-width: none;
+  }
+
+  .tr-row {
+    grid-template-columns: 40px 84px minmax(0, 1fr);
+  }
+
+  .noprovider-cmd {
+    max-width: 210px;
+  }
+}

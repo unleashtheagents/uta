@@ -28,10 +28,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          # Latest stable patch release, not the go.mod floor: govulncheck
-          # flags stdlib CVEs fixed in newer patch releases, and users get
-          # the same toolchain goreleaser builds with.
-          go-version: stable
+          # Pin to the go.mod minor series (1.26.x) with latest patch releases.
+          go-version: "1.26.x"
           check-latest: true
       - run: gofmt -l . | (! grep .)
       - run: go vet ./...
@@ -39,7 +37,12 @@ jobs:
         env:
           CGO_ENABLED: "0"
           UTA_HOME: ${{ runner.temp }}/uta-home
-      - run: go test -count=1 -tags e2e ./tests/e2e/
+      - name: race detector tests
+        run: go test -count=1 -race ./internal/...
+        env:
+          CGO_ENABLED: "1"
+          UTA_HOME: ${{ runner.temp }}/uta-home-race
+      - run: go test -tags e2e -count=1 ./tests/e2e/...
         env:
           CGO_ENABLED: "0"
           UTA_HOME: ${{ runner.temp }}/uta-home-e2e
@@ -49,15 +52,22 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     steps:
+      - name: require HOMEBREW_TAP_TOKEN
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is missing. Configure a PAT with repo scope on unleashtheagents/uta and unleashtheagents/homebrew-tap; refusing to fall back to GITHUB_TOKEN."
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
-          # Latest stable patch release, not the go.mod floor: govulncheck
-          # flags stdlib CVEs fixed in newer patch releases, and users get
-          # the same toolchain goreleaser builds with.
-          go-version: stable
+          # Pin to the go.mod minor series (1.26.x) with latest patch releases.
+          go-version: "1.26.x"
           check-latest: true
       - name: release
         uses: goreleaser/goreleaser-action@v7
@@ -66,9 +76,9 @@ jobs:
           args: release --clean
         env:
           # HOMEBREW_TAP_TOKEN is a PAT with repo scope on both unleashtheagents/uta
-          # and unleashtheagents/homebrew-tap; the default token cannot push the
-          # formula to the tap. Falls back to the default token (release only).
-          GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.GITHUB_TOKEN }}
+          # and unleashtheagents/homebrew-tap; validated above so we never silently
+          # fall back to GITHUB_TOKEN and fail mid-release on the Homebrew tap push.
+          GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
   container:
     if: github.event_name == 'push'

@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -533,8 +534,13 @@ func (s *Server) handleHITLCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.hitlNonces.Use(action.Nonce, time.Unix(action.ExpiresAt, 0).UTC(), now) {
-		writeJSONError(w, http.StatusConflict, "callback token nonce already used or cache full")
+	claimed, err := s.claimHITLNonce(r.Context(), action.Nonce, action.ExpiresAt, now)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !claimed {
+		writeJSONError(w, http.StatusConflict, "nonce already used")
 		return
 	}
 
@@ -578,6 +584,39 @@ func (s *Server) handleHITLCallback(w http.ResponseWriter, r *http.Request) {
 		resp["option"] = chosenOption
 	}
 	writeJSONRedacted(w, http.StatusOK, resp)
+}
+
+// claimHITLNonce atomically prunes expired nonces and claims nonce in SQLite
+// when a Store is available so replay protection survives server restarts.
+// Falls back to the bounded in-memory NonceCache when Store is nil.
+func (s *Server) claimHITLNonce(ctx context.Context, nonce string, expiresAt int64, now time.Time) (bool, error) {
+	if strings.TrimSpace(nonce) == "" {
+		return false, nil
+	}
+	if s.deps.Store != nil && s.deps.Store.DB != nil {
+		tx, err := s.deps.Store.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return false, fmt.Errorf("begin hitl nonce tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, err := tx.ExecContext(ctx, `DELETE FROM hitl_nonces WHERE expires_at <= ?`, now.Unix()); err != nil {
+			return false, fmt.Errorf("prune expired hitl nonces: %w", err)
+		}
+		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO hitl_nonces(nonce, expires_at) VALUES(?, ?)`, nonce, expiresAt)
+		if err != nil {
+			return false, fmt.Errorf("claim hitl nonce: %w", err)
+		}
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return false, fmt.Errorf("hitl nonce rows affected: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return false, fmt.Errorf("commit hitl nonce tx: %w", err)
+		}
+		return rows > 0, nil
+	}
+	return s.hitlNonces.Use(nonce, time.Unix(expiresAt, 0).UTC(), now), nil
 }
 
 // ---------------------------------------------------------------------------

@@ -33,7 +33,9 @@ func newImproveCmd() *cobra.Command {
 		gatherGoal      string
 		maxIters        int
 		maxRetries      int
+		skipVerify      bool
 		dryRun          bool
+		yes             bool
 		preApprove      []string
 	)
 	cmd := &cobra.Command{
@@ -65,8 +67,9 @@ means running the command again).`,
 			}
 			defer app.Close()
 
-			if !dryRun && verifyCmd == "" {
-				return errors.New("--verify is required (e.g. 'go test ./...', 'npm test', 'pytest -q', 'forge test'), or use --dry-run")
+			effectiveSkipVerify := skipVerify || dryRun
+			if !effectiveSkipVerify && verifyCmd == "" {
+				return errors.New("--verify is required (e.g. 'go test ./...', 'npm test', 'pytest -q', 'forge test'), or use --skip-verify (alias: --dry-run)")
 			}
 			if !cmd.Flags().Changed("worker") || (!cmd.Flags().Changed("gather-worker") && gatherWhenEmpty) {
 				dets := app.Registry.DetectAll(cmd.Context())
@@ -131,6 +134,11 @@ means running the command again).`,
 				return gerr
 			}
 
+			effectivePreApprove := append([]string(nil), preApprove...)
+			if yes && len(effectivePreApprove) == 0 {
+				effectivePreApprove = []string{"*"}
+			}
+
 			start := time.Now()
 			loopReq := improve.LoopRequest{
 				GateGuard:       gateRules,
@@ -146,9 +154,9 @@ means running the command again).`,
 				GatherWhenEmpty: gatherWhenEmpty,
 				GatherGoal:      gatherGoal,
 				GatherMaxIdeas:  gatherMaxIdeas,
-				DryRun:          dryRun,
+				DryRun:          effectiveSkipVerify,
 				MaxRetries:      maxRetries,
-				PreApproveTools: preApprove,
+				PreApproveTools: effectivePreApprove,
 			}
 			preamble, err := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
 				Cmd:             cmd,
@@ -158,6 +166,7 @@ means running the command again).`,
 				Cancel:          cancel,
 				Workdir:         workdir,
 				BudgetWallClock: budget,
+				AutoApprove:     yes,
 				Surface:         principal.SurfaceCLI,
 			}, forImproveRequest(&loopReq))
 			if err != nil {
@@ -209,7 +218,7 @@ means running the command again).`,
 	}
 	guardFlags.register(cmd)
 	cmd.Flags().StringVar(&verifyCmd, "verify", "",
-		"verification command run after each iteration's edits. REQUIRED unless --dry-run.\n"+
+		"verification command run after each iteration's edits. REQUIRED unless --skip-verify (or --dry-run).\n"+
 			"Examples: 'go test ./...', 'npm test', 'pytest -q', 'cargo test', 'forge test', 'make verify'")
 	cmd.Flags().StringVar(&worker, "worker", "claude", "provider that implements each idea")
 	cmd.Flags().StringVar(&gatherWorker, "gather-worker", "gemini", "provider that gathers new ideas (used only with --gather-when-empty)")
@@ -221,8 +230,10 @@ means running the command again).`,
 	cmd.Flags().StringVar(&gatherGoal, "gather-goal", "", "optional steering text appended to the gather prompt")
 	cmd.Flags().IntVar(&maxIters, "max-iter", 0, "hard ceiling on iterations regardless of budget; 0 = no cap")
 	cmd.Flags().IntVar(&maxRetries, "max-retries", 1, "verify-gate retries per iteration before marking failed")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "pick ideas + run them but SKIP the verify gate (smoke-test the loop)")
-	cmd.Flags().StringArrayVar(&preApprove, "pre-approve", nil, "tools the worker may use without prompting (provider-specific)")
+	cmd.Flags().BoolVar(&skipVerify, "skip-verify", false, "pick ideas and execute them without running the --verify gate (smoke-test the loop)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "backward-compatible alias for --skip-verify (executes ideas, skips the --verify gate)")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "auto-approve interactive tool prompts (explicit deny rules, sentinel, and sandbox still enforce)")
+	cmd.Flags().StringSliceVar(&preApprove, "pre-approve", nil, "comma-separated tools the worker may use without prompting (provider-specific; may also be repeated)")
 	return cmd
 }
 

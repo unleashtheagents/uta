@@ -33,10 +33,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          # Latest stable patch release, not the go.mod floor: govulncheck
-          # flags stdlib CVEs fixed in newer patch releases, and users get
-          # the same toolchain goreleaser builds with.
-          go-version: stable
+          # Pin to the go.mod minor series (1.26.x) with latest patch releases
+          # so govulncheck sees stdlib security fixes and CI matches go.mod.
+          go-version: "1.26.x"
           check-latest: true
       - name: gofmt
         run: |
@@ -54,6 +53,59 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum || { echo "go mod tidy changed go.mod/go.sum; commit the result"; exit 1; }
+      - name: web SPA integrity (ESM syntax & CSP/XSS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          js_files=()
+          while IFS= read -r f; do
+            js_files+=("$f")
+          done < <(find internal/web/assets/js -type f -name '*.js' | sort)
+          if [ "${#js_files[@]}" -eq 0 ]; then
+            echo "no JS files found under internal/web/assets/js/" >&2
+            exit 1
+          fi
+          for f in "${js_files[@]}"; do
+            node --input-type=module --check < "$f"
+          done
+          echo "Web SPA ESM syntax OK (${#js_files[@]} files)"
+
+          # Assert zero innerHTML/outerHTML/insertAdjacentHTML or onclick= in JS & HTML (ignoring JS // rule comments).
+          bad_dom=$(
+            for f in internal/web/assets/index.html "${js_files[@]}"; do
+              awk '!/^[[:space:]]*\/\// { printf "%s:%d:%s\n", FILENAME, FNR, $0 }' "$f"
+            done | grep -Ei '(^|[^A-Za-z0-9_])(innerHTML|outerHTML|insertAdjacentHTML)([^A-Za-z0-9_]|$)|onclick=' || true
+          )
+          if [ -n "$bad_dom" ]; then
+            echo "CSP/XSS violation (innerHTML or onclick=):" >&2
+            echo "$bad_dom" >&2
+            exit 1
+          fi
+
+          # Assert zero inline HTML event handlers (on*=) or inline <script> tags.
+          bad_html_on=$(grep -Ein '(^|[^A-Za-z0-9_-])on[a-z]+[[:space:]]*=' internal/web/assets/index.html || true)
+          if [ -n "$bad_html_on" ]; then
+            echo "CSP/XSS violation (inline HTML event handler):" >&2
+            echo "$bad_html_on" >&2
+            exit 1
+          fi
+          bad_script=$(grep -Ein '<script([^A-Za-z0-9_-]|$)' internal/web/assets/index.html | grep -Eiv '<script[^>]+src="[^"]+"[^>]*>[[:space:]]*</script>' || true)
+          if [ -n "$bad_script" ]; then
+            echo "CSP/XSS violation (inline <script> in HTML):" >&2
+            echo "$bad_script" >&2
+            exit 1
+          fi
+          bad_js_script=$(
+            for f in "${js_files[@]}"; do
+              awk '!/^[[:space:]]*\/\// { printf "%s:%d:%s\n", FILENAME, FNR, $0 }' "$f"
+            done | grep -Ei '<script([^A-Za-z0-9_-]|$)' || true
+          )
+          if [ -n "$bad_js_script" ]; then
+            echo "CSP/XSS violation (inline <script> in JS):" >&2
+            echo "$bad_js_script" >&2
+            exit 1
+          fi
+          echo "Web SPA CSP/XSS check OK"
 
   test:
     strategy:
@@ -65,10 +117,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          # Latest stable patch release, not the go.mod floor: govulncheck
-          # flags stdlib CVEs fixed in newer patch releases, and users get
-          # the same toolchain goreleaser builds with.
-          go-version: stable
+          # Pin to the go.mod minor series (1.26.x) with latest patch releases.
+          go-version: "1.26.x"
           check-latest: true
       - name: unit tests (with coverage)
         run: go test -count=1 -coverprofile=coverage.out -covermode=atomic ./...
@@ -87,8 +137,8 @@ jobs:
           name: coverage-${{ matrix.os }}
           path: coverage.out
           retention-days: 14
-      - name: e2e (real binary, stub provider)
-        run: go test -count=1 -tags e2e ./tests/e2e/
+      - name: e2e (real binary, stub provider & web demo)
+        run: go test -tags e2e -count=1 ./tests/e2e/...
         env:
           UTA_HOME: ${{ runner.temp }}/uta-home-e2e
       - name: binary smoke
@@ -125,10 +175,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          # Latest stable patch release, not the go.mod floor: govulncheck
-          # flags stdlib CVEs fixed in newer patch releases, and users get
-          # the same toolchain goreleaser builds with.
-          go-version: stable
+          # Pin to the go.mod minor series (1.26.x) with latest patch releases.
+          go-version: "1.26.x"
           check-latest: true
       - name: build
         run: go build ./...
@@ -136,8 +184,8 @@ jobs:
         run: go test -count=1 ./...
         env:
           UTA_HOME: ${{ runner.temp }}\uta-home
-      - name: e2e (real binary, stub provider)
-        run: go test -count=1 -tags e2e ./tests/e2e/
+      - name: e2e (real binary, stub provider & web demo)
+        run: go test -tags e2e -count=1 ./tests/e2e/...
         env:
           UTA_HOME: ${{ runner.temp }}\uta-home-e2e
 
@@ -147,10 +195,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          # Latest stable patch release, not the go.mod floor: govulncheck
-          # flags stdlib CVEs fixed in newer patch releases, and users get
-          # the same toolchain goreleaser builds with.
-          go-version: stable
+          # Pin to the go.mod minor series (1.26.x) with latest patch releases.
+          go-version: "1.26.x"
           check-latest: true
       - name: unit tests under the race detector
         run: go test -count=1 -race ./internal/...
@@ -166,10 +212,8 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
-          # Latest stable patch release, not the go.mod floor: govulncheck
-          # flags stdlib CVEs fixed in newer patch releases, and users get
-          # the same toolchain goreleaser builds with.
-          go-version: stable
+          # Pin to the go.mod minor series (1.26.x) with latest patch releases.
+          go-version: "1.26.x"
           check-latest: true
       - name: goreleaser snapshot (full matrix, no publish)
         uses: goreleaser/goreleaser-action@v7

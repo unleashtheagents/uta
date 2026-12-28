@@ -204,6 +204,7 @@ func NewServer(deps Deps) *Server {
 	s.registerWorktreeRoutes(mux)
 	s.registerPRRoutes(mux)
 	s.registerProtocolRoutes(mux)
+	s.registerSearchRoutes(mux)
 
 	rootHandler := s.newRootHandler(mux)
 	s.handler = WrapMiddleware(s.deps.Token, rootHandler)

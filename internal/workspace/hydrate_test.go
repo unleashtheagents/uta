@@ -76,6 +76,7 @@ func TestHydrateDeps_DisabledViaEnv(t *testing.T) {
 }
 
 func TestHydrateDeps_CoWFallbackCleansPartialDirAndSymlinks(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks require elevated privileges on windows")
 	}

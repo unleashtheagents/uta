@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
@@ -196,28 +198,12 @@ a built-in watch loop, not a TUI; an interactive TUI stays out of scope.`,
 				interval = time.Second
 			}
 
-			// The watch loop: render into a buffer, clear, blit — one write
-			// per tick keeps flicker down without any TUI machinery.
+			// The watch loop: on a real TTY, enter alt-screen so repeated
+			// redraws never pollute scrollback and always restore on exit/SIGINT.
+			// On non-TTY writers, stream plain frames without alt-screen escapes.
 			ctx, cancel := signalContext(cmd.Context())
 			defer cancel()
-			for {
-				var buf bytes.Buffer
-				if err := renderSnapshot(&buf); err != nil {
-					return err
-				}
-				fmt.Fprint(out, "\x1b[H\x1b[2J")
-				fmt.Fprintf(out, "uta dash · live, every %s · Ctrl-C to exit · %s\n\n",
-					interval, time.Now().Format("15:04:05"))
-				if _, err := out.Write(buf.Bytes()); err != nil {
-					return err
-				}
-				select {
-				case <-ctx.Done():
-					fmt.Fprintln(out)
-					return nil
-				case <-time.After(interval):
-				}
-			}
+			return runDashLiveLoop(ctx, out, interval, isDashTTY(out), renderSnapshot)
 		},
 	}
 	cmd.Flags().IntVar(&recentLimit, "recent", 5, "recent sessions to show per mode")
@@ -228,6 +214,61 @@ a built-in watch loop, not a TUI; an interactive TUI stays out of scope.`,
 	cmd.Flags().BoolVar(&live, "live", false, "re-render on an interval until Ctrl-C (a watch loop, not a TUI)")
 	cmd.Flags().DurationVar(&interval, "interval", 2*time.Second, "refresh interval for --live (minimum 1s)")
 	return cmd
+}
+
+const (
+	ansiAltScreenEnter = "\x1b[?1049h"
+	ansiAltScreenExit  = "\x1b[?1049l"
+	ansiClearHome      = "\x1b[H\x1b[2J"
+)
+
+func isDashTTY(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	return ok && isatty.IsTerminal(f.Fd())
+}
+
+// runDashLiveLoop runs the periodic watch loop for `uta dash --live`.
+// When tty is true, it enters the terminal alt-screen ("\x1b[?1049h") and
+// always restores the primary screen ("\x1b[?1049l") via defer on exit,
+// error, or SIGINT/SIGTERM cancellation. When tty is false, no ANSI
+// alt-screen or clear-screen escapes are written.
+func runDashLiveLoop(ctx context.Context, out io.Writer, interval time.Duration, tty bool, render func(io.Writer) error) error {
+	if tty {
+		if _, err := io.WriteString(out, ansiAltScreenEnter); err != nil {
+			return err
+		}
+		defer func() {
+			_, _ = io.WriteString(out, ansiAltScreenExit)
+		}()
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		var buf bytes.Buffer
+		if err := render(&buf); err != nil {
+			return err
+		}
+		if tty {
+			if _, err := io.WriteString(out, ansiClearHome); err != nil {
+				return err
+			}
+		}
+		if _, err := fmt.Fprintf(out, "uta dash · live, every %s · Ctrl-C to exit · %s\n\n",
+			interval, time.Now().Format("15:04:05")); err != nil {
+			return err
+		}
+		if _, err := out.Write(buf.Bytes()); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			if !tty {
+				_, _ = fmt.Fprintln(out)
+			}
+			return nil
+		case <-ticker.C:
+		}
+	}
 }
 
 // dashData bundles every cross-section read that the dashboard needs so

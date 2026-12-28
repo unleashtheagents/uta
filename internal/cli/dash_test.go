@@ -2,7 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -859,4 +862,83 @@ func sliceEqual(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func TestDash_LiveAltScreenTTYEntersAndRestoresOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out bytes.Buffer
+	err := runDashLiveLoop(ctx, &out, time.Second, true, func(w io.Writer) error {
+		_, _ = io.WriteString(w, "snapshot body\n")
+		cancel()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runDashLiveLoop(tty=true): %v", err)
+	}
+	got := out.String()
+	if !strings.HasPrefix(got, ansiAltScreenEnter) {
+		t.Errorf("TTY live output must start with alt-screen enter \\x1b[?1049h, got %q", got)
+	}
+	if !strings.Contains(got, ansiClearHome) {
+		t.Errorf("TTY live output missing home+clear sequence, got %q", got)
+	}
+	if !strings.Contains(got, "snapshot body") {
+		t.Errorf("TTY live output missing snapshot body, got %q", got)
+	}
+	if !strings.HasSuffix(got, ansiAltScreenExit) {
+		t.Errorf("TTY live output must always end with alt-screen restore \\x1b[?1049l, got %q", got)
+	}
+}
+
+func TestDash_LiveAltScreenTTYRestoresOnRenderError(t *testing.T) {
+	wantErr := errors.New("render boom")
+	var out bytes.Buffer
+	err := runDashLiveLoop(context.Background(), &out, time.Second, true, func(io.Writer) error {
+		return wantErr
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("err = %v, want %v", err, wantErr)
+	}
+	got := out.String()
+	if !strings.HasPrefix(got, ansiAltScreenEnter) || !strings.HasSuffix(got, ansiAltScreenExit) {
+		t.Errorf("TTY live output must enter and restore alt-screen even on render error, got %q", got)
+	}
+}
+
+func TestDash_LiveNonTTYAndSingleShotClean(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out bytes.Buffer
+	err := runDashLiveLoop(ctx, &out, time.Second, false, func(w io.Writer) error {
+		_, _ = io.WriteString(w, "plain snapshot\n")
+		cancel()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runDashLiveLoop(tty=false): %v", err)
+	}
+	got := out.String()
+	for _, seq := range []string{ansiAltScreenEnter, ansiAltScreenExit, ansiClearHome} {
+		if strings.Contains(got, seq) {
+			t.Errorf("non-TTY live output must not emit %q, got %q", seq, got)
+		}
+	}
+	if !strings.Contains(got, "plain snapshot") {
+		t.Errorf("non-TTY live output missing snapshot body: %q", got)
+	}
+
+	// Single-shot and --json must remain completely free of ANSI escapes.
+	setupIsolatedCLIEnv(t)
+	for _, args := range [][]string{{"dash"}, {"dash", "--json"}} {
+		stdout, _, runErr := execRootCmd(t, "", args...)
+		if runErr != nil {
+			t.Fatalf("uta %v: %v", args, runErr)
+		}
+		if strings.Contains(stdout, "\x1b[") {
+			t.Errorf("uta %v leaked ANSI escape: %q", args, stdout)
+		}
+	}
 }

@@ -24,6 +24,7 @@ func writeMode(t *testing.T, path, content string, perm os.FileMode) {
 }
 
 func TestApplyWorktreeInclude_NoManifest(t *testing.T) {
+	t.Parallel()
 	src := t.TempDir()
 	dst := t.TempDir()
 	res, err := ApplyWorktreeInclude(src, dst)
@@ -39,6 +40,7 @@ func TestApplyWorktreeInclude_NoManifest(t *testing.T) {
 }
 
 func TestApplyWorktreeInclude_CopiesFilesGlobsDirsAndPreservesMode(t *testing.T) {
+	t.Parallel()
 	src := t.TempDir()
 	dst := t.TempDir()
 
@@ -123,6 +125,7 @@ func TestApplyWorktreeInclude_CopiesFilesGlobsDirsAndPreservesMode(t *testing.T)
 }
 
 func TestApplyWorktreeInclude_DoesNotOverwriteExisting(t *testing.T) {
+	t.Parallel()
 	src := t.TempDir()
 	dst := t.TempDir()
 
@@ -153,6 +156,7 @@ func TestApplyWorktreeInclude_DoesNotOverwriteExisting(t *testing.T) {
 }
 
 func TestApplyWorktreeInclude_SecurityRejections(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks require elevated privileges on windows")
 	}
@@ -229,6 +233,7 @@ func TestApplyWorktreeInclude_SecurityRejections(t *testing.T) {
 }
 
 func TestApplyWorktreeInclude_ManifestSymlinkEscape(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks require elevated privileges on windows")
 	}
@@ -258,6 +263,7 @@ func TestApplyWorktreeInclude_ManifestSymlinkEscape(t *testing.T) {
 }
 
 func TestApplyWorktreeInclude_DestParentSymlinkRejected(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks require elevated privileges on windows")
 	}
@@ -284,6 +290,7 @@ func TestApplyWorktreeInclude_DestParentSymlinkRejected(t *testing.T) {
 }
 
 func TestApplyWorktreeInclude_SafetyCaps(t *testing.T) {
+	t.Parallel()
 	src := t.TempDir()
 	dst := t.TempDir()
 
@@ -375,6 +382,7 @@ func TestRunSetupCommand(t *testing.T) {
 }
 
 func TestCreate_IntegratesWorktreeIncludeAndOptInSetup(t *testing.T) {
+	t.Parallel()
 	requireGit(t)
 	repo := newRepo(t, map[string]string{
 		"a.txt":            "tracked\n",

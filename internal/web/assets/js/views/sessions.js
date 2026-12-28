@@ -9,6 +9,58 @@ import {
 import { downloadAuditSnapshot } from '../snapshot.js';
 
 const MAX_TRANSCRIPT = 2000;
+const TERMINAL_SESSION_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled']);
+const KNOWN_SUBTASK_STATUSES = new Set([
+  'pending', 'queued', 'running', 'in_progress', 'dispatched',
+  'completed', 'done', 'failed', 'error', 'cancelled', 'canceled', 'paused',
+]);
+
+function isTerminalSessionStatus(status) {
+  return TERMINAL_SESSION_STATUSES.has(String(status || '').trim().toLowerCase());
+}
+
+function inferSubtaskStatusFromEvent(ev) {
+  const payloadStatus = String(ev?.payload?.status || '').trim().toLowerCase();
+  if (payloadStatus && KNOWN_SUBTASK_STATUSES.has(payloadStatus)) return payloadStatus;
+  const kind = String(ev?.kind || '').trim().toLowerCase();
+  if (!kind) return '';
+  if (kind.includes('subtask_complete') || kind.includes('subtask_done') || kind.includes('subtask_succeed')) return 'completed';
+  if (kind.includes('subtask_fail') || kind.includes('subtask_error')) return 'failed';
+  if (kind.includes('subtask_cancel')) return 'cancelled';
+  if (kind.includes('subtask_pause')) return 'paused';
+  if (kind.includes('subtask_start') || kind.includes('subtask_dispatch') || kind.includes('subtask_run') || kind === 'tool_call') return 'running';
+  return '';
+}
+
+function dagTopologySignature(graph) {
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  const edges = Array.isArray(graph?.edges) ? graph.edges : [];
+  if (!nodes.length) return '';
+  return `${nodes.map((n) => n.id).join('|')}::${edges.length}`;
+}
+
+function applyDAGNodePatch(nodeEl, nodeData) {
+  if (!nodeEl || !nodeData) return;
+  const statusStr = String(nodeData.status || 'pending');
+  const tone = statusTone(statusStr);
+  const color = statusColorVar(statusStr);
+  const specText = nodeData.spec_id ? String(nodeData.spec_id) : '';
+  const rawLabel = String(nodeData.title || nodeData.label || specText || shortID(nodeData.id));
+  const sub = `${nodeData.worker || 'uta'} · ${statusStr}`;
+
+  nodeEl.setAttribute('class', `dag-node dag-status-${tone}`);
+  nodeEl.setAttribute('data-status', statusStr);
+  nodeEl.setAttribute('aria-label', `${rawLabel} (${statusStr})`);
+
+  const box = nodeEl.querySelector('.dag-node-box');
+  if (box) box.setAttribute('stroke', color);
+  const stripe = nodeEl.querySelector('.dag-node-stripe');
+  if (stripe) stripe.setAttribute('fill', color);
+  const subEl = nodeEl.querySelector('.dag-node-sub');
+  if (subEl) subEl.textContent = sub;
+  const titleEl = nodeEl.querySelector('.dag-node-title');
+  if (titleEl) titleEl.textContent = `${nodeData.title || nodeData.id}\nStatus: ${statusStr}\nWorker: ${nodeData.worker || '—'}`;
+}
 
 function statusColorVar(status) {
   const tone = statusTone(status);
@@ -225,26 +277,44 @@ function buildDAGSvg(graph, onNodeClick) {
 
   const nodeEls = nodes.map((n) => {
     const p = pos.get(n.id);
-    const color = statusColorVar(n.status);
+    const statusStr = String(n.status || 'pending');
+    const tone = statusTone(statusStr);
+    const color = statusColorVar(statusStr);
     const specText = n.spec_id ? String(n.spec_id) : '';
     const rawLabel = String(n.title || n.label || specText || shortID(n.id));
     const maxChars = specText ? Math.max(10, 23 - Math.min(specText.length, 10)) : 23;
     const label = rawLabel.length > maxChars ? rawLabel.slice(0, maxChars - 1) + '…' : rawLabel;
     const clipId = `dag-clip-${String(n.id).replace(/[^a-zA-Z0-9_-]/g, '')}`;
     const clipW = specText ? Math.max(76, nodeW - 28 - Math.min(specText.length * 6.4, 72)) : nodeW - 24;
-    const sub = `${n.worker || 'uta'} · ${n.status || 'pending'}`;
-    const g = svgEl('g', { transform: `translate(${p.x},${p.y})`, cursor: 'pointer' }, [
+    const sub = `${n.worker || 'uta'} · ${statusStr}`;
+    const g = svgEl('g', {
+      class: `dag-node dag-status-${tone}`,
+      'data-node-id': String(n.id),
+      'data-spec-id': specText,
+      'data-status': statusStr,
+      transform: `translate(${p.x},${p.y})`,
+      cursor: 'pointer',
+      tabindex: '0',
+      role: 'button',
+      'aria-label': `${rawLabel} (${statusStr})`,
+    }, [
       svgEl('clipPath', { id: clipId }, [
         svgEl('rect', { x: 12, y: 0, width: clipW.toFixed(1), height: nodeH }),
       ]),
-      svgEl('rect', { width: nodeW, height: nodeH, rx: 6, fill: 'var(--bg-2)', stroke: color, 'stroke-width': 1.4 }),
-      svgEl('rect', { width: 4, height: nodeH, rx: 2, fill: color }),
+      svgEl('rect', { class: 'dag-node-box', width: nodeW, height: nodeH, rx: 6, fill: 'var(--bg-2)', stroke: color, 'stroke-width': 1.4 }),
+      svgEl('rect', { class: 'dag-node-stripe', width: 4, height: nodeH, rx: 2, fill: color }),
       svgEl('text', { x: 14, y: 24, 'clip-path': `url(#${clipId})`, fill: 'var(--ink)', 'font-size': 12, 'font-weight': 500, 'font-family': 'var(--sans)', text: label }),
-      svgEl('text', { x: 14, y: 42, fill: 'var(--ink-3)', 'font-size': 10.5, 'font-family': 'var(--mono)', text: sub }),
+      svgEl('text', { class: 'dag-node-sub', x: 14, y: 42, fill: 'var(--ink-3)', 'font-size': 10.5, 'font-family': 'var(--mono)', text: sub }),
       specText ? svgEl('text', { x: nodeW - 10, y: 18, fill: 'var(--ink-4)', 'font-size': 9.5, 'font-family': 'var(--mono)', 'text-anchor': 'end', text: specText.length > 12 ? specText.slice(0, 11) + '…' : specText }) : null,
-      svgEl('title', { text: `${n.title || n.id}\nStatus: ${n.status}\nWorker: ${n.worker || '—'}` }),
+      svgEl('title', { class: 'dag-node-title', text: `${n.title || n.id}\nStatus: ${statusStr}\nWorker: ${n.worker || '—'}` }),
     ]);
     g.addEventListener('click', () => onNodeClick(n));
+    g.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        onNodeClick(n);
+      }
+    });
     return g;
   });
 
@@ -429,11 +499,20 @@ export async function mount(root, ctx, initialParam = '') {
     }
   };
 
-  // Transcript ring buffer state
+  // Transcript ring buffer state (O(1) incremental DOM append)
   let transcript = [];
   let followLive = true;
   let kindFilter = 'all';
   let transcriptFeedEl = null;
+  let transcriptCountEl = null;
+  let transcriptChipsHost = null;
+  let transcriptFollowBtn = null;
+  let transcriptEmptyVisible = false;
+  const seenTranscriptKinds = new Set();
+
+  // DAG live-patch state
+  let dagWrapEl = null;
+  let dagRenderedSig = '';
 
   // Replay state
   let replayIdx = 0;
@@ -752,42 +831,123 @@ export async function mount(root, ctx, initialParam = '') {
     ));
   };
 
+  const buildTranscriptRow = (ev) => el('div', {
+    class: 'tr-row',
+    onClick: () => openEventDrawer(ev, `${ev.kind} · seq ${ev.seq}`),
+  }, [
+    el('span', { class: 'tr-seq', text: `#${ev.seq ?? ev.id ?? '—'}` }),
+    el('span', { class: 'tr-kind', text: ev.kind || 'event' }),
+    el('span', { class: 'tr-text', text: summarizePayload(ev) }),
+  ]);
+
+  const buildKindChip = (k) => el('button', {
+    type: 'button',
+    class: `filter-chip${kindFilter === k ? ' is-active' : ''}`,
+    dataset: { kind: k },
+    text: k,
+    onClick: () => {
+      kindFilter = k;
+      renderTranscriptRows();
+    },
+  });
+
+  const syncFollowButton = () => {
+    if (!transcriptFollowBtn) return;
+    transcriptFollowBtn.className = `btn btn-sm${followLive ? ' btn-mint' : ''}`;
+    transcriptFollowBtn.textContent = followLive ? 'Follow: ON (F)' : 'Follow: PAUSED (F)';
+  };
+
   const renderTranscriptRows = () => {
     if (!transcriptFeedEl) return;
     const prevScroll = transcriptFeedEl.scrollTop;
-    const kinds = ['all', ...new Set(transcript.map((e) => e.kind).filter(Boolean))];
-    const chipsHost = detailContainer.querySelector('[data-role="kind-chips"]');
-    if (chipsHost) {
-      replace(chipsHost, ...kinds.map((k) =>
-        el('button', {
-          type: 'button',
-          class: `filter-chip${kindFilter === k ? ' is-active' : ''}`,
-          text: k,
-          onClick: () => {
-            kindFilter = k;
-            renderTranscriptRows();
-          },
-        })
-      ));
+    seenTranscriptKinds.clear();
+    seenTranscriptKinds.add('all');
+    for (const ev of transcript) {
+      if (ev?.kind) seenTranscriptKinds.add(ev.kind);
+    }
+    if (transcriptCountEl) {
+      transcriptCountEl.textContent = `${transcript.length}/${MAX_TRANSCRIPT} ring`;
+    }
+    if (transcriptChipsHost) {
+      replace(transcriptChipsHost, ...[...seenTranscriptKinds].map((k) => buildKindChip(k)));
     }
     const items = kindFilter === 'all' ? transcript : transcript.filter((e) => e.kind === kindFilter);
     if (!items.length) {
+      transcriptEmptyVisible = true;
       replace(transcriptFeedEl, el('div', { class: 'panel-body muted text-xs', text: 'No transcript events matching filter.' }));
       return;
     }
-    replace(transcriptFeedEl, ...items.map((ev) =>
-      el('div', {
-        class: 'tr-row',
-        onClick: () => openEventDrawer(ev, `${ev.kind} · seq ${ev.seq}`),
-      }, [
-        el('span', { class: 'tr-seq', text: `#${ev.seq ?? ev.id ?? '—'}` }),
-        el('span', { class: 'tr-kind', text: ev.kind || 'event' }),
-        el('span', { class: 'tr-text', text: summarizePayload(ev) }),
-      ])
-    ));
+    transcriptEmptyVisible = false;
+    replace(transcriptFeedEl, ...items.map((ev) => buildTranscriptRow(ev)));
     if (followLive) transcriptFeedEl.scrollTop = transcriptFeedEl.scrollHeight;
     else transcriptFeedEl.scrollTop = prevScroll;
   };
+
+  // O(1) incremental DOM append for incoming SSE transcript events (capped at MAX_TRANSCRIPT)
+  const appendTranscriptEvent = (ev) => {
+    if (!transcriptFeedEl || !transcriptFeedEl.isConnected) return;
+    if (transcriptCountEl) {
+      transcriptCountEl.textContent = `${transcript.length}/${MAX_TRANSCRIPT} ring`;
+    }
+    if (ev?.kind && !seenTranscriptKinds.has(ev.kind)) {
+      seenTranscriptKinds.add(ev.kind);
+      if (transcriptChipsHost) {
+        transcriptChipsHost.appendChild(buildKindChip(ev.kind));
+      }
+    }
+    if (kindFilter !== 'all' && ev?.kind !== kindFilter) return;
+    if (transcriptEmptyVisible) {
+      clear(transcriptFeedEl);
+      transcriptEmptyVisible = false;
+    }
+    transcriptFeedEl.appendChild(buildTranscriptRow(ev));
+    while (transcriptFeedEl.childElementCount > MAX_TRANSCRIPT) {
+      transcriptFeedEl.removeChild(transcriptFeedEl.firstElementChild);
+    }
+    if (followLive) {
+      transcriptFeedEl.scrollTop = transcriptFeedEl.scrollHeight;
+    }
+  };
+
+  const patchDAGNode = (subtaskId, newStatus, worker = '') => {
+    if (!subtaskId || !newStatus || !graphData || !Array.isArray(graphData.nodes)) return;
+    const node = graphData.nodes.find((n) => n.id === subtaskId || n.spec_id === subtaskId);
+    if (!node) return;
+    node.status = newStatus;
+    if (worker) node.worker = worker;
+    if (!dagWrapEl || !dagWrapEl.isConnected) return;
+    const targetNodes = dagWrapEl.querySelectorAll('.dag-node');
+    for (const g of targetNodes) {
+      if (g.getAttribute('data-node-id') === String(node.id) || (node.spec_id && g.getAttribute('data-spec-id') === String(node.spec_id))) {
+        applyDAGNodePatch(g, node);
+        break;
+      }
+    }
+  };
+
+  const refreshDAGInPlace = debounce(async () => {
+    if (!selectedId || activeTab !== 'dag') return;
+    const targetId = selectedId;
+    try {
+      const nextGraph = await api.graph(targetId);
+      if (targetId !== selectedId || activeTab !== 'dag') return;
+      const nextSig = dagTopologySignature(nextGraph);
+      if (dagWrapEl && dagWrapEl.isConnected && nextSig && nextSig === dagRenderedSig) {
+        graphData = nextGraph;
+        const byId = new Map((nextGraph.nodes || []).map((n) => [String(n.id), n]));
+        dagWrapEl.querySelectorAll('.dag-node').forEach((g) => {
+          const id = g.getAttribute('data-node-id');
+          const fresh = byId.get(id);
+          if (fresh) applyDAGNodePatch(g, fresh);
+        });
+      } else {
+        graphData = nextGraph;
+        renderDetailBody(true);
+      }
+    } catch {
+      // keep last rendered DAG on transient refresh error
+    }
+  }, 400);
 
   const renderDetailBody = (preserveScroll = false) => {
     const bodyHost = detailContainer.querySelector('[data-role="detail-body"]');
@@ -795,6 +955,11 @@ export async function mount(root, ctx, initialParam = '') {
 
     const prevWfEl = bodyHost.querySelector('.wf-list');
     const prevWfScroll = preserveScroll && prevWfEl ? prevWfEl.scrollTop : 0;
+    const prevDagEl = bodyHost.querySelector('.dag-wrap');
+    const prevDagScrollLeft = preserveScroll && prevDagEl ? prevDagEl.scrollLeft : 0;
+    const prevDagScrollTop = preserveScroll && prevDagEl ? prevDagEl.scrollTop : 0;
+    const prevTrEl = bodyHost.querySelector('.transcript-feed');
+    const prevTrScroll = preserveScroll && prevTrEl ? prevTrEl.scrollTop : 0;
 
     if (detailLoading && !waterfallData) {
       replace(bodyHost, loadingState('Loading session details…'));
@@ -996,20 +1161,34 @@ export async function mount(root, ctx, initialParam = '') {
 
     if (activeTab === 'dag') {
       if (!graphData) {
+        dagWrapEl = null;
+        dagRenderedSig = '';
         replace(bodyHost, loadingState('Loading DAG topology…'));
-        api.graph(selectedId).then((g) => {
+        const targetId = selectedId;
+        api.graph(targetId).then((g) => {
+          if (targetId !== selectedId) return;
           graphData = g;
           if (activeTab === 'dag') renderDetailBody(false);
         }).catch((err) => {
-          if (activeTab === 'dag') replace(bodyHost, emptyState('DAG unavailable', err.message));
+          if (targetId === selectedId && activeTab === 'dag') {
+            replace(bodyHost, emptyState('DAG unavailable', err.message));
+          }
         });
         return;
       }
-      replace(bodyHost, buildDAGSvg(graphData, (node) => {
-        const span = (waterfallData?.spans || []).find((sp) => sp.id === node.id);
+      const dagNode = buildDAGSvg(graphData, (node) => {
+        const freshNode = (graphData?.nodes || []).find((n) => n.id === node.id) || node;
+        const span = (waterfallData?.spans || []).find((sp) => sp.id === freshNode.id);
         if (span) openSpanDrawer(span, openForkDrawer);
-        else openEventDrawer({ kind: 'node', seq: node.ord, payload: node }, node.title || shortID(node.id));
-      }));
+        else openEventDrawer({ kind: 'node', seq: freshNode.ord, payload: freshNode }, freshNode.title || shortID(freshNode.id));
+      });
+      dagWrapEl = dagNode.classList?.contains('dag-wrap') ? dagNode : null;
+      dagRenderedSig = dagWrapEl ? dagTopologySignature(graphData) : '';
+      replace(bodyHost, dagNode);
+      if (preserveScroll && dagWrapEl) {
+        dagWrapEl.scrollLeft = prevDagScrollLeft;
+        dagWrapEl.scrollTop = prevDagScrollTop;
+      }
       return;
     }
 
@@ -1052,27 +1231,31 @@ export async function mount(root, ctx, initialParam = '') {
     }
 
     if (activeTab === 'transcript') {
-      const followBtn = el('button', {
+      transcriptFollowBtn = el('button', {
         type: 'button',
         class: `btn btn-sm${followLive ? ' btn-mint' : ''}`,
         text: followLive ? 'Follow: ON (F)' : 'Follow: PAUSED (F)',
         onClick: () => {
           followLive = !followLive;
-          followBtn.className = `btn btn-sm${followLive ? ' btn-mint' : ''}`;
-          followBtn.textContent = followLive ? 'Follow: ON (F)' : 'Follow: PAUSED (F)';
+          syncFollowButton();
           if (followLive && transcriptFeedEl) transcriptFeedEl.scrollTop = transcriptFeedEl.scrollHeight;
         },
       });
+      transcriptCountEl = el('span', { class: 'mono text-xs muted', text: `${transcript.length}/${MAX_TRANSCRIPT} ring` });
+      transcriptChipsHost = el('div', { class: 'flex gap-1 wrap', dataset: { role: 'kind-chips' } });
       transcriptFeedEl = el('div', { class: 'transcript-feed' });
       replace(bodyHost,
         el('div', { class: 'transcript-controls' }, [
-          followBtn,
-          el('span', { class: 'mono text-xs muted', text: `${transcript.length}/${MAX_TRANSCRIPT} ring` }),
-          el('div', { class: 'flex gap-1 wrap', dataset: { role: 'kind-chips' } }),
+          transcriptFollowBtn,
+          transcriptCountEl,
+          transcriptChipsHost,
         ]),
         transcriptFeedEl
       );
       renderTranscriptRows();
+      if (preserveScroll && !followLive && prevTrScroll) {
+        transcriptFeedEl.scrollTop = prevTrScroll;
+      }
       return;
     }
 
@@ -1266,67 +1449,72 @@ export async function mount(root, ctx, initialParam = '') {
     const prevSelEnd = wasSteerFocused ? prevActive.selectionEnd : null;
 
     const active = isRunActive(sess.id);
+    const isTerminal = !active && isTerminalSessionStatus(sess.status);
     const isRunning = active || String(sess.status || '').toLowerCase() === 'running';
     const cancelling = cancellingIds.has(sess.id);
     const parentId = sess.forked_from || sess.resumed_from_session || '';
 
-    const steerInput = el('input', {
-      type: 'text',
-      class: 'input steer-bar-input',
-      placeholder: 'Post mid-flight steering note for next wave…',
-      value: steerNote,
-      disabled: steerBusy,
-      'aria-label': 'Live Director steering note',
-      dataset: { role: 'steer-input' },
-    });
-    const sendSteerBtn = el('button', {
-      type: 'button',
-      class: 'btn btn-sm btn-primary',
-      text: steerBusy ? 'Sending…' : 'Send Steer',
-      disabled: steerBusy || !steerNote.trim(),
-      onClick: () => submitSteer({ note: steerInput.value }),
-    });
-    const pauseWaveBtn = el('button', {
-      type: 'button',
-      class: 'btn btn-sm steer-pause-btn',
-      text: 'Pause After Wave',
-      disabled: steerBusy,
-      title: 'Request the Director to pause cleanly after the current wave completes',
-      onClick: () => submitSteer({ pauseAfterWave: true }),
-    });
-    steerInput.addEventListener('input', () => {
-      steerNote = steerInput.value;
-      sendSteerBtn.disabled = steerBusy || !steerNote.trim();
-    });
-    steerInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        if (!steerBusy && steerInput.value.trim()) {
-          submitSteer({ note: steerInput.value });
+    let steerInput = null;
+    let steerBar = null;
+    if (!isTerminal) {
+      steerInput = el('input', {
+        type: 'text',
+        class: 'input steer-bar-input',
+        placeholder: 'Post mid-flight steering note for next wave…',
+        value: steerNote,
+        disabled: steerBusy,
+        'aria-label': 'Live Director steering note',
+        dataset: { role: 'steer-input' },
+      });
+      const sendSteerBtn = el('button', {
+        type: 'button',
+        class: 'btn btn-sm btn-primary',
+        text: steerBusy ? 'Sending…' : 'Send Steer',
+        disabled: steerBusy || !steerNote.trim(),
+        onClick: () => submitSteer({ note: steerInput.value }),
+      });
+      const pauseWaveBtn = el('button', {
+        type: 'button',
+        class: 'btn btn-sm steer-pause-btn',
+        text: 'Pause After Wave',
+        disabled: steerBusy,
+        title: 'Request the Director to pause cleanly after the current wave completes',
+        onClick: () => submitSteer({ pauseAfterWave: true }),
+      });
+      steerInput.addEventListener('input', () => {
+        steerNote = steerInput.value;
+        sendSteerBtn.disabled = steerBusy || !steerNote.trim();
+      });
+      steerInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          if (!steerBusy && steerInput.value.trim()) {
+            submitSteer({ note: steerInput.value });
+          }
         }
-      }
-    });
+      });
 
-    const steerBar = el('div', {
-      class: `steer-bar${isRunning ? ' is-live' : ''}`,
-      role: 'region',
-      'aria-label': 'Live Director Steer',
-    }, [
-      el('div', { class: 'steer-bar-label' }, [
-        el('span', { class: `steer-bar-dot${isRunning ? ' is-live' : ''}`, 'aria-hidden': 'true' }),
-        el('span', { class: 'mono text-xs', text: 'LIVE DIRECTOR STEER' }),
-        isRunning ? badge('in-flight', 'mint') : badge('inter-wave', 'default'),
-      ]),
-      el('div', { class: 'steer-bar-controls' }, [
-        steerInput,
-        sendSteerBtn,
-        pauseWaveBtn,
-      ]),
-      steerStatus ? el('div', { class: 'steer-bar-status' }, [
-        badge(steerStatus.tone === 'ok' ? 'queued' : steerStatus.tone === 'warn' ? 'pause' : 'error', steerStatus.tone),
-        el('span', { class: 'mono text-xs muted', text: steerStatus.text }),
-      ]) : null,
-    ]);
+      steerBar = el('div', {
+        class: `steer-bar${isRunning ? ' is-live' : ''}`,
+        role: 'region',
+        'aria-label': 'Live Director Steer',
+      }, [
+        el('div', { class: 'steer-bar-label' }, [
+          el('span', { class: `steer-bar-dot${isRunning ? ' is-live' : ''}`, 'aria-hidden': 'true' }),
+          el('span', { class: 'mono text-xs', text: 'LIVE DIRECTOR STEER' }),
+          isRunning ? badge('in-flight', 'mint') : badge('inter-wave', 'default'),
+        ]),
+        el('div', { class: 'steer-bar-controls' }, [
+          steerInput,
+          sendSteerBtn,
+          pauseWaveBtn,
+        ]),
+        steerStatus ? el('div', { class: 'steer-bar-status' }, [
+          badge(steerStatus.tone === 'ok' ? 'queued' : steerStatus.tone === 'warn' ? 'pause' : 'error', steerStatus.tone),
+          el('span', { class: 'mono text-xs muted', text: steerStatus.text }),
+        ]) : null,
+      ]);
+    }
 
     const head = el('div', { class: 'session-detail-head' }, [
       el('div', { class: 'session-detail-top' }, [
@@ -1381,14 +1569,33 @@ export async function mount(root, ctx, initialParam = '') {
     ]);
 
     const body = el('div', { class: 'session-detail-body', dataset: { role: 'detail-body' } });
+    const prevDagEl = preserveScroll ? detailContainer.querySelector('.dag-wrap') : null;
+    const prevDagLeft = prevDagEl ? prevDagEl.scrollLeft : 0;
+    const prevDagTop = prevDagEl ? prevDagEl.scrollTop : 0;
+    const prevWfEl = preserveScroll ? detailContainer.querySelector('.wf-list') : null;
+    const prevWfTop = prevWfEl ? prevWfEl.scrollTop : 0;
+    const prevTrEl = preserveScroll ? detailContainer.querySelector('.transcript-feed') : null;
+    const prevTrTop = prevTrEl ? prevTrEl.scrollTop : 0;
+
     replace(detailContainer, head, body);
-    if (wasSteerFocused && !steerBusy) {
+    if (wasSteerFocused && steerInput && !steerBusy) {
       steerInput.focus({ preventScroll: true });
       if (prevSelStart !== null && prevSelEnd !== null) {
         try { steerInput.setSelectionRange(prevSelStart, prevSelEnd); } catch { /* ignore */ }
       }
     }
     renderDetailBody(preserveScroll);
+    if (preserveScroll) {
+      const nextDagEl = detailContainer.querySelector('.dag-wrap');
+      if (nextDagEl) {
+        nextDagEl.scrollLeft = prevDagLeft;
+        nextDagEl.scrollTop = prevDagTop;
+      }
+      const nextWfEl = detailContainer.querySelector('.wf-list');
+      if (nextWfEl && prevWfTop) nextWfEl.scrollTop = prevWfTop;
+      const nextTrEl = detailContainer.querySelector('.transcript-feed');
+      if (nextTrEl && !followLive && prevTrTop) nextTrEl.scrollTop = prevTrTop;
+    }
   };
 
   const loadSession = async (id, { preserveScroll = false } = {}) => {
@@ -1424,10 +1631,18 @@ export async function mount(root, ctx, initialParam = '') {
     selectedId = id;
     waterfallData = null;
     graphData = null;
+    dagWrapEl = null;
+    dagRenderedSig = '';
     replayEvents = null;
     checkpointsData = null;
     checkpointsError = '';
     transcript = [];
+    transcriptFeedEl = null;
+    transcriptCountEl = null;
+    transcriptChipsHost = null;
+    transcriptFollowBtn = null;
+    transcriptEmptyVisible = false;
+    seenTranscriptKinds.clear();
     steerNote = '';
     steerBusy = false;
     steerStatus = null;
@@ -1525,14 +1740,37 @@ export async function mount(root, ctx, initialParam = '') {
           selectSession(ctx.state.sessions[0].id, false);
         } else {
           renderList();
+          const updated = (ctx.state.sessions || []).find((s) => s.id === selectedId);
+          if (updated && waterfallData?.session) {
+            const prevStatus = String(waterfallData.session.status || '');
+            const nextStatus = String(updated.status || '');
+            if (prevStatus !== nextStatus) {
+              waterfallData.session.status = nextStatus;
+              if (activeTab !== 'replay' && activeTab !== 'compare') {
+                renderDetail(true);
+              }
+            }
+          }
+          if (activeTab === 'dag' && selectedId) {
+            refreshDAGInPlace();
+          }
         }
       } else if (eventName === 'trajectory' && payload?.session_id === selectedId) {
-        // Incremental ring buffer append for Transcript
+        // Incremental ring buffer append for Transcript (O(1) DOM append)
         transcript.push(payload);
         if (transcript.length > MAX_TRANSCRIPT) {
           transcript.splice(0, transcript.length - MAX_TRANSCRIPT);
         }
-        if (activeTab === 'transcript') renderTranscriptRows();
+        if (activeTab === 'transcript') appendTranscriptEvent(payload);
+        if (activeTab === 'dag') {
+          if (payload.subtask_id) {
+            const inferred = inferSubtaskStatusFromEvent(payload);
+            if (inferred) {
+              patchDAGNode(payload.subtask_id, inferred, payload?.payload?.worker || '');
+            }
+          }
+          refreshDAGInPlace();
+        }
         if (activeTab === 'waterfall') debouncedRefresh();
       }
     },
@@ -1549,7 +1787,8 @@ export async function mount(root, ctx, initialParam = '') {
         }
       } else if (key === 'f' && activeTab === 'transcript') {
         followLive = !followLive;
-        renderDetailBody(false);
+        syncFollowButton();
+        if (followLive && transcriptFeedEl) transcriptFeedEl.scrollTop = transcriptFeedEl.scrollHeight;
         return true;
       } else if (activeTab === 'replay' && replayEvents?.length) {
         if (e.key === ' ') {

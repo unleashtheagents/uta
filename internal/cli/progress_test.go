@@ -732,3 +732,121 @@ func TestRenderer_TTYHeartbeatSpinnerAndCleanClear(t *testing.T) {
 		t.Errorf("expected transient spinner cleared with \\r\\x1b[2K before milestone, got %q", delta)
 	}
 }
+
+func TestProgress_TruncateRunesANSIClosesReset(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        string
+		limit     int
+		want      string
+		wantReset bool
+	}{
+		{
+			name:      "single_color_truncated",
+			in:        ansiRed + strings.Repeat("a", 40) + ansiReset,
+			limit:     8,
+			want:      ansiRed + "aaaaaaaa…" + ansiReset,
+			wantReset: true,
+		},
+		{
+			name:      "multi_segment_truncated_in_second_segment",
+			in:        ansiGreen + "✓ " + ansiReset + ansiDim + "gate passed: go test ./..." + ansiReset,
+			limit:     10,
+			want:      ansiGreen + "✓ " + ansiReset + ansiDim + "gate pas…" + ansiReset,
+			wantReset: true,
+		},
+		{
+			name:      "multi_segment_truncated_on_first_segment_boundary",
+			in:        ansiGreen + "✓ " + ansiReset + ansiDim + "gate passed" + ansiReset,
+			limit:     2,
+			want:      ansiGreen + "✓ …" + ansiReset,
+			wantReset: true,
+		},
+		{
+			name:      "multibyte_utf8_with_ansi",
+			in:        ansiYellow + "⚠ 日本語テスト長い文字列" + ansiReset,
+			limit:     5,
+			want:      ansiYellow + "⚠ 日本語…" + ansiReset,
+			wantReset: true,
+		},
+		{
+			name:      "unclosed_ansi_still_closes_on_truncate",
+			in:        ansiCyan + "unclosed long message",
+			limit:     8,
+			want:      ansiCyan + "unclosed…" + ansiReset,
+			wantReset: true,
+		},
+		{
+			name:      "ansi_string_within_visible_limit_untouched",
+			in:        ansiGreen + "short" + ansiReset,
+			limit:     5,
+			want:      ansiGreen + "short" + ansiReset,
+			wantReset: true,
+		},
+		{
+			name:      "plain_text_truncated_without_ansi",
+			in:        "hello world",
+			limit:     5,
+			want:      "hello…",
+			wantReset: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateRunes(tc.in, tc.limit)
+			if got != tc.want {
+				t.Errorf("truncateRunes(%q, %d) =\n  got:  %q\n  want: %q", tc.in, tc.limit, got, tc.want)
+			}
+			if tc.wantReset && !strings.HasSuffix(got, ansiReset) {
+				t.Errorf("truncated ANSI string must close with \\x1b[0m, got %q", got)
+			}
+			if !tc.wantReset && strings.Contains(got, "\x1b[") {
+				t.Errorf("plain string truncation must not inject ANSI escapes, got %q", got)
+			}
+		})
+	}
+}
+
+func TestProgress_InterjectANSINeverBleedsAndRefreshesWidth(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	var buf bytes.Buffer
+	r := NewRenderer(&buf, false)
+	if !r.color {
+		t.Skip("color autodetect disabled in this environment")
+	}
+
+	curWidth := 80
+	r.width = curWidth
+	r.widthFn = func() int { return curWidth }
+
+	r.handle(trajectory.Event{Kind: trajectory.GoalReceived, Ts: time.Now()})
+	// Simulate terminal shrinking mid-run (e.g. split pane / window resize).
+	curWidth = 24
+	before := buf.Len()
+	r.handle(trajectory.Event{
+		Kind:    trajectory.BudgetExhausted,
+		Ts:      time.Now(),
+		Payload: mustJSON(t, map[string]any{"message": "token budget cap reached after many subtasks"}),
+	})
+	delta := buf.String()[before:]
+
+	// Find the interjected budget line (between the initial newline and the restored phase prompt).
+	lines := strings.Split(delta, "\n")
+	var interjectLine string
+	for _, ln := range lines {
+		if strings.Contains(ln, "✗ budget") {
+			interjectLine = ln
+			break
+		}
+	}
+	if interjectLine == "" {
+		t.Fatalf("expected interjected budget line in %q", delta)
+	}
+	if !strings.HasSuffix(interjectLine, "…"+ansiReset) {
+		t.Errorf("truncated ANSI interjection must end with …\\x1b[0m to prevent color bleed, got %q", interjectLine)
+	}
+	if r.width != 24 {
+		t.Errorf("expected renderer width refreshed to 24, got %d", r.width)
+	}
+}

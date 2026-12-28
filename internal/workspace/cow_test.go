@@ -10,6 +10,7 @@ import (
 )
 
 func TestCloneDirCoW_TreeAndIsolation(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	src := filepath.Join(root, "deps")
 	for i := 0; i < 20; i++ {
@@ -51,6 +52,7 @@ func TestCloneDirCoW_TreeAndIsolation(t *testing.T) {
 }
 
 func TestCloneDirCoW_ErrorsAndPartialCleanup(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 
 	// Empty paths rejected.

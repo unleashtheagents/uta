@@ -285,6 +285,7 @@ func newMissionRunCmd() *cobra.Command {
 		workerName    string
 		workdir       string
 		dryRun        bool
+		yes           bool
 		printJSONL    bool
 		callTimeout   time.Duration
 		resumeSession string
@@ -390,6 +391,7 @@ func newMissionRunCmd() *cobra.Command {
 				Cancel:          cancel,
 				Workdir:         workdir,
 				BudgetWallClock: budgetWallClock,
+				AutoApprove:     yes,
 				Surface:         principal.SurfaceCLI,
 			}, forMissionRequest(&req))
 			if perr != nil {
@@ -486,6 +488,7 @@ func newMissionRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&workerName, "worker", "", "default worker for agent fns without a worker clause (defaults to the first detected provider)")
 	cmd.Flags().StringVar(&workdir, "workdir", "", "working directory exposed to the workers (defaults to CWD / project root)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the execution plan without calling any agent")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "auto-approve interactive tool prompts (explicit deny rules, mission policy, sentinel, and sandbox still enforce)")
 	cmd.Flags().BoolVar(&printJSONL, "print-jsonl", false, "stream every trajectory event to stdout as JSONL")
 	cmd.Flags().DurationVar(&callTimeout, "call-timeout", 10*time.Minute, "timeout per agent fn call")
 	cmd.Flags().StringVar(&resumeSession, "resume-session", "", "replay a prior mission run from its journal: completed calls with matching prompts are recovered (not re-paid), only the frontier re-runs")
