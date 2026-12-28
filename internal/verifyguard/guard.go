@@ -115,6 +115,7 @@ type fileState struct {
 	size    int64
 	modNano int64
 	sum     [32]byte
+	binary  bool
 	// content is kept for files the guard may restore; nil otherwise.
 	content []byte
 	mode    fs.FileMode
@@ -180,14 +181,8 @@ func (g *Guard) Audit() (Report, error) {
 	err := g.walk(func(rel string, info fs.FileInfo, groups []int) error {
 		seen[rel] = true
 		before := g.base[rel]
-		// Ordinary source files (only subject to a limit) are numerous, so
-		// one that looks untouched is not read again. Check files are always
-		// read: a same-size edit within one timestamp tick of a coarse file
-		// system must not slip through.
-		if before != nil && before.content == nil &&
-			before.size == info.Size() && before.modNano == info.ModTime().UnixNano() {
-			return nil
-		}
+		// Always read and hash watched files so same-size/same-mtime edits
+		// cannot slip past limit checks.
 		now, err := g.read(rel, info, groups)
 		if err != nil {
 			return err
@@ -198,6 +193,28 @@ func (g *Guard) Audit() (Report, error) {
 			return nil
 		}
 		if before.sum == now.sum {
+			return nil
+		}
+		if !before.binary && now.binary {
+			grpName := ""
+			if len(before.groups) > 0 {
+				grpName = g.rules.groups[before.groups[0]].name
+			}
+			v := Violation{
+				Kind:   KindLimit,
+				Group:  grpName,
+				File:   rel,
+				Label:  "embedded NUL byte in watched text file",
+				Before: 0,
+				After:  1,
+			}
+			if before.content != nil {
+				if err := g.restore(rel, before); err != nil {
+					return err
+				}
+				v.Restored = true
+			}
+			rep.Violations = append(rep.Violations, v)
 			return nil
 		}
 		found := g.compare(rel, before, now)
@@ -226,6 +243,31 @@ func (g *Guard) Audit() (Report, error) {
 	sort.Strings(gone)
 	for _, rel := range gone {
 		before := g.base[rel]
+		// If a previously watched regular file was replaced by a symlink, flag
+		// it even for limit-only groups so symlinks cannot evade regex scanning.
+		if linfo, lerr := os.Lstat(filepath.Join(g.root, filepath.FromSlash(rel))); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			grpName := ""
+			if len(before.groups) > 0 {
+				grpName = g.rules.groups[before.groups[0]].name
+			}
+			v := Violation{
+				Kind:   KindLimit,
+				Group:  grpName,
+				File:   rel,
+				Label:  "watched file replaced by symlink",
+				Before: 0,
+				After:  1,
+			}
+			if before.content != nil {
+				_ = os.Remove(filepath.Join(g.root, filepath.FromSlash(rel)))
+				if err := g.restore(rel, before); err != nil {
+					return rep, err
+				}
+				v.Restored = true
+			}
+			rep.Violations = append(rep.Violations, v)
+			continue
+		}
 		v, ok := g.deleted(rel, before)
 		if !ok {
 			continue
@@ -338,6 +380,7 @@ func (g *Guard) read(rel string, info fs.FileInfo, groups []int) (*fileState, er
 	}
 	hold := false
 	binary := bytes.IndexByte(data, 0) >= 0
+	st.binary = binary
 	for i, gi := range groups {
 		grp := &g.rules.groups[gi]
 		if grp.holdsContent() {

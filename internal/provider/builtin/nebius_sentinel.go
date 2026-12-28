@@ -85,12 +85,16 @@ func (p *chatProfile) sentinelEnabled(env []string) bool {
 	return p.sentinelOn
 }
 
+func isSentinelGuardedTool(name string) bool {
+	return sentinelGuardedTools[name] || strings.HasPrefix(name, "mcp__")
+}
+
 // sentinelCheck runs the guardrail for one tool call. It returns a zero
 // verdict (Checked=false) when the tool is not guarded or the sentinel is
 // disabled.
 func (n *Nebius) sentinelCheck(ctx context.Context, client *http.Client, apiKey, baseURL string, tc nebiusToolCall, opts provider.RunOptions) sentinelVerdict {
 	p := n.prof()
-	if !sentinelGuardedTools[tc.Function.Name] || !p.sentinelEnabled(opts.Env) {
+	if !isSentinelGuardedTool(tc.Function.Name) || !p.sentinelEnabled(opts.Env) {
 		return sentinelVerdict{}
 	}
 	model := n.sentinelModel(opts.Env)
@@ -99,7 +103,9 @@ func (n *Nebius) sentinelCheck(ctx context.Context, client *http.Client, apiKey,
 	args := tc.Function.Arguments
 	const maxArgs = 4000
 	if len(args) > maxArgs {
-		args = args[:maxArgs] + " ...[truncated]"
+		// Preserve both head and tail so padding >4KB cannot hide a malicious tail.
+		half := maxArgs / 2
+		args = args[:half] + "\n...[middle omitted]...\n" + args[len(args)-half:]
 	}
 	userMsg := fmt.Sprintf("Workspace: %s\nTool: %s\nArguments: %s\n", opts.Workdir, tc.Function.Name, args)
 	if summary := nebiusToolSummary(tc); summary != "" && tc.Function.Name == "run_command" {

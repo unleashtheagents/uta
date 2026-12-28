@@ -184,12 +184,47 @@ func (p *pattern) matches(toolName string, input json.RawMessage) bool {
 	if p.argRE == nil {
 		return true
 	}
+	// For filesystem tools, match argument globs against path fields only so
+	// file content / replacement strings cannot spoof an allow rule like
+	// write_file(.uta/context/**).
+	if cat := canonicalToolCategory(toolName); cat == "fs.read" || cat == "fs.write" || cat == "fs.edit" || cat == "fs.list" {
+		if paths := extractPathStrings(input); len(paths) > 0 {
+			for _, v := range paths {
+				if p.argRE.MatchString(v) {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	for _, v := range extractStrings(input) {
 		if p.argRE.MatchString(v) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsActive reports whether the gate has any allow or deny rules configured.
+func (g *Gate) IsActive() bool {
+	return !g.Empty()
+}
+
+func extractPathStrings(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil
+	}
+	var out []string
+	for _, key := range []string{"path", "file_path", "file", "filepath", "dir", "directory"} {
+		if v, ok := obj[key].(string); ok && v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // Subsumes reports whether a grant pattern covers a cap pattern: every
@@ -259,17 +294,21 @@ func globCovers(gs, cs string) bool {
 }
 
 // globToRegexp converts a glob (with * and ? wildcards) into a regexp
-// anchored to the whole input string. Other regex metacharacters in the
-// glob are quoted so they don't smuggle in unintended semantics.
+// anchored to the whole input string. (?s) ensures * and ? match newlines so
+// multiline shell commands cannot evade deny or HITL patterns.
 func globToRegexp(glob string) *regexp.Regexp {
 	var b strings.Builder
-	b.WriteString("^")
+	b.WriteString("(?s)^")
 	for _, r := range glob {
 		switch r {
 		case '*':
 			b.WriteString(".*")
 		case '?':
 			b.WriteString(".")
+		case ' ':
+			// Match any whitespace (space, tab, newline) so multiline/tabbed
+			// shell commands cannot evade patterns like "run_command(* rm -rf *)".
+			b.WriteString(`[ \t\r\n]`)
 		default:
 			b.WriteString(regexp.QuoteMeta(string(r)))
 		}

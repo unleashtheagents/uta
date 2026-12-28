@@ -525,7 +525,10 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			Cancel:          runCancel,
 		})
 		go sent.Watch(runCtx, bus)
-		toolGate, _ := newToolGate(app, app.ProjectRoot, nil, strings.NewReader(""), io.Discard)
+		toolGate, tgErr := newToolGate(app, app.ProjectRoot, nil, strings.NewReader(""), io.Discard)
+		if tgErr != nil {
+			return mcp.ErrorResult("permissions policy error: " + tgErr.Error())
+		}
 		sup := engine.New(engine.Deps{
 			Store: app.Store, Blobs: app.Blobs, Recorder: recorder,
 			Bus: bus, Registry: app.Registry, Usage: app.Usage,
@@ -656,7 +659,10 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			Cancel:       runCancel,
 		})
 		go sent.Watch(runCtx, bus)
-		toolGate, _ := newToolGate(app, app.ProjectRoot, nil, strings.NewReader(""), io.Discard)
+		toolGate, tgErr := newToolGate(app, app.ProjectRoot, nil, strings.NewReader(""), io.Discard)
+		if tgErr != nil {
+			return mcp.ErrorResult("permissions policy error: " + tgErr.Error())
+		}
 		sup := engine.New(engine.Deps{
 			Store: app.Store, Blobs: app.Blobs,
 			Recorder:   recorder,
@@ -873,7 +879,10 @@ func runACPServer(ctx context.Context, app *App, in io.Reader, out, errOut io.Wr
 		})
 		go sent.Watch(runCtx, bus)
 
-		toolGate, _ := newToolGate(app, workdir, nil, strings.NewReader(""), io.Discard)
+		toolGate, tgErr := newToolGate(app, workdir, nil, strings.NewReader(""), io.Discard)
+		if tgErr != nil {
+			return acp.PromptRunResult{}, fmt.Errorf("permissions policy error: %w", tgErr)
+		}
 		sup := engine.New(engine.Deps{
 			Store:      app.Store,
 			Blobs:      app.Blobs,

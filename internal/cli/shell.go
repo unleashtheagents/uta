@@ -1162,7 +1162,10 @@ func (s *utaShell) RunMissionFile(parent context.Context, path string, checkOnly
 	var rr engine.RunRequest
 	engine.ApplyProfile(&rr, s.mode)
 	env := append(rr.Env, s.app.ProjectSubtaskEnv()...)
-	toolGate, _ := newToolGate(s.app, s.effectiveWorkdir(), s.preApprove, s.stdin, s.errw)
+	toolGate, tgErr := newToolGate(s.app, s.effectiveWorkdir(), s.preApprove, s.stdin, s.errw)
+	if tgErr != nil {
+		return fmt.Errorf("permissions policy error: %w", tgErr)
+	}
 
 	res, err := sup.RunMission(ctx, engine.MissionRequest{
 		Program:       prog,

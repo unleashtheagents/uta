@@ -1062,6 +1062,7 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 	if maxRetries <= 0 {
 		maxRetries = 1
 	}
+	gate := capability.NewGate(req.AllowedTools, req.DeniedTools)
 	opts := provider.RunOptions{
 		Workdir:         req.Workdir,
 		Env:             req.Env,
@@ -1071,9 +1072,8 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 		MaxRetries:      maxRetries,
 		MCPConfigPath:   req.MCPConfigPath,
 		Role:            roleFromContext(ctx),
-		ToolGate:        scopeToolGate(req.ToolGate, sessionID, subtaskID, req.isolated),
+		ToolGate:        scopeToolGate(req.ToolGate, gate, sessionID, subtaskID, req.isolated),
 	}
-	gate := capability.NewGate(req.AllowedTools, req.DeniedTools)
 	hState := hitlStateFromContext(ctx)
 	if hState == nil {
 		// Defensive fallback for callers that don't go through Supervisor.Run
@@ -1784,21 +1784,22 @@ func (s *Supervisor) compactOutcomes(ctx context.Context, sessionID string, prov
 }
 
 // scopedToolGate stamps the session and subtask ids onto every request
-// before handing it to the caller's gate, so checkpoints and prompts can
-// name the run they belong to.
+// before handing it to the caller's gate, and enforces MissionProfile
+// capability allow/deny rules synchronously pre-execution.
 type scopedToolGate struct {
 	inner     provider.ToolGate
+	capGate   *capability.Gate
 	sessionID string
 	subtaskID string
 	// isolated: the calls run in a subtask's private workspace.
 	isolated bool
 }
 
-func scopeToolGate(g provider.ToolGate, sessionID, subtaskID string, isolated bool) provider.ToolGate {
-	if g == nil {
+func scopeToolGate(g provider.ToolGate, capGate *capability.Gate, sessionID, subtaskID string, isolated bool) provider.ToolGate {
+	if g == nil && !capGate.IsActive() {
 		return nil
 	}
-	return &scopedToolGate{inner: g, sessionID: sessionID, subtaskID: subtaskID, isolated: isolated}
+	return &scopedToolGate{inner: g, capGate: capGate, sessionID: sessionID, subtaskID: subtaskID, isolated: isolated}
 }
 
 func (g *scopedToolGate) stamp(req provider.ToolRequest) provider.ToolRequest {
@@ -1815,9 +1816,33 @@ func (g *scopedToolGate) stamp(req provider.ToolRequest) provider.ToolRequest {
 }
 
 func (g *scopedToolGate) Check(ctx context.Context, req provider.ToolRequest) (provider.ToolDecision, error) {
-	return g.inner.Check(ctx, g.stamp(req))
+	stamped := g.stamp(req)
+	if g.capGate.IsActive() {
+		args := json.RawMessage(stamped.Arguments)
+		if !json.Valid(args) {
+			args = json.RawMessage("{}")
+		}
+		if dec, rule := g.capGate.Inspect(stamped.Tool, args); dec == capability.Deny {
+			reason := "blocked by mission profile capability gate"
+			if rule != "" {
+				reason += " (" + rule + ")"
+			}
+			return provider.ToolDecision{
+				Allow:  false,
+				Reason: reason,
+				Source: "profile",
+			}, nil
+		}
+	}
+	if g.inner == nil {
+		return provider.ToolDecision{Allow: true, Reason: "allowed by mission profile", Source: "profile"}, nil
+	}
+	return g.inner.Check(ctx, stamped)
 }
 
 func (g *scopedToolGate) After(ctx context.Context, req provider.ToolRequest, output string, isErr bool) string {
+	if g.inner == nil {
+		return ""
+	}
 	return g.inner.After(ctx, g.stamp(req), output, isErr)
 }

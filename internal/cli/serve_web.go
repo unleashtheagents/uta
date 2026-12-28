@@ -652,8 +652,12 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 			})
 			go sent.Watch(runCtx, bus)
 
-			workdir := app.ProjectRoot
-			toolGate, _ := newToolGate(app, workdir, nil, strings.NewReader(""), io.Discard)
+			workdir := app.EffectiveWorkdir("")
+			toolGate, tgErr := newToolGate(app, workdir, nil, strings.NewReader(""), io.Discard)
+			if tgErr != nil {
+				fmt.Fprintf(errOut, "[uta web] fork run refused due to permissions policy error: %v\n", tgErr)
+				return
+			}
 			sup := engine.New(engine.Deps{
 				Store:      app.Store,
 				Blobs:      app.Blobs,
@@ -781,8 +785,12 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 			})
 			go sent.Watch(runCtx, bus)
 
-			workdir := app.ProjectRoot
-			toolGate, _ := newToolGate(app, workdir, nil, strings.NewReader(""), io.Discard)
+			workdir := app.EffectiveWorkdir("")
+			toolGate, tgErr := newToolGate(app, workdir, nil, strings.NewReader(""), io.Discard)
+			if tgErr != nil {
+				fmt.Fprintf(errOut, "[uta web] fork run refused due to permissions policy error: %v\n", tgErr)
+				return
+			}
 			sup := engine.New(engine.Deps{
 				Store:      app.Store,
 				Blobs:      app.Blobs,

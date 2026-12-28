@@ -80,13 +80,19 @@ func (g *toolGate) preApproved(tool string) bool {
 	return g.preApprove["*"] || g.preApprove[tool] || g.preApprove["all"]
 }
 
+func (g *toolGate) getPolicy() *policy.Policy {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.policy
+}
+
 // Check implements provider.ToolGate.
 func (g *toolGate) Check(ctx context.Context, req provider.ToolRequest) (provider.ToolDecision, error) {
 	decision := g.decide(ctx, req)
 	if !decision.Allow {
 		return decision, nil
 	}
-	if block, warnings := g.policy.RunPreHooks(ctx, g.hookEnv(req, "", false)); block != nil || len(warnings) > 0 {
+	if block, warnings := g.getPolicy().RunPreHooks(ctx, g.hookEnv(req, "", false)); block != nil || len(warnings) > 0 {
 		for _, w := range warnings {
 			fmt.Fprintf(g.errw, "[uta] pre_tool hook %q exited %d: %s\n", w.Hook.Run, w.Exit, firstLine(w.Output))
 		}
@@ -114,7 +120,7 @@ func (g *toolGate) decide(ctx context.Context, req provider.ToolRequest) provide
 	if !json.Valid(args) {
 		args = json.RawMessage("{}")
 	}
-	verdict, rule := g.policy.Decide(req.Tool, args)
+	verdict, rule := g.getPolicy().Decide(req.Tool, args)
 	switch verdict {
 	case policy.Deny:
 		return provider.ToolDecision{Allow: false, Reason: "matches deny rule " + rule, Source: "policy"}
@@ -223,7 +229,7 @@ func (g *toolGate) rulesFile() string {
 // After implements provider.ToolGate: post hooks whose exit status is 2
 // feed their output back to the model.
 func (g *toolGate) After(ctx context.Context, req provider.ToolRequest, output string, isErr bool) string {
-	feedback, warnings := g.policy.RunPostHooks(ctx, g.hookEnv(req, output, isErr))
+	feedback, warnings := g.getPolicy().RunPostHooks(ctx, g.hookEnv(req, output, isErr))
 	for _, w := range warnings {
 		fmt.Fprintf(g.errw, "[uta] post_tool hook %q exited %d: %s\n", w.Hook.Run, w.Exit, firstLine(w.Output))
 	}

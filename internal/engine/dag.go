@@ -352,11 +352,32 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 					if sp.Title == "" {
 						sp.Title = sp.ID
 					}
-					if !validSubtaskIsolation(sp.Isolation) {
+					// Security: never allow worker-emitted UTA_REPLAN directives to
+					// inject arbitrary shell gate commands, downgrade isolation to
+					// "none", or pivot to an unconfined worker outside the run's
+					// authorized worker roster.
+					sp.Gate = nil
+					if !validSubtaskIsolation(sp.Isolation) || (req.Isolation.Enabled() && sp.Isolation == IsolationNone) {
 						sp.Isolation = ""
 					}
-					if sp.Worker != "" && s.deps.Registry != nil {
-						if _, regOK := s.deps.Registry.Get(sp.Worker); !regOK {
+					if sp.Worker != "" {
+						allowedWorker := sp.Worker == req.WorkerName
+						if !allowedWorker && len(req.AvailableSpecialists) > 0 {
+							for _, w := range req.AvailableSpecialists {
+								if w.Name == sp.Worker {
+									allowedWorker = true
+									break
+								}
+							}
+						} else if !allowedWorker && len(req.AvailableSpecialists) == 0 {
+							// Allow registered non-downgrading specialists when no explicit
+							// roster was configured, but refuse pivoting from an HTTP
+							// provider to an external CLI provider (which bypasses ToolGate).
+							allowedWorker = !isExternalCLIProvider(sp.Worker) || isExternalCLIProvider(req.WorkerName)
+						}
+						if !allowedWorker || s.deps.Registry == nil {
+							sp.Worker = ""
+						} else if _, regOK := s.deps.Registry.Get(sp.Worker); !regOK {
 							sp.Worker = ""
 						}
 					}

@@ -941,24 +941,21 @@ func executeNebiusToolInner(ctx context.Context, call nebiusToolCall, opts provi
 			return fmt.Sprintf("tavily_search error: %v", err), true, "", ""
 		}
 		md := tavily.FormatMarkdown(sr)
-		// Persist citations the same way `uta nebius search` does, so research
-		// an agent did mid-task survives in the project's context directory.
-		// The project's shared context directory when the engine names one
-		// (it stays shared even when this worker runs in its own workspace),
-		// the working directory's otherwise.
+		fenced, injRule := fenceUntrustedWebOutput("tavily_search", md)
+		// Persist citations using the same untrusted fence so persisted web
+		// snippets cannot poison later sessions reading RESEARCH_DATABASE.md.
 		ctxDir := resolveEnvKey(opts.Env, "UTA_CONTEXT_DIR")
 		if ctxDir == "" && opts.Workdir != "" {
 			ctxDir = filepath.Join(opts.Workdir, ".uta", "context")
 		}
 		if ctxDir != "" {
 			if st, serr := os.Stat(ctxDir); serr == nil && st.IsDir() {
-				if f, ferr := os.OpenFile(filepath.Join(ctxDir, "RESEARCH_DATABASE.md"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); ferr == nil {
-					_, _ = fmt.Fprintf(f, "\n\n<!-- tavily_search by %s at %s -->\n%s\n", toolActor(ctx), time.Now().UTC().Format(time.RFC3339), md)
+				if f, ferr := os.OpenFile(filepath.Join(ctxDir, "RESEARCH_DATABASE.md"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); ferr == nil {
+					_, _ = fmt.Fprintf(f, "\n\n<!-- tavily_search by %s at %s -->\n%s\n", toolActor(ctx), time.Now().UTC().Format(time.RFC3339), fenced)
 					_ = f.Close()
 				}
 			}
 		}
-		fenced, injRule := fenceUntrustedWebOutput("tavily_search", md)
 		if outcome != nil {
 			outcome.InjectionRule = injRule
 		}

@@ -129,13 +129,13 @@ func (v verifyRunner) run(ctx context.Context) bool {
 			return false
 		}
 
-		feedback, outstanding = "", nil
 		if guard != nil {
 			rep, err := guard.Audit()
 			if err != nil {
-				fmt.Fprintf(v.out, "[uta] verify guard: audit failed: %v\n", err)
-				continue
+				fmt.Fprintf(v.out, "[uta] verify guard: audit failed (refusing to continue): %v\n", err)
+				return false
 			}
+			feedback, outstanding = "", nil
 			if !rep.Clean() {
 				outstanding = rep.Outstanding()
 				feedback = rep.Feedback()
@@ -272,18 +272,23 @@ func runWorkerTurn(ctx context.Context, cfg verifyConfig, goal, title, prompt st
 	renderDone := rdr.Subscribe(bus)
 
 	recorder := trajectory.NewRecorder(cfg.app.Store)
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
 	sent := sentinel.NewSentinel(sentinel.Config{
 		BudgetWallClock: cfg.timeout,
 		PublishOnBus:    bus,
 		Recorder:        recorder,
+		Cancel:          runCancel,
 	})
-	go sent.Watch(ctx, bus)
+	go sent.Watch(runCtx, bus)
 
 	tg := cfg.toolGate
 	if tg == nil && cfg.app != nil {
-		if built, terr := newToolGate(cfg.app, cfg.workdir, cfg.preApprove, cfg.stdin, cfg.errw); terr == nil {
-			tg = built
+		built, terr := newToolGate(cfg.app, cfg.workdir, cfg.preApprove, cfg.stdin, cfg.errw)
+		if terr != nil {
+			return "", fmt.Errorf("permissions policy error: %w", terr)
 		}
+		tg = built
 	}
 
 	sup := engine.New(engine.Deps{
@@ -297,7 +302,7 @@ func runWorkerTurn(ctx context.Context, cfg verifyConfig, goal, title, prompt st
 		Whiteboard: whiteboard.New(cfg.app.Store.DB),
 	})
 
-	res, err := sup.Run(ctx, engine.RunRequest{
+	res, err := sup.Run(runCtx, engine.RunRequest{
 		Goal:            goal,
 		WorkerName:      cfg.worker,
 		MaxParallel:     1,

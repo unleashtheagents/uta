@@ -223,6 +223,7 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 	defer hitlCancel(nil)
 	subCtx = withRunCancel(hitlCtx, hitlCancel)
 
+	gate := capability.NewGate(req.AllowedTools, req.DeniedTools)
 	opts := provider.RunOptions{
 		Workdir:         req.Workdir,
 		Env:             req.Env,
@@ -230,9 +231,8 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 		PreApproveTools: req.PreApproveTools,
 		DeniedTools:     req.DeniedTools,
 		MCPConfigPath:   req.MCPConfigPath,
-		ToolGate:        scopeToolGate(req.ToolGate, newSession, subtaskID, false),
+		ToolGate:        scopeToolGate(req.ToolGate, gate, newSession, subtaskID, false),
 	}
-	gate := capability.NewGate(req.AllowedTools, req.DeniedTools)
 	// HITL state mirrors what Supervisor.Run installs: the approver,
 	// trigger patterns, severity, and token threshold flow from the
 	// request (which was populated from the active MissionProfile via

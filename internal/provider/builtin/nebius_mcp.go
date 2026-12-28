@@ -288,7 +288,8 @@ func (n *Nebius) callMCPTool(ctx context.Context, call nebiusToolCall, opts prov
 		if out == "" {
 			out = "(no content)"
 		}
-		return nebiusToolOutcome{Output: out, IsErr: res.IsError}
+		fenced, injRule := fenceUntrustedWebOutput("mcp:"+spec.Name+"/"+realName, out)
+		return nebiusToolOutcome{Output: fenced, IsErr: res.IsError, InjectionRule: injRule}
 	}
 	return nebiusToolOutcome{Output: "mcp error: no server named " + server + " in the MCP config", IsErr: true}
 }

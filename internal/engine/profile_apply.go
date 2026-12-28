@@ -2,6 +2,7 @@ package engine
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/unleashtheagents/uta/internal/profile"
 )
@@ -144,6 +145,11 @@ func MergeProfileEnv(existing []string, in map[string]string) []string {
 func IntersectAllowedTools(user, allowed []string) []string {
 	if len(allowed) == 0 {
 		return user
+	}
+	for _, t := range user {
+		if t == "*" || strings.EqualFold(t, "all") {
+			return append([]string(nil), allowed...)
+		}
 	}
 	allowSet := make(map[string]struct{}, len(allowed))
 	for _, t := range allowed {

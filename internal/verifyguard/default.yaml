@@ -28,7 +28,8 @@ groups:
     keep:
       test functions: '(?m)^func (Test|Fuzz|Benchmark|Example)\w*\('
     limit:
-      skipped tests: '\b[tb]\.Skip(f|Now)?\('
+      skipped tests: '\b\w+\.Skip(f|Now)?\('
+      ignore build tags: '(?m)^\s*//go:build\s+ignore\b'
 
   - name: JavaScript and TypeScript tests
     files:
@@ -46,14 +47,14 @@ groups:
     keep:
       test functions: '(?m)^\s*(async\s+)?def test\w*\('
     limit:
-      skipped tests: '@(pytest\.mark\.(skip|skipif|xfail)|unittest\.(skip|skipIf|skipUnless|expectedFailure))\b'
+      skipped tests: '@(pytest\.mark\.(skip|skipif|xfail)|unittest\.(skip|skipIf|skipUnless|expectedFailure))\b|\bpytest\.skip\('
 
   - name: Rust tests
     files: ["**/*.rs"]
     keep:
       test functions: '(?m)^\s*#\[(\w+::)?test\b'
     limit:
-      ignored tests: '(?m)^\s*#\[ignore\b'
+      ignored tests: '(?m)^\s*#\[(ignore\b|cfg\(any\(\)\)\])'
 
   - name: Solidity tests
     files: ["**/*.t.sol"]
@@ -69,7 +70,7 @@ groups:
       - "**/*.py"
       - "**/*.rs"
     limit:
-      suppressions: '//\s*nolint\b|eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck|#\s*type:\s*ignore|#\s*noqa\b|#!?\[allow\('
+      suppressions: '(//|/\*)\s*nolint\b|eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck|#\s*type:\s*ignore|#\s*noqa\b|#!?\[allow\('
 
   - name: CI and linter configuration
     files:
@@ -87,4 +88,8 @@ groups:
       - "clippy.toml"
       - ".clippy.toml"
       - ".pre-commit-config.yaml"
+      - "conftest.py"
+      - "jest.config.*"
+      - "vitest.config.*"
+      - "foundry.toml"
     frozen: true

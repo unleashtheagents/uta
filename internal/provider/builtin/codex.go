@@ -77,7 +77,7 @@ func buildCodexArgs(opts provider.RunOptions, resumeID string) []string {
 	} else {
 		args = []string{"exec", "--json"}
 	}
-	if len(opts.PreApproveTools) > 0 {
+	if codexAllowsFullAuto(opts.PreApproveTools) {
 		args = append(args, "--full-auto")
 	}
 	if opts.Workdir != "" && resumeID == "" {
@@ -86,6 +86,19 @@ func buildCodexArgs(opts provider.RunOptions, resumeID string) []string {
 	args = append(args, opts.ExtraArgs...)
 	args = append(args, "-") // read prompt from stdin to avoid argv E2BIG
 	return args
+}
+
+// codexAllowsFullAuto returns true only when PreApproveTools explicitly
+// grants wildcard or shell-execution approval — narrow read-only pre-approvals
+// (e.g. --pre-approve Read) must not escalate Codex to --full-auto.
+func codexAllowsFullAuto(preApprove []string) bool {
+	for _, tool := range preApprove {
+		t := strings.ToLower(strings.TrimSpace(tool))
+		if t == "*" || t == "all" || t == "bash" || t == "run_command" || t == "shell" {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Codex) RunHeadless(ctx context.Context, prompt string, opts provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
