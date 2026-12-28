@@ -2,14 +2,16 @@ package engine
 
 import (
 	"errors"
-	"fmt"
 	"os"
-	"os/exec"
-	"runtime"
 	"strings"
+	"time"
 )
 
 var errCoWUnsupported = errors.New("copy-on-write reflink clone unsupported on this filesystem")
+
+// cowCloneTimeout bounds subprocess-based CoW clones (Linux cp --reflink=always)
+// so a stalled or slow filesystem can never wedge workspace hydration.
+const cowCloneTimeout = 15 * time.Second
 
 // cowHydrationEnabled reports whether Copy-on-Write dependency cloning is
 // enabled for an isolated workspace via UTA_ISOLATION_COW=1 (either in the
@@ -33,27 +35,6 @@ func isTruthyEnv(v string) bool {
 // into tmpDst. Tests may override this variable via a localized helper to
 // verify clean fallback when a filesystem rejects reflinks partway through.
 var cowClonerFunc = runOSCoWClone
-
-func runOSCoWClone(src, tmpDst string) error {
-	switch runtime.GOOS {
-	case "darwin":
-		// APFS clonefile(2) tree clone: near-instant metadata copy, zero extra blocks.
-		cmd := exec.Command("cp", "-cR", src, tmpDst)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("cp -cR: %w (%s)", err, strings.TrimSpace(string(out)))
-		}
-		return nil
-	case "linux":
-		// Btrfs / XFS FICLONE reflink tree clone; fails cleanly on ext4/tmpfs.
-		cmd := exec.Command("cp", "-R", "--reflink=always", src, tmpDst)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("cp -R --reflink=always: %w (%s)", err, strings.TrimSpace(string(out)))
-		}
-		return nil
-	default:
-		return errCoWUnsupported
-	}
-}
 
 // hydrateSingleDepCoWOrSymlink clones src to dst using Copy-on-Write reflinks
 // when cow==true and src is a real directory, falling back atomically and

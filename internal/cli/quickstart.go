@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
@@ -259,9 +260,19 @@ func pickRepoFocalTargets(tree []string) (primaryDir, docFile string) {
 	return "this repo", docFile
 }
 
+// quickstartUseColor enables ANSI color escapes only when writing directly to
+// a capable interactive terminal and neither --no-color nor NO_COLOR is set.
+func quickstartUseColor(out io.Writer, noColor bool) bool {
+	if noColor || os.Getenv("NO_COLOR") != "" || strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb") {
+		return false
+	}
+	f, ok := out.(*os.File)
+	return ok && isatty.IsTerminal(f.Fd())
+}
+
 func renderQuickstartSummary(out io.Writer, rep quickstartReport, noColor bool) {
 	bold, dim, green, cyan, yellow, reset := "\x1b[1m", "\x1b[2m", "\x1b[32m", "\x1b[36m", "\x1b[33m", "\x1b[0m"
-	if noColor {
+	if !quickstartUseColor(out, noColor) {
 		bold, dim, green, cyan, yellow, reset = "", "", "", "", "", ""
 	}
 

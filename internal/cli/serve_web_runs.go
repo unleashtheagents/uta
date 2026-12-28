@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	maxWebRunSubtasks  = 64
-	webRunStartTimeout = 3 * time.Second
+	maxWebRunSubtasks           = 64
+	webRunStartTimeout          = 3 * time.Second
+	defaultMaxConcurrentWebRuns = 8
 )
 
 // ---------------------------------------------------------------------------
@@ -41,10 +42,43 @@ type webActiveRun struct {
 type webActiveRunRegistry struct {
 	mu   sync.Mutex
 	runs map[string]*webActiveRun
+	sem  chan struct{}
 }
 
 func newWebActiveRunRegistry() *webActiveRunRegistry {
-	return &webActiveRunRegistry{runs: map[string]*webActiveRun{}}
+	return newWebActiveRunRegistryWithLimit(defaultMaxConcurrentWebRuns)
+}
+
+func newWebActiveRunRegistryWithLimit(limit int) *webActiveRunRegistry {
+	if limit <= 0 {
+		limit = defaultMaxConcurrentWebRuns
+	}
+	return &webActiveRunRegistry{
+		runs: map[string]*webActiveRun{},
+		sem:  make(chan struct{}, limit),
+	}
+}
+
+func (reg *webActiveRunRegistry) acquireSlot() bool {
+	if reg == nil || reg.sem == nil {
+		return true
+	}
+	select {
+	case reg.sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (reg *webActiveRunRegistry) releaseSlot() {
+	if reg == nil || reg.sem == nil {
+		return
+	}
+	select {
+	case <-reg.sem:
+	default:
+	}
 }
 
 func (reg *webActiveRunRegistry) register(run *webActiveRun) {
@@ -180,6 +214,11 @@ func handleWebRunLaunch(
 		modeProf = found
 	}
 
+	if !activeRuns.acquireSlot() {
+		writeJSONError(w, http.StatusTooManyRequests, "maximum concurrent web runs reached; cancel or wait for an active run to finish")
+		return
+	}
+
 	workdir := webWorkdir(app)
 	bus := trajectory.NewBus()
 	rec := trajectory.NewRecorder(app.Store)
@@ -233,6 +272,7 @@ func handleWebRunLaunch(
 	if err != nil {
 		cancelRun()
 		bus.Shutdown()
+		activeRuns.releaseSlot()
 		writeJSONError(w, http.StatusInternalServerError, "orchestration setup failed: "+err.Error())
 		return
 	}
@@ -296,6 +336,7 @@ func handleWebRunLaunch(
 			preamble.Close()
 			cancelRun()
 			bus.Shutdown()
+			activeRuns.releaseSlot()
 			hub.notify()
 		}()
 		res, rerr := sup.Run(runCtx, runReq)

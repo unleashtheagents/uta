@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/unleashtheagents/uta/internal/eval"
 	"github.com/unleashtheagents/uta/internal/store"
 )
@@ -200,13 +198,26 @@ func TestEvalExport_ProducesLoadableRedactedSuite(t *testing.T) {
 	app := newServeTestApp(t)
 	sid := seedDemoTrajectory(app)
 
-	suite, err := buildExportedEvalSuite(app, "demo-suite", []string{sid})
+	sess, err := app.Store.GetSession(sid)
 	if err != nil {
-		t.Fatalf("buildExportedEvalSuite: %v", err)
+		t.Fatalf("GetSession: %v", err)
 	}
-	raw, err := yaml.Marshal(suite)
+	subtasks, err := app.Store.SubtaskListBySession(sid, 0, 0)
 	if err != nil {
-		t.Fatalf("yaml.Marshal: %v", err)
+		t.Fatalf("SubtaskListBySession: %v", err)
+	}
+	events, err := app.Store.ListEvents(sid, 0, 0)
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+
+	suite, err := eval.ExportSessionSuite(sess, subtasks, events, eval.ExportOptions{Name: "demo-suite"})
+	if err != nil {
+		t.Fatalf("eval.ExportSessionSuite: %v", err)
+	}
+	raw, err := eval.MarshalSuiteYAML(suite)
+	if err != nil {
+		t.Fatalf("eval.MarshalSuiteYAML: %v", err)
 	}
 	outPath := filepath.Join(t.TempDir(), "exported.yaml")
 	if err := os.WriteFile(outPath, raw, 0o644); err != nil {

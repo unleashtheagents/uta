@@ -43,3 +43,75 @@ func TestParseCodexLine_ThreadMessageAndUsage(t *testing.T) {
 		t.Fatalf("usage = (%d, %d), want (420, 85)", inTok, outTok)
 	}
 }
+
+func TestBuildCodexArgs_NoFullAutoOverEscalation(t *testing.T) {
+	hasFullAuto := func(args []string) bool {
+		for _, a := range args {
+			if a == "--full-auto" {
+				return true
+			}
+		}
+		return false
+	}
+
+	cases := []struct {
+		name     string
+		opts     provider.RunOptions
+		wantAuto bool
+	}{
+		{
+			name:     "narrow read-only Read does NOT emit --full-auto",
+			opts:     provider.RunOptions{Workdir: "/work", PreApproveTools: []string{"Read"}},
+			wantAuto: false,
+		},
+		{
+			name:     "multiple read-only tools do NOT emit --full-auto",
+			opts:     provider.RunOptions{PreApproveTools: []string{"Read", "Grep", "Glob", "read_file"}},
+			wantAuto: false,
+		},
+		{
+			name:     "arg-restricted Bash does NOT emit --full-auto",
+			opts:     provider.RunOptions{PreApproveTools: []string{"Read", "Bash(go test *)", "write_file"}},
+			wantAuto: false,
+		},
+		{
+			name:     "shell alone without write does NOT emit --full-auto",
+			opts:     provider.RunOptions{PreApproveTools: []string{"Bash"}},
+			wantAuto: false,
+		},
+		{
+			name:     "write alone without shell does NOT emit --full-auto",
+			opts:     provider.RunOptions{PreApproveTools: []string{"write_file", "edit_file"}},
+			wantAuto: false,
+		},
+		{
+			name:     "wildcard PreApprove with read-only AllowedTools does NOT emit --full-auto",
+			opts:     provider.RunOptions{PreApproveTools: []string{"*"}, AllowedTools: []string{"Read", "read_file"}},
+			wantAuto: false,
+		},
+		{
+			name:     "explicit wildcard emits --full-auto",
+			opts:     provider.RunOptions{PreApproveTools: []string{"*"}},
+			wantAuto: true,
+		},
+		{
+			name:     "explicit Bash + write_file emits --full-auto",
+			opts:     provider.RunOptions{PreApproveTools: []string{"Bash", "write_file"}},
+			wantAuto: true,
+		},
+		{
+			name:     "explicit run_command + edit_file emits --full-auto",
+			opts:     provider.RunOptions{PreApproveTools: []string{"run_command", "edit_file"}},
+			wantAuto: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := buildCodexArgs(tc.opts, "")
+			if got := hasFullAuto(args); got != tc.wantAuto {
+				t.Errorf("has --full-auto = %v, want %v (args=%v)", got, tc.wantAuto, args)
+			}
+		})
+	}
+}

@@ -3,8 +3,10 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/unleashtheagents/uta/internal/provider"
@@ -153,5 +155,71 @@ func TestIsolation_CoWParallelWorkersMutateDepsWithoutAffectingMainOrMergingBack
 		if filepath.Base(ev) == "node_modules" {
 			t.Errorf("unexpected node_modules in workspace_integrated payload: %s", ev)
 		}
+	}
+}
+
+func TestRunOSCoWClone_ClonefileTreeAndIsolation(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "deps")
+	for i := 0; i < 20; i++ {
+		isoWrite(t, filepath.Join(src, fmt.Sprintf("pkg-%02d", i), "index.js"), fmt.Sprintf("v=%d\n", i))
+	}
+
+	dst := filepath.Join(root, "deps-clone")
+	err := runOSCoWClone(src, dst)
+	if err != nil {
+		if runtime.GOOS == "darwin" && errors.Is(err, errCoWUnsupported) {
+			t.Skipf("non-APFS volume: %v", err)
+		}
+		if runtime.GOOS != "darwin" {
+			t.Skipf("CoW unavailable on %s test FS: %v", runtime.GOOS, err)
+		}
+		t.Fatalf("runOSCoWClone on darwin failed: %v", err)
+	}
+
+	// Verify all cloned files match and mutations are isolated in both directions.
+	for i := 0; i < 20; i++ {
+		want := fmt.Sprintf("v=%d\n", i)
+		if got := isoRead(t, filepath.Join(dst, fmt.Sprintf("pkg-%02d", i), "index.js")); got != want {
+			t.Fatalf("cloned file %d = %q, want %q", i, got, want)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dst, "pkg-00", "index.js"), []byte("mutated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := isoRead(t, filepath.Join(src, "pkg-00", "index.js")); got != "v=0\n" {
+		t.Fatalf("source modified by clone mutation: got %q", got)
+	}
+
+	// Non-existent source must return an error without leaving dst behind.
+	badDst := filepath.Join(root, "bad-clone")
+	if err := runOSCoWClone(filepath.Join(root, "does-not-exist"), badDst); err == nil {
+		t.Fatal("expected error for missing source directory")
+	}
+}
+
+func BenchmarkRunOSCoWClone(b *testing.B) {
+	root := b.TempDir()
+	src := filepath.Join(root, "tree")
+	for i := 0; i < 500; i++ {
+		dir := filepath.Join(src, fmt.Sprintf("d%02d", i%25))
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%03d.js", i)), []byte("export default 1;\n"), 0o644)
+	}
+	probe := filepath.Join(root, "probe")
+	if err := runOSCoWClone(src, probe); err != nil {
+		b.Skipf("CoW unsupported in benchmark dir: %v", err)
+	}
+	_ = os.RemoveAll(probe)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dst := filepath.Join(root, fmt.Sprintf("clone-%d", i))
+		if err := runOSCoWClone(src, dst); err != nil {
+			b.Fatalf("runOSCoWClone: %v", err)
+		}
+		b.StopTimer()
+		_ = os.RemoveAll(dst)
+		b.StartTimer()
 	}
 }

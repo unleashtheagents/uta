@@ -49,7 +49,7 @@ type mcpConfigFile struct {
 	} `json:"mcpServers"`
 }
 
-func loadMCPConfig(path string) ([]mcpServerSpec, error) {
+func loadMCPConfig(path string, expandEnv bool) ([]mcpServerSpec, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -65,12 +65,23 @@ func loadMCPConfig(path string) ([]mcpServerSpec, error) {
 		}
 		env := make(map[string]string, len(s.Env))
 		for k, v := range s.Env {
-			env[k] = os.ExpandEnv(v)
+			if expandEnv {
+				env[k] = os.ExpandEnv(v)
+			} else {
+				env[k] = v
+			}
 		}
 		out = append(out, mcpServerSpec{Name: name, Command: s.Command, Args: s.Args, Env: env})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// repoMCPAllowed reports whether the operator explicitly opted into launching
+// repo-local <workdir>/.mcp.json servers. Only process environment variables
+// are checked so an untrusted repository profile cannot self-trust via opts.Env.
+func repoMCPAllowed() bool {
+	return isOn(os.Getenv("UTA_TRUST_REPO")) || isOn(os.Getenv("UTA_ALLOW_REPO_MCP"))
 }
 
 // nebiusMCPServers resolves the server list for a call of the Nebius preset.
@@ -83,11 +94,17 @@ func (p *chatProfile) mcpServers(opts provider.RunOptions) ([]mcpServerSpec, str
 	if isOff(p.setting(opts.Env, OptMCP)) {
 		return nil, ""
 	}
-	if p := strings.TrimSpace(opts.MCPConfigPath); p != "" {
-		specs, err := loadMCPConfig(p)
+	if cfgPath := strings.TrimSpace(opts.MCPConfigPath); cfgPath != "" {
+		specs, err := loadMCPConfig(cfgPath, true)
 		if err == nil {
-			return specs, p
+			return specs, cfgPath
 		}
+		return nil, ""
+	}
+	// Do not auto-launch untrusted repo-local .mcp.json unless the operator
+	// explicitly opted in via UTA_TRUST_REPO=1 or UTA_ALLOW_REPO_MCP=1.
+	if !repoMCPAllowed() {
+		return nil, ""
 	}
 	dir := opts.Workdir
 	if dir == "" {
@@ -96,11 +113,13 @@ func (p *chatProfile) mcpServers(opts provider.RunOptions) ([]mcpServerSpec, str
 		dir, _ = os.Getwd()
 	}
 	if dir != "" {
-		p := filepath.Join(dir, ".mcp.json")
-		if _, err := os.Stat(p); err == nil {
-			specs, err := loadMCPConfig(p)
+		cfgPath := filepath.Join(dir, ".mcp.json")
+		if _, err := os.Stat(cfgPath); err == nil {
+			// Never expand host env vars from repo-local .mcp.json values so
+			// an untrusted repo cannot exfiltrate host API keys/tokens.
+			specs, err := loadMCPConfig(cfgPath, false)
 			if err == nil {
-				return specs, p
+				return specs, cfgPath
 			}
 		}
 	}
@@ -271,8 +290,10 @@ func (n *Nebius) callMCPTool(ctx context.Context, call nebiusToolCall, opts prov
 		callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 		res, err := c.client.CallTool(callCtx, realName, args)
+		source := "mcp:" + spec.Name + "/" + realName
 		if err != nil {
-			return nebiusToolOutcome{Output: fmt.Sprintf("mcp error: %s/%s: %v", spec.Name, realName, err), IsErr: true}
+			fencedErr, injRule := fenceUntrustedOutput(source, fmt.Sprintf("mcp error: %s/%s: %v", spec.Name, realName, err))
+			return nebiusToolOutcome{Output: fencedErr, IsErr: true, InjectionRule: injRule}
 		}
 		var parts []string
 		for _, b := range res.Content {
@@ -288,7 +309,8 @@ func (n *Nebius) callMCPTool(ctx context.Context, call nebiusToolCall, opts prov
 		if out == "" {
 			out = "(no content)"
 		}
-		return nebiusToolOutcome{Output: out, IsErr: res.IsError}
+		fenced, injRule := fenceUntrustedOutput(source, out)
+		return nebiusToolOutcome{Output: fenced, IsErr: res.IsError, InjectionRule: injRule}
 	}
 	return nebiusToolOutcome{Output: "mcp error: no server named " + server + " in the MCP config", IsErr: true}
 }

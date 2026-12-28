@@ -202,7 +202,8 @@ func TestVerifyCommandRunsInTheSandbox(t *testing.T) {
 		t.Error("closing the app must take its sandbox out of use")
 	}
 
-	// checks: false in the project's rules, and the command runs as before.
+	// checks: false in a trusted project's rules, and the command runs as before.
+	t.Setenv("UTA_TRUST_REPO", "1")
 	os.MkdirAll(filepath.Join(work, ".uta"), 0o755)
 	os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte("checks: false\n"), 0o644)
 	app, err = newApp(context.Background())
@@ -366,6 +367,7 @@ func TestSandboxShowNamesSecretFiles(t *testing.T) {
 // --provider shows, explains and runs what applies to a provider's CLI.
 func TestSandboxForAProvider(t *testing.T) {
 	work := sandboxEnv(t)
+	t.Setenv("UTA_TRUST_REPO", "1")
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -430,6 +432,7 @@ func TestSandboxForAProvider(t *testing.T) {
 
 func TestSandboxShowsTheHosts(t *testing.T) {
 	work := sandboxEnv(t)
+	t.Setenv("UTA_TRUST_REPO", "1")
 	if err := os.MkdirAll(filepath.Join(work, ".uta"), 0o755); err != nil {
 		t.Fatal(err)
 	}

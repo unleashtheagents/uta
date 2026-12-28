@@ -19,6 +19,7 @@ package capability
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -51,6 +52,7 @@ type Gate struct {
 type pattern struct {
 	raw      string
 	toolName string
+	toolRE   *regexp.Regexp // non-nil when toolName contains * or ? wildcards
 	argGlob  string         // raw arg glob, "" when absent — kept for Subsumes
 	argRE    *regexp.Regexp // nil when the pattern has no (arg-glob) section
 }
@@ -107,6 +109,32 @@ func (g *Gate) Inspect(toolName string, input json.RawMessage) (Decision, string
 	return Deny, ""
 }
 
+// AllowsToolName reports whether the named tool can possibly be permitted by
+// this gate: it returns false when a bare (tool-name-only) deny pattern blocks
+// every invocation of the tool, or when an allow-list is configured and no
+// allow pattern matches the tool name (regardless of argument glob).
+// Argument globs are still enforced synchronously by Inspect before execution.
+func (g *Gate) AllowsToolName(toolName string) bool {
+	if g == nil || g.Empty() {
+		return true
+	}
+	toolName = strings.TrimSpace(toolName)
+	for _, p := range g.deny {
+		if p.argRE == nil && p.matchesTool(toolName) {
+			return false
+		}
+	}
+	if len(g.allow) == 0 {
+		return true
+	}
+	for _, p := range g.allow {
+		if p.matchesTool(toolName) {
+			return true
+		}
+	}
+	return false
+}
+
 func parsePattern(s string) *pattern {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -141,6 +169,9 @@ func parsePattern(s string) *pattern {
 	if p.toolName == "" {
 		return nil
 	}
+	if strings.ContainsAny(p.toolName, "*?") {
+		p.toolRE = globToRegexp(strings.ToLower(p.toolName))
+	}
 	return p
 }
 
@@ -150,9 +181,9 @@ func canonicalToolCategory(name string) string {
 		return "exec.cmd"
 	case "read", "read_file":
 		return "fs.read"
-	case "edit", "edit_file":
+	case "edit", "edit_file", "multiedit":
 		return "fs.edit"
-	case "write", "write_file":
+	case "write", "write_file", "notebookedit":
 		return "fs.write"
 	case "grep", "search_files":
 		return "fs.search"
@@ -169,6 +200,36 @@ func canonicalToolCategory(name string) string {
 	}
 }
 
+func isPathLikeTool(name string) bool {
+	switch canonicalToolCategory(name) {
+	case "fs.read", "fs.edit", "fs.write", "fs.search", "fs.glob", "fs.list":
+		return true
+	}
+	return false
+}
+
+// canonicalPathCandidate normalizes path-like arguments using filepath.Clean
+// (resolving redundant ./, //, and a/../b segments) and strips any remaining
+// leading "./" so non-canonical paths such as "./.env" or "sub/../.env"
+// cannot bypass glob rules like write_file(.env*) or edit_file(secrets/*).
+func canonicalPathCandidate(v string, forcePath bool) string {
+	s := strings.TrimSpace(v)
+	if s == "" || strings.ContainsAny(s, "\n\r") || strings.Contains(s, "://") {
+		return ""
+	}
+	if !forcePath {
+		if strings.ContainsAny(s, " \t") || !strings.ContainsAny(s, "/\\") {
+			return ""
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(s))
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == v {
+		return ""
+	}
+	return cleaned
+}
+
 func sameToolNameOrAlias(patternTool, observedTool string) bool {
 	if strings.EqualFold(patternTool, observedTool) {
 		return true
@@ -177,15 +238,29 @@ func sameToolNameOrAlias(patternTool, observedTool string) bool {
 	return ca != "" && ca == canonicalToolCategory(observedTool)
 }
 
+func (p *pattern) matchesTool(observedTool string) bool {
+	if p.toolRE != nil {
+		return p.toolRE.MatchString(strings.ToLower(observedTool))
+	}
+	return sameToolNameOrAlias(p.toolName, observedTool)
+}
+
 func (p *pattern) matches(toolName string, input json.RawMessage) bool {
-	if !sameToolNameOrAlias(p.toolName, toolName) {
+	if !p.matchesTool(toolName) {
 		return false
 	}
 	if p.argRE == nil {
 		return true
 	}
+	fsTool := isPathLikeTool(toolName)
 	for _, v := range extractStrings(input) {
 		if p.argRE.MatchString(v) {
+			return true
+		}
+		if trimmed := strings.TrimSpace(v); trimmed != v && p.argRE.MatchString(trimmed) {
+			return true
+		}
+		if canon := canonicalPathCandidate(v, fsTool); canon != "" && p.argRE.MatchString(canon) {
 			return true
 		}
 	}
@@ -259,11 +334,13 @@ func globCovers(gs, cs string) bool {
 }
 
 // globToRegexp converts a glob (with * and ? wildcards) into a regexp
-// anchored to the whole input string. Other regex metacharacters in the
-// glob are quoted so they don't smuggle in unintended semantics.
+// anchored to the whole input string. (?s) enables dot-matches-newline so
+// multiline shell commands or trailing newlines cannot bypass ^...$ rules.
+// Other regex metacharacters in the glob are quoted so they don't smuggle in
+// unintended semantics.
 func globToRegexp(glob string) *regexp.Regexp {
 	var b strings.Builder
-	b.WriteString("^")
+	b.WriteString("(?s)^")
 	for _, r := range glob {
 		switch r {
 		case '*':

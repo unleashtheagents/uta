@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -449,4 +451,126 @@ func TestHTTPHandler_OAuthProtectedResourceMetadata(t *testing.T) {
 	if !strings.Contains(wwwAuth, "Bearer") || !strings.Contains(wwwAuth, authTS.URL+"/.well-known/oauth-protected-resource") {
 		t.Fatalf("WWW-Authenticate = %q", wwwAuth)
 	}
+}
+
+func TestHTTPHandler_SessionCapacityAndTTLEviction(t *testing.T) {
+	origMax := maxHTTPSessions
+	origTTL := httpSessionTTL
+	origNow := httpNowFunc
+	t.Cleanup(func() {
+		maxHTTPSessions = origMax
+		httpSessionTTL = origTTL
+		httpNowFunc = origNow
+	})
+
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	maxHTTPSessions = 4
+	httpSessionTTL = 10 * time.Minute
+	httpNowFunc = func() time.Time { return now }
+
+	s := NewServer("uta", "1.0.0")
+	handler := s.HTTPHandler(HTTPServerOptions{})
+
+	postWithSID := func(sid string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		req.Host = "127.0.0.1"
+		req.Header.Set(SessionHeader, sid)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST sid=%q status = %d, want 200", sid, rec.Code)
+		}
+	}
+
+	// Fill up to capacity (4) with monotonically advancing timestamps.
+	for i := 0; i < 4; i++ {
+		now = now.Add(time.Second)
+		postWithSID(fmt.Sprintf("sess-%d", i))
+	}
+	s.httpMu.Lock()
+	if got := len(s.httpSessions); got != 4 {
+		s.httpMu.Unlock()
+		t.Fatalf("len(httpSessions) = %d, want 4", got)
+	}
+	s.httpMu.Unlock()
+
+	// Touch sess-0 so sess-1 becomes the least-recently-used session.
+	now = now.Add(time.Second)
+	postWithSID("sess-0")
+
+	// Adding 6 more arbitrary Mcp-Session-Id values must stay bounded at 4.
+	for i := 4; i < 10; i++ {
+		now = now.Add(time.Second)
+		postWithSID(fmt.Sprintf("sess-%d", i))
+	}
+	s.httpMu.Lock()
+	if got := len(s.httpSessions); got != 4 {
+		s.httpMu.Unlock()
+		t.Fatalf("bounded len(httpSessions) = %d, want 4", got)
+	}
+	if _, ok := s.httpSessions["sess-1"]; ok {
+		s.httpMu.Unlock()
+		t.Fatalf("expected evicted LRU session sess-1 to be absent")
+	}
+	for _, keep := range []string{"sess-6", "sess-7", "sess-8", "sess-9"} {
+		if _, ok := s.httpSessions[keep]; !ok {
+			s.httpMu.Unlock()
+			t.Fatalf("expected recent session %q to remain", keep)
+		}
+	}
+	s.httpMu.Unlock()
+
+	// Advance past idle TTL (10m) and send one new request: all prior idle
+	// sessions must be evicted leaving only the fresh session.
+	now = now.Add(15 * time.Minute)
+	postWithSID("sess-fresh")
+
+	s.httpMu.Lock()
+	defer s.httpMu.Unlock()
+	if got := len(s.httpSessions); got != 1 {
+		t.Fatalf("after TTL eviction len(httpSessions) = %d, want 1 (%v)", got, s.httpSessions)
+	}
+	if _, ok := s.httpSessions["sess-fresh"]; !ok {
+		t.Fatalf("expected sess-fresh to remain after TTL eviction")
+	}
+}
+
+func TestServer_HandleMessageConcurrent(t *testing.T) {
+	s := NewServer("uta", "1.0.0")
+	_ = s.RegisterTool(Tool{Name: "echo"}, func(_ context.Context, args json.RawMessage) ToolResult {
+		return TextResult(string(args))
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			listResp := s.HandleMessage(context.Background(), Message{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("1"),
+				Method:  "tools/list",
+			})
+			if listResp == nil || listResp.Error != nil {
+				t.Errorf("worker %d tools/list failed: %+v", i, listResp)
+				return
+			}
+			callParams, _ := json.Marshal(map[string]any{
+				"name":      "echo",
+				"arguments": map[string]int{"n": i},
+			})
+			callResp := s.HandleMessage(context.Background(), Message{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("1"),
+				Method:  "tools/call",
+				Params:  callParams,
+			})
+			if callResp == nil || callResp.Error != nil {
+				t.Errorf("worker %d tools/call failed: %+v", i, callResp)
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -132,6 +132,7 @@ func TestToolGate_HooksAndCheckpointRoundTrip(t *testing.T) {
 	if err := policy.Save(policy.ProjectFile(work), pf); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("UTA_ALLOW_REPO_HOOKS", "1")
 	var errw strings.Builder
 	g, err := newToolGate(app, work, nil, strings.NewReader(""), &errw)
 	if err != nil {
@@ -192,5 +193,61 @@ func TestExpandFileRefs(t *testing.T) {
 	}
 	if g, l := expandFileRefs("@../etc/passwd please", work); g != "@../etc/passwd please" || l != nil {
 		t.Fatalf("escaping ref must be ignored: %q %v", g, l)
+	}
+}
+
+func TestToolGate_CapabilityRulesOverrideAutoApproveAndPolicy(t *testing.T) {
+	app, work := newGateTestApp(t)
+	if err := policy.Save(policy.ProjectFile(work), policy.File{
+		Allow: []string{"write_file", "edit_file", "run_command"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var errw strings.Builder
+	g, err := newToolGate(app, work, []string{"*"}, strings.NewReader(""), &errw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.autoApprove = true
+	g.SetCapabilityRules(
+		[]string{"Read", "read_file", "list_dir", "run_command(go vet*)"},
+		[]string{"write_file(.env*)", "Bash(rm -rf *)"},
+	)
+
+	ctx := context.Background()
+	// Audit-like AllowedTools must block write_file, edit_file, and arbitrary run_command
+	// even when policy allows them, --yes autoApprove is true, and --pre-approve "*" is set.
+	if d, _ := g.Check(ctx, req("write_file", `{"path":"main.go","content":"x"}`, "main.go")); d.Allow || d.Source != "profile" {
+		t.Fatalf("write_file must be blocked by AllowedTools, got %+v", d)
+	}
+	if d, _ := g.Check(ctx, req("edit_file", `{"path":"main.go","target":"a","replacement":"b"}`, "main.go")); d.Allow || d.Source != "profile" {
+		t.Fatalf("edit_file must be blocked by AllowedTools, got %+v", d)
+	}
+	if d, _ := g.Check(ctx, req("run_command", `{"command":"rm -rf /tmp/x\necho ok"}`, "rm -rf /tmp/x")); d.Allow || d.Source != "profile" {
+		t.Fatalf("multiline rm -rf must be blocked by DeniedTools, got %+v", d)
+	}
+	if d, _ := g.Check(ctx, req("run_command", `{"command":"go vet ./..."}`, "go vet ./...")); !d.Allow {
+		t.Fatalf("go vet must be allowed, got %+v", d)
+	}
+	if d, _ := g.Check(ctx, req("read_file", `{"path":"main.go"}`, "main.go")); !d.Allow {
+		t.Fatalf("read_file must be allowed, got %+v", d)
+	}
+
+	// DeniedTools alone (empty AllowedTools) must still block normalized paths and multiline cmds.
+	g.SetCapabilityRules(nil, []string{"write_file(.env*)", "Bash(rm -rf *)"})
+	if d, _ := g.Check(ctx, req("write_file", `{"path":"./.env","content":"K=1"}`, "./.env")); d.Allow || d.Source != "profile" {
+		t.Fatalf("./.env must be denied, got %+v", d)
+	}
+	if d, _ := g.Check(ctx, req("write_file", `{"path":"sub/../.env.local","content":"K=1"}`, "sub/../.env.local")); d.Allow || d.Source != "profile" {
+		t.Fatalf("sub/../.env.local must be denied, got %+v", d)
+	}
+	if d, _ := g.Check(ctx, req("write_file", `{"path":"main.go","content":"ok"}`, "main.go")); !d.Allow {
+		t.Fatalf("main.go should be allowed when not denied, got %+v", d)
+	}
+
+	// Clearing capability rules restores policy-only behavior.
+	g.SetCapabilityRules(nil, nil)
+	if d, _ := g.Check(ctx, req("write_file", `{"path":"./.env","content":"K=1"}`, "./.env")); !d.Allow {
+		t.Fatalf("clearing capability rules should restore policy allow, got %+v", d)
 	}
 }

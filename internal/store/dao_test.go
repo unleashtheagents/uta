@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -459,5 +460,346 @@ func TestResolveSessionID_LatestAlias(t *testing.T) {
 		if err != nil || got != "newer222-1111-2222-3333-444455556666" {
 			t.Fatalf("ResolveSessionID(%q) = %q, %v; want newest session", alias, got, err)
 		}
+	}
+}
+
+func TestMigration0012_PerfIndexesExist(t *testing.T) {
+	s := newTestStore(t)
+
+	want := map[string]string{
+		"idx_traj_kind_ts":           "trajectory_events",
+		"idx_traj_session_id":        "trajectory_events",
+		"idx_subtasks_completed_at":  "subtasks",
+		"idx_sessions_mode_created":  "sessions",
+		"idx_file_checkpoints_ts":    "file_checkpoints",
+		"idx_rag_documents_ref_only": "rag_documents",
+	}
+	for idx, wantTbl := range want {
+		var gotTbl string
+		err := s.ReadDB().QueryRow(
+			`SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?`, idx,
+		).Scan(&gotTbl)
+		if err != nil {
+			t.Fatalf("index %q missing from sqlite_master: %v", idx, err)
+		}
+		if gotTbl != wantTbl {
+			t.Errorf("index %q on table %q, want %q", idx, gotTbl, wantTbl)
+		}
+	}
+
+	// Verify EXPLAIN QUERY PLAN picks idx_traj_session_id for LedgerEvents ordering.
+	rows, err := s.ReadDB().Query(
+		`EXPLAIN QUERY PLAN SELECT id, session_id FROM trajectory_events WHERE session_id = ? ORDER BY id ASC`,
+		"sess-plan",
+	)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+	var planLines []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		planLines = append(planLines, detail)
+	}
+	joined := strings.Join(planLines, "\n")
+	if !strings.Contains(joined, "idx_traj_session_id") {
+		t.Errorf("expected query plan to use idx_traj_session_id, got:\n%s", joined)
+	}
+}
+
+func TestListSessions_StatusFilterAndPagination(t *testing.T) {
+	s := newTestStore(t)
+	base := time.Unix(1_700_000_000, 0).UTC()
+	seed := []Session{
+		{ID: "s1", Goal: "g1", Worker: "claude", Status: "completed", CreatedAt: base},
+		{ID: "s2", Goal: "g2", Worker: "claude", Status: "failed", CreatedAt: base.Add(time.Minute)},
+		{ID: "s3", Goal: "g3", Worker: "claude", Status: "completed", CreatedAt: base.Add(2 * time.Minute)},
+		{ID: "s4", Goal: "g4", Worker: "claude", Status: "running", CreatedAt: base.Add(3 * time.Minute)},
+	}
+	for _, sess := range seed {
+		if err := s.CreateSession(sess); err != nil {
+			t.Fatalf("CreateSession(%s): %v", sess.ID, err)
+		}
+	}
+
+	// Unbounded newest-first.
+	all, err := s.ListSessions(0, 0, "")
+	if err != nil || len(all) != 4 || all[0].ID != "s4" || all[3].ID != "s1" {
+		t.Fatalf("ListSessions all = %+v, err=%v", all, err)
+	}
+
+	// Status filter.
+	completed, err := s.ListSessions(0, 0, "completed")
+	if err != nil || len(completed) != 2 || completed[0].ID != "s3" || completed[1].ID != "s1" {
+		t.Fatalf("ListSessions completed = %+v, err=%v", completed, err)
+	}
+
+	// Limit only.
+	limOnly, err := s.ListSessions(2, 0, "")
+	if err != nil || len(limOnly) != 2 || limOnly[0].ID != "s4" || limOnly[1].ID != "s3" {
+		t.Fatalf("ListSessions limit=2: %+v err=%v", limOnly, err)
+	}
+
+	// Offset only.
+	offOnly, err := s.ListSessions(0, 2, "")
+	if err != nil || len(offOnly) != 2 || offOnly[0].ID != "s2" || offOnly[1].ID != "s1" {
+		t.Fatalf("ListSessions offset=2: %+v err=%v", offOnly, err)
+	}
+
+	// Limit + offset.
+	paged, err := s.ListSessions(2, 1, "")
+	if err != nil || len(paged) != 2 || paged[0].ID != "s3" || paged[1].ID != "s2" {
+		t.Fatalf("ListSessions limit=2 offset=1: %+v err=%v", paged, err)
+	}
+}
+
+func TestMarkSession(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.CreateSession(Session{
+		ID: "s-mark", Goal: "finish", Worker: "claude", Status: "running", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := s.MarkSession("s-mark", "completed", "blob:answer"); err != nil {
+		t.Fatalf("MarkSession: %v", err)
+	}
+	got, err := s.GetSession("s-mark")
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if got.Status != "completed" || got.FinalAnswerRef != "blob:answer" || got.CompletedAt == nil {
+		t.Fatalf("MarkSession did not persist: %+v", got)
+	}
+}
+
+func TestInsertAndListEvents_AndLastSubtask(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Unix(1_700_000_000, 0).UTC()
+	if err := s.CreateSession(Session{
+		ID: "s-ev", Goal: "events", Worker: "claude", Status: "running", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// LastSubtask on session with no subtasks -> sql.ErrNoRows.
+	if _, err := s.LastSubtask("s-ev"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("LastSubtask empty: got %v, want sql.ErrNoRows", err)
+	}
+
+	// Insert two subtasks and verify LastSubtask returns highest ord.
+	for i, id := range []string{"st-0", "st-1"} {
+		if err := s.CreateSubtask(Subtask{
+			ID: id, SessionID: "s-ev", Ord: i, SpecID: "s" + itoa(int64(i+1)),
+			Title: id, PromptRef: "p", Worker: "claude", Status: "pending",
+			MetaJSON: `{"keep":true}`,
+		}); err != nil {
+			t.Fatalf("CreateSubtask(%s): %v", id, err)
+		}
+	}
+	// Empty MetaJSON on UpdateSubtask must preserve previously stored meta_json.
+	if err := s.UpdateSubtask(Subtask{ID: "st-1", ProviderSessionID: "ps-99", Status: "running"}); err != nil {
+		t.Fatalf("UpdateSubtask: %v", err)
+	}
+	last, err := s.LastSubtask("s-ev")
+	if err != nil {
+		t.Fatalf("LastSubtask: %v", err)
+	}
+	if last.ID != "st-1" || last.Ord != 1 || last.ProviderSessionID != "ps-99" || last.MetaJSON != `{"keep":true}` {
+		t.Fatalf("LastSubtask = %+v", last)
+	}
+
+	// Insert events (including nil payload -> "{}") out of seq order, list in seq ASC.
+	if err := s.InsertEvent("s-ev", "st-1", 2, now.Add(2*time.Second), "step_b", json.RawMessage(`{"n":2}`)); err != nil {
+		t.Fatalf("InsertEvent 2: %v", err)
+	}
+	if err := s.InsertEvent("s-ev", "", 1, now.Add(time.Second), "step_a", nil); err != nil {
+		t.Fatalf("InsertEvent 1: %v", err)
+	}
+	if err := s.InsertEvent("s-ev", "st-1", 3, now.Add(3*time.Second), "step_c", json.RawMessage(`{"n":3}`)); err != nil {
+		t.Fatalf("InsertEvent 3: %v", err)
+	}
+
+	evs, err := s.ListEvents("s-ev", 0, 0)
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	if len(evs) != 3 || evs[0].Seq != 1 || string(evs[0].Payload) != "{}" || evs[2].Seq != 3 {
+		t.Fatalf("ListEvents = %+v", evs)
+	}
+	paged, err := s.ListEvents("s-ev", 1, 1)
+	if err != nil || len(paged) != 1 || paged[0].Seq != 2 || paged[0].SubtaskID != "st-1" {
+		t.Fatalf("ListEvents paged = %+v, err=%v", paged, err)
+	}
+}
+
+func TestRecordProvidersSeen(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.RecordProvidersSeen("claude", "/usr/local/bin/claude", "1.0.0", []string{"tools", "stream"}, "initial"); err != nil {
+		t.Fatalf("RecordProvidersSeen insert: %v", err)
+	}
+	if err := s.RecordProvidersSeen("claude", "/opt/bin/claude", "1.1.0", []string{"tools", "stream", "mcp"}, "updated"); err != nil {
+		t.Fatalf("RecordProvidersSeen upsert: %v", err)
+	}
+
+	var bin, ver, caps, notes string
+	err := s.ReadDB().QueryRow(
+		`SELECT binary_path, version, capabilities, notes FROM providers_seen WHERE name = ?`, "claude",
+	).Scan(&bin, &ver, &caps, &notes)
+	if err != nil {
+		t.Fatalf("query providers_seen: %v", err)
+	}
+	if bin != "/opt/bin/claude" || ver != "1.1.0" || caps != "tools,stream,mcp" || notes != "updated" {
+		t.Fatalf("providers_seen row = (%q, %q, %q, %q)", bin, ver, caps, notes)
+	}
+}
+
+func TestModeStats_CountRecentAndSentinelAlerts(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Now().UTC()
+
+	for _, sess := range []Session{
+		{ID: "dev-1", Goal: "d1", Worker: "claude", Status: "completed", CreatedAt: now.Add(-3 * time.Hour), ModeName: "dev"},
+		{ID: "dev-2", Goal: "d2", Worker: "claude", Status: "completed", CreatedAt: now.Add(-1 * time.Hour), ModeName: "dev"},
+		{ID: "audit-1", Goal: "a1", Worker: "claude", Status: "completed", CreatedAt: now.Add(-2 * time.Hour), ModeName: "audit"},
+		{ID: "plain-1", Goal: "p1", Worker: "claude", Status: "completed", CreatedAt: now.Add(-30 * time.Minute), ModeName: ""},
+	} {
+		if err := s.CreateSession(sess); err != nil {
+			t.Fatalf("CreateSession(%s): %v", sess.ID, err)
+		}
+	}
+
+	// Add a 10-second subtask to dev-1 and an in-flight subtask (ignored in seconds) to dev-2.
+	t0 := now.Add(-2 * time.Hour)
+	t1 := t0.Add(10 * time.Second)
+	if err := s.CreateSubtask(Subtask{ID: "st-d1", SessionID: "dev-1", Ord: 0, Title: "t", PromptRef: "p", Worker: "claude", Status: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateSubtask(Subtask{ID: "st-d1", Status: "completed", StartedAt: &t0, CompletedAt: &t1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSubtask(Subtask{ID: "st-d2", SessionID: "dev-2", Ord: 0, Title: "t", PromptRef: "p", Worker: "claude", Status: "running"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sentinel alerts: one recent valid JSON on dev-2, one recent malformed JSON on audit-1, one >24h old on dev-1.
+	if err := s.InsertEvent("dev-2", "", 1, now.Add(-10*time.Minute), "sentinel_alert",
+		json.RawMessage(`{"rule":"loop","severity":"warn","message":"repeating call"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertEvent("audit-1", "", 1, now.Add(-5*time.Minute), "sentinel_alert",
+		json.RawMessage(`not-json-alert`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertEvent("dev-1", "", 1, now.Add(-48*time.Hour), "sentinel_alert",
+		json.RawMessage(`{"rule":"old","severity":"info","message":"stale"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := s.ModeStats(0) // tests default recentLimit=5
+	if err != nil {
+		t.Fatalf("ModeStats: %v", err)
+	}
+	devStat := stats["dev"]
+	if devStat == nil || devStat.TotalSessions != 2 || devStat.SentinelAlerts24h != 1 || len(devStat.RecentSessions) != 2 {
+		t.Fatalf("dev ModeStat = %+v", devStat)
+	}
+	if devStat.SubtaskSeconds < 9.9 || devStat.SubtaskSeconds > 10.1 {
+		t.Errorf("dev SubtaskSeconds = %v, want ~10", devStat.SubtaskSeconds)
+	}
+	if devStat.RecentSessions[0].ID != "dev-2" {
+		t.Errorf("dev newest recent session = %q, want dev-2", devStat.RecentSessions[0].ID)
+	}
+	if stats[""] == nil || stats[""].TotalSessions != 1 {
+		t.Fatalf("no-mode stat = %+v", stats[""])
+	}
+
+	// CountSessionsByMode (named and no-mode).
+	if n, err := s.CountSessionsByMode("dev"); err != nil || n != 2 {
+		t.Fatalf("CountSessionsByMode(dev) = %d, %v", n, err)
+	}
+	if n, err := s.CountSessionsByMode(""); err != nil || n != 1 {
+		t.Fatalf("CountSessionsByMode('') = %d, %v", n, err)
+	}
+
+	// RecentSessionsByMode (named with limit, no-mode with default limit<=0).
+	recentDev, err := s.RecentSessionsByMode("dev", 1)
+	if err != nil || len(recentDev) != 1 || recentDev[0].ID != "dev-2" {
+		t.Fatalf("RecentSessionsByMode(dev, 1) = %+v, err=%v", recentDev, err)
+	}
+	recentPlain, err := s.RecentSessionsByMode("", 0)
+	if err != nil || len(recentPlain) != 1 || recentPlain[0].ID != "plain-1" {
+		t.Fatalf("RecentSessionsByMode('', 0) = %+v, err=%v", recentPlain, err)
+	}
+
+	// ListSentinelAlertsSince (both valid JSON and malformed JSON fallback, newest-first).
+	alerts, err := s.ListSentinelAlertsSince(now.Add(-24*time.Hour), 0)
+	if err != nil {
+		t.Fatalf("ListSentinelAlertsSince: %v", err)
+	}
+	if len(alerts) != 2 {
+		t.Fatalf("expected 2 recent alerts, got %d: %+v", len(alerts), alerts)
+	}
+	if alerts[0].SessionID != "audit-1" || alerts[0].ModeName != "audit" || alerts[0].Message != "not-json-alert" {
+		t.Errorf("newest malformed alert = %+v", alerts[0])
+	}
+	if alerts[1].SessionID != "dev-2" || alerts[1].Rule != "loop" || alerts[1].Severity != "warn" || alerts[1].Message != "repeating call" {
+		t.Errorf("second parsed alert = %+v", alerts[1])
+	}
+}
+
+func TestFileCheckpoints_InsertListAndLatest(t *testing.T) {
+	s := newTestStore(t)
+
+	// Empty table -> "" with nil error.
+	latest, err := s.LatestCheckpointSession()
+	if err != nil || latest != "" {
+		t.Fatalf("LatestCheckpointSession empty = %q, %v", latest, err)
+	}
+
+	t1 := time.Unix(1_700_000_100, 0).UTC()
+	t2 := time.Unix(1_700_000_200, 0).UTC()
+
+	id1, err := s.InsertFileCheckpoint(FileCheckpoint{
+		SessionID: "cp-s1", SubtaskID: "st-1", Ts: t1,
+		Tool: "write_file", Path: "a.go", Workdir: "/repo", Existed: true, BeforeRef: "blob:1",
+	})
+	if err != nil || id1 <= 0 {
+		t.Fatalf("InsertFileCheckpoint 1: id=%d err=%v", id1, err)
+	}
+	// Zero Ts should default to time.Now(), Existed=false should round-trip as false, seq should be 2.
+	id2, err := s.InsertFileCheckpoint(FileCheckpoint{
+		SessionID: "cp-s1", Tool: "write_file", Path: "b.go", Workdir: "/repo", Existed: false,
+	})
+	if err != nil || id2 <= id1 {
+		t.Fatalf("InsertFileCheckpoint 2: id=%d err=%v", id2, err)
+	}
+	// Earlier timestamp on another session so cp-s1 (with time.Now()) wins latest.
+	if _, err := s.InsertFileCheckpoint(FileCheckpoint{
+		SessionID: "cp-s2", Ts: t2, Tool: "edit_file", Path: "c.go", Workdir: "/repo", Existed: true, BeforeRef: "blob:3",
+	}); err != nil {
+		t.Fatalf("InsertFileCheckpoint 3: %v", err)
+	}
+
+	cps, err := s.ListFileCheckpoints("cp-s1")
+	if err != nil {
+		t.Fatalf("ListFileCheckpoints: %v", err)
+	}
+	if len(cps) != 2 {
+		t.Fatalf("len(cps) = %d, want 2", len(cps))
+	}
+	if cps[0].Seq != 1 || !cps[0].Existed || cps[0].BeforeRef != "blob:1" || cps[0].SubtaskID != "st-1" {
+		t.Errorf("cp[0] = %+v", cps[0])
+	}
+	if cps[1].Seq != 2 || cps[1].Existed || cps[1].Ts.IsZero() {
+		t.Errorf("cp[1] = %+v", cps[1])
+	}
+
+	latest, err = s.LatestCheckpointSession()
+	if err != nil || latest != "cp-s1" {
+		t.Fatalf("LatestCheckpointSession = %q, %v; want cp-s1", latest, err)
 	}
 }

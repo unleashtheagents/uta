@@ -131,6 +131,13 @@ func handleWebAGUIStream(serverCtx context.Context, w http.ResponseWriter, r *ht
 		_ = app.Store.DB.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM trajectory_events`).Scan(&lastID)
 	}
 
+	wakeCh, ok := hub.trySubscribe()
+	if !ok {
+		writeJSONError(w, http.StatusTooManyRequests, "too many concurrent SSE clients")
+		return
+	}
+	defer hub.unsubscribe(wakeCh)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -140,10 +147,7 @@ func handleWebAGUIStream(serverCtx context.Context, w http.ResponseWriter, r *ht
 	_, _ = io.WriteString(w, ": connected\n\n")
 	flusher.Flush()
 
-	wakeCh := hub.subscribe()
-	defer hub.unsubscribe(wakeCh)
-
-	pollTicker := time.NewTicker(250 * time.Millisecond)
+	pollTicker := time.NewTicker(webSSEFallbackPollInterval)
 	defer pollTicker.Stop()
 	keepaliveTicker := time.NewTicker(15 * time.Second)
 	defer keepaliveTicker.Stop()

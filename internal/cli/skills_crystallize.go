@@ -2,20 +2,16 @@ package cli
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/spf13/cobra"
 
-	"github.com/unleashtheagents/uta/internal/redact"
 	"github.com/unleashtheagents/uta/internal/skills"
-	"github.com/unleashtheagents/uta/internal/store"
 )
 
 func newSkillsCrystallizeCmd() *cobra.Command {
@@ -191,125 +187,4 @@ func renderCrystallizeReport(out io.Writer, rep *skills.CrystallizeReport) {
 			fmt.Fprintf(out, "    uta permissions allow %q   # %s\n", p.Rule, p.Rationale)
 		}
 	}
-}
-
-// sanitizeSkillSlug derives a concise kebab-case skill slug after redacting
-// secrets (retained for helper callers and backward-compatible unit tests).
-func sanitizeSkillSlug(s string) string {
-	s, _ = redact.String(s)
-	s = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "[demo]")
-	var parts []string
-	var cur strings.Builder
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			cur.WriteRune(r)
-		} else if unicode.IsSpace(r) || r == '-' || r == '_' || r == '/' {
-			if cur.Len() > 0 {
-				parts = append(parts, cur.String())
-				cur.Reset()
-			}
-		}
-	}
-	if cur.Len() > 0 {
-		parts = append(parts, cur.String())
-	}
-	stop := map[string]bool{"the": true, "and": true, "for": true, "with": true, "into": true, "from": true, "this": true, "that": true}
-	var filtered []string
-	for _, p := range parts {
-		if stop[p] && len(parts) > 3 {
-			continue
-		}
-		filtered = append(filtered, p)
-		if len(filtered) >= 5 {
-			break
-		}
-	}
-	return strings.Join(filtered, "-")
-}
-
-// renderCrystallizedSkillMarkdown renders a secret-redacted SKILL.md playbook
-// from raw store rows (retained for helper callers and backward-compatible tests).
-func renderCrystallizedSkillMarkdown(slug string, sess store.Session, subs []store.Subtask, events []store.EventRow, finalAnswer string) string {
-	cleanGoal, _ := redact.String(strings.TrimSpace(sess.Goal))
-	cleanAnswer, _ := redact.String(strings.TrimSpace(finalAnswer))
-	desc := truncateRunes(strings.ReplaceAll(cleanGoal, "\n", " "), 140)
-	if desc == "" {
-		desc = "Reusable workflow playbook crystallized from verified uta trajectory " + shortID(sess.ID)
-	}
-
-	var gates []string
-	var toolsUsed []string
-	seenGate := map[string]bool{}
-	seenTool := map[string]bool{}
-	for _, ev := range events {
-		switch ev.Kind {
-		case "gate_passed":
-			var p struct {
-				Cmd string `json:"cmd"`
-			}
-			if json.Unmarshal(ev.Payload, &p) == nil && strings.TrimSpace(p.Cmd) != "" {
-				c, _ := redact.String(strings.TrimSpace(p.Cmd))
-				if !seenGate[c] {
-					seenGate[c] = true
-					gates = append(gates, c)
-				}
-			}
-		case "subtask_tool_call":
-			var p struct {
-				Tool string `json:"tool_name"`
-			}
-			if json.Unmarshal(ev.Payload, &p) == nil && p.Tool != "" && !seenTool[p.Tool] {
-				seenTool[p.Tool] = true
-				toolsUsed = append(toolsUsed, p.Tool)
-			}
-		}
-	}
-
-	var b strings.Builder
-	b.WriteString("---\n")
-	fmt.Fprintf(&b, "name: %s\n", slug)
-	fmt.Fprintf(&b, "description: %q\n", "Reusable playbook for: "+desc)
-	b.WriteString("trigger: on_demand\n")
-	b.WriteString("---\n\n")
-	fmt.Fprintf(&b, "# %s\n\n", slug)
-	fmt.Fprintf(&b, "Crystallized from verified `uta` trajectory `%s` (mode: `%s`).\n\n",
-		shortID(sess.ID), firstNonEmptyStr(sess.ModeName, "default"))
-	fmt.Fprintf(&b, "## Reference Goal\n\n%s\n\n", cleanGoal)
-
-	if len(subs) > 0 {
-		b.WriteString("## Verified Execution Decomposition\n\n")
-		for i, st := range subs {
-			title, _ := redact.String(firstNonEmptyStr(st.Title, st.SpecID))
-			specID := firstNonEmptyStr(st.SpecID, fmt.Sprintf("s%d", i+1))
-			fmt.Fprintf(&b, "%d. **[%s]** %s", i+1, specID, title)
-			if st.Worker != "" {
-				fmt.Fprintf(&b, " _(worker: `%s`)_", st.Worker)
-			}
-			b.WriteString("\n")
-			if res := strings.TrimSpace(st.ResultText); res != "" {
-				cleanRes, _ := redact.String(res)
-				fmt.Fprintf(&b, "   - Outcome: %s\n", truncateRunes(strings.ReplaceAll(cleanRes, "\n", " "), 200))
-			}
-		}
-		b.WriteString("\n")
-	}
-
-	if len(toolsUsed) > 0 {
-		fmt.Fprintf(&b, "## Tool Capabilities Exercised\n\n- `%s`\n\n", strings.Join(toolsUsed, "`, `"))
-	}
-
-	if len(gates) > 0 {
-		b.WriteString("## Verification Gates\n\nRun these checks before considering the workflow complete:\n\n```bash\n")
-		for _, g := range gates {
-			b.WriteString(g + "\n")
-		}
-		b.WriteString("```\n\n")
-	}
-
-	if cleanAnswer != "" {
-		b.WriteString("## Reference Outcome Summary\n\n")
-		b.WriteString(truncateRunes(cleanAnswer, 1200))
-		b.WriteString("\n")
-	}
-	return b.String()
 }

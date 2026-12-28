@@ -3,11 +3,24 @@ package trajectory
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/unleashtheagents/uta/internal/store"
 )
+
+// defaultPersistRetryDelays bounds retry backoff on transient SQLITE_BUSY /
+// database-locked errors before an event is dropped.
+var defaultPersistRetryDelays = []time.Duration{
+	5 * time.Millisecond,
+	15 * time.Millisecond,
+	40 * time.Millisecond,
+}
 
 // Recorder is the canonical durable subscriber on the Bus. It owns one
 // monotonic `seq` counter per session and writes every event to SQLite.
@@ -22,6 +35,13 @@ type Recorder struct {
 	seqs    map[string]*int64 // session_id → next seq (atomic-incremented)
 	dropped uint64            // count of events we failed to persist
 	lastErr atomic.Pointer[error]
+
+	// Optional overrides for deterministic unit tests; zero values use the
+	// production store, defaultPersistRetryDelays, time.Sleep, and os.Stderr.
+	insertFn    func(sessionID, subtaskID string, seq int64, ts time.Time, kind string, payload json.RawMessage) error
+	retryDelays []time.Duration
+	sleepFn     func(time.Duration)
+	errOut      io.Writer
 }
 
 func NewRecorder(s *store.Store) *Recorder {
@@ -91,8 +111,66 @@ func (r *Recorder) persist(ev Event) {
 	if len(payload) == 0 {
 		payload = json.RawMessage("{}")
 	}
-	if err := r.store.InsertEvent(ev.SessionID, ev.SubtaskID, ev.Seq, ev.Ts, string(ev.Kind), payload); err != nil {
-		atomic.AddUint64(&r.dropped, 1)
-		r.lastErr.Store(&err)
+
+	insert := r.insertFn
+	if insert == nil {
+		if r.store == nil {
+			err := fmt.Errorf("trajectory recorder: store is nil")
+			atomic.AddUint64(&r.dropped, 1)
+			r.lastErr.Store(&err)
+			r.logDrop(ev, 1, err)
+			return
+		}
+		insert = r.store.InsertEvent
 	}
+	delays := r.retryDelays
+	if delays == nil {
+		delays = defaultPersistRetryDelays
+	}
+	sleep := r.sleepFn
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+
+	var err error
+	attempts := 0
+	for attempt := 0; ; attempt++ {
+		attempts = attempt + 1
+		err = insert(ev.SessionID, ev.SubtaskID, ev.Seq, ev.Ts, string(ev.Kind), payload)
+		if err == nil {
+			return
+		}
+		if !isTransientSQLiteBusy(err) || attempt >= len(delays) {
+			break
+		}
+		sleep(delays[attempt])
+	}
+
+	atomic.AddUint64(&r.dropped, 1)
+	r.lastErr.Store(&err)
+	r.logDrop(ev, attempts, err)
+}
+
+func (r *Recorder) logDrop(ev Event, attempts int, err error) {
+	w := r.errOut
+	if w == nil {
+		w = os.Stderr
+	}
+	_, _ = fmt.Fprintf(w,
+		"[uta] warn: trajectory recorder dropped event (session=%s seq=%d kind=%s attempts=%d): %v\n",
+		ev.SessionID, ev.Seq, ev.Kind, attempts, err,
+	)
+}
+
+// isTransientSQLiteBusy reports whether err looks like a transient SQLite lock
+// or busy condition worth retrying with short backoff.
+func isTransientSQLiteBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_locked")
 }

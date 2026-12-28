@@ -20,6 +20,7 @@ package redact
 import (
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // rule pairs a credential shape with its replacement label.
@@ -53,6 +54,18 @@ var rules = []rule{
 	// more specific label wins for Anthropic keys).
 	{"sk-key", regexp.MustCompile(`\bsk-[A-Za-z0-9\-_]{20,}\b`)},
 
+	// Groq API key.
+	{"groq-key", regexp.MustCompile(`\bgsk_[A-Za-z0-9]{20,}\b`)},
+
+	// HuggingFace access token.
+	{"huggingface-token", regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}\b`)},
+
+	// npm access token.
+	{"npm-token", regexp.MustCompile(`\bnpm_[A-Za-z0-9]{20,}\b`)},
+
+	// PyPI API token.
+	{"pypi-token", regexp.MustCompile(`\bpypi-[A-Za-z0-9\-_]{20,}\b`)},
+
 	// Slack tokens (bot/user/app-level).
 	{"slack-token", regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9\-]{10,}\b`)},
 
@@ -61,6 +74,10 @@ var rules = []rule{
 
 	// JWTs — three dot-separated base64url segments, header starts eyJ.
 	{"jwt", regexp.MustCompile(`\beyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\b`)},
+
+	// Database URIs with embedded password (postgres/postgresql/mysql/mongodb/mongodb+srv/redis/rediss).
+	// Preserves scheme, optional username, and host so debugging context survives.
+	{"db-uri", regexp.MustCompile(`(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?)://[^/\s:@'"?#]*:)([^\s@'"/?#]+)(@)`)},
 
 	// Authorization headers: Bearer/Basic + token material.
 	{"auth-header", regexp.MustCompile(`(?i)\b(?:authorization\s*[:=]\s*)?(?:bearer|basic)\s+[A-Za-z0-9\-._~+/=]{16,}`)},
@@ -72,9 +89,16 @@ var rules = []rule{
 	{"env-secret", regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS)[A-Z0-9_]*)(["']?\s*[:=]\s*["']?)([^\s"',;]{8,})`)},
 }
 
-// envSecretRuleName must match the rule above that uses capture groups —
-// it is replaced with key+separator preserved, value redacted.
-const envSecretRuleName = "env-secret"
+// Capture-group rules whose surrounding context is preserved while the secret
+// segment itself is replaced.
+const (
+	dbURIRuleName     = "db-uri"
+	envSecretRuleName = "env-secret"
+)
+
+func isAlreadyRedacted(val string) bool {
+	return strings.HasPrefix(val, "[REDACTED:") && strings.HasSuffix(val, "]")
+}
 
 // Result reports what String did, so callers can surface a summary
 // ("redacted 3 secrets") without diffing the text themselves.
@@ -100,21 +124,31 @@ func String(s string) (string, Result) {
 		return s, res
 	}
 	for _, r := range rules {
-		if r.name == envSecretRuleName {
+		switch r.name {
+		case dbURIRuleName:
 			s = r.re.ReplaceAllStringFunc(s, func(m string) string {
 				sub := r.re.FindStringSubmatch(m)
-				if len(sub) != 4 {
+				if len(sub) != 4 || isAlreadyRedacted(sub[2]) {
+					return m
+				}
+				res.Counts[r.name]++
+				return sub[1] + "[REDACTED:" + r.name + "]" + sub[3]
+			})
+		case envSecretRuleName:
+			s = r.re.ReplaceAllStringFunc(s, func(m string) string {
+				sub := r.re.FindStringSubmatch(m)
+				if len(sub) != 4 || isAlreadyRedacted(sub[3]) {
 					return m
 				}
 				res.Counts[r.name]++
 				return sub[1] + sub[2] + "[REDACTED:" + r.name + "]"
 			})
-			continue
+		default:
+			s = r.re.ReplaceAllStringFunc(s, func(string) string {
+				res.Counts[r.name]++
+				return fmt.Sprintf("[REDACTED:%s]", r.name)
+			})
 		}
-		s = r.re.ReplaceAllStringFunc(s, func(string) string {
-			res.Counts[r.name]++
-			return fmt.Sprintf("[REDACTED:%s]", r.name)
-		})
 	}
 	return s, res
 }

@@ -63,6 +63,7 @@ func TestGateRunsInTheSandbox(t *testing.T) {
 }
 
 func TestGateOutsideTheSandboxWhenChecksAreOff(t *testing.T) {
+	t.Setenv("UTA_TRUST_REPO", "1")
 	outside := realTempDir(t)
 	for name, rules := range map[string]string{"checks: false": "checks: false\n", "mode: off": "mode: off\n"} {
 		work := realTempDir(t)

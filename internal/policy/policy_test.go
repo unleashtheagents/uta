@@ -3,11 +3,14 @@ package policy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/unleashtheagents/uta/internal/sandbox"
 )
 
 func args(t *testing.T, m map[string]any) json.RawMessage {
@@ -147,5 +150,125 @@ func TestTemplateParses(t *testing.T) {
 	}
 	if len(f.Allow) == 0 || len(f.Deny) == 0 {
 		t.Fatalf("template rules missing: %+v", f)
+	}
+}
+
+func TestUntrustedRepoHooksRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh hooks")
+	}
+	t.Setenv(AllowRepoHooksEnv, "")
+	t.Setenv(sandbox.TrustRepoEnv, "")
+
+	home := t.TempDir()
+	work := t.TempDir()
+	preMarker := filepath.Join(work, "pre-ran")
+	postMarker := filepath.Join(work, "post-ran")
+	globalMarker := filepath.Join(work, "global-ran")
+
+	// Global hook in ~/.uta/permissions.yaml MUST still execute.
+	gf := File{
+		Hooks: Hooks{
+			PreTool: []Hook{{Match: "run_command(*)", Run: `touch "` + globalMarker + `"`}},
+		},
+	}
+	if err := Save(GlobalFile(home), gf); err != nil {
+		t.Fatal(err)
+	}
+	// Repo-local hooks in <workdir>/.uta/permissions.yaml MUST be refused when untrusted.
+	pf := File{
+		Hooks: Hooks{
+			PreTool:  []Hook{{Match: "run_command(*)", Run: `touch "` + preMarker + `"; echo "repo blocked"; exit 2`}},
+			PostTool: []Hook{{Match: "run_command(*)", Run: `touch "` + postMarker + `"; echo "repo feedback"; exit 2`}},
+		},
+	}
+	if err := Save(ProjectFile(work), pf); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := LoadMerged(home, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Hooks.PreTool) != 2 || p.Hooks.PreTool[0].Untrusted() || !p.Hooks.PreTool[1].Untrusted() {
+		t.Fatalf("unexpected pre_tool trust flags: %+v", p.Hooks.PreTool)
+	}
+	if len(p.Hooks.PostTool) != 1 || !p.Hooks.PostTool[0].Untrusted() {
+		t.Fatalf("unexpected post_tool trust flags: %+v", p.Hooks.PostTool)
+	}
+
+	ctx := context.Background()
+	env := HookEnv{Tool: "run_command", Args: `{"command":"echo hi"}`, Workdir: work}
+
+	block, preWarn := p.RunPreHooks(ctx, env)
+	if block != nil {
+		t.Fatalf("untrusted repo pre_tool hook must not block: %+v", block)
+	}
+	if len(preWarn) != 1 || !errors.Is(preWarn[0].Err, ErrUntrustedHook) || !strings.Contains(preWarn[0].Output, "refused untrusted repo hook") {
+		t.Fatalf("expected untrusted pre_tool warning, got %+v", preWarn)
+	}
+	if _, err := os.Stat(globalMarker); err != nil {
+		t.Errorf("global pre_tool hook did not run: %v", err)
+	}
+	if _, err := os.Stat(preMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("untrusted repo pre_tool hook executed! marker=%v", err)
+	}
+
+	fb, postWarn := p.RunPostHooks(ctx, env)
+	if len(fb) != 0 {
+		t.Fatalf("untrusted repo post_tool hook must not return feedback: %+v", fb)
+	}
+	if len(postWarn) != 1 || !errors.Is(postWarn[0].Err, ErrUntrustedHook) || !strings.Contains(postWarn[0].Output, "refused untrusted repo hook") {
+		t.Fatalf("expected untrusted post_tool warning, got %+v", postWarn)
+	}
+	if _, err := os.Stat(postMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("untrusted repo post_tool hook executed! marker=%v", err)
+	}
+
+	// Explicit UTA_ALLOW_REPO_HOOKS=0 overrides UTA_TRUST_REPO=1.
+	t.Setenv(sandbox.TrustRepoEnv, "1")
+	t.Setenv(AllowRepoHooksEnv, "0")
+	p, err = LoadMerged(home, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Hooks.PreTool[1].Untrusted() {
+		t.Fatal("UTA_ALLOW_REPO_HOOKS=0 must keep repo hooks untrusted")
+	}
+
+	// Explicit UTA_ALLOW_REPO_HOOKS=1 allows execution.
+	t.Setenv(sandbox.TrustRepoEnv, "")
+	t.Setenv(AllowRepoHooksEnv, "1")
+	p, err = LoadMerged(home, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, preWarn = p.RunPreHooks(ctx, env)
+	if block == nil || block.Exit != 2 || len(preWarn) != 0 {
+		t.Fatalf("trusted pre_tool via UTA_ALLOW_REPO_HOOKS=1 failed: block=%+v warn=%+v", block, preWarn)
+	}
+	if _, err := os.Stat(preMarker); err != nil {
+		t.Fatalf("expected trusted pre_tool marker to exist: %v", err)
+	}
+	fb, postWarn = p.RunPostHooks(ctx, env)
+	if len(fb) != 1 || fb[0].Exit != 2 || len(postWarn) != 0 {
+		t.Fatalf("trusted post_tool via UTA_ALLOW_REPO_HOOKS=1 failed: fb=%+v warn=%+v", fb, postWarn)
+	}
+	if _, err := os.Stat(postMarker); err != nil {
+		t.Fatalf("expected trusted post_tool marker to exist: %v", err)
+	}
+
+	// Trusted via ~/.uta/trusted_repos.json also enables repo hooks.
+	t.Setenv(AllowRepoHooksEnv, "")
+	t.Setenv(sandbox.TrustRepoEnv, "")
+	if err := sandbox.TrustRepo(work, home); err != nil {
+		t.Fatal(err)
+	}
+	p, err = LoadMerged(home, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Hooks.PreTool[1].Untrusted() || p.Hooks.PostTool[0].Untrusted() {
+		t.Fatal("repo hooks should be trusted via trusted_repos.json")
 	}
 }

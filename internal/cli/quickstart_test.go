@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,5 +133,68 @@ func TestQuickstartCmd_RunDemoAndMission1AndPromptHelper(t *testing.T) {
 	}
 	if _, err := promptQuickstartChoice(strings.NewReader("9\n"), &promptBuf); err == nil {
 		t.Errorf("promptQuickstartChoice(\"9\") expected error, got nil")
+	}
+}
+
+func TestQuickstartCmd_NoANSIEscapeLeakWhenPipedOrNoColor(t *testing.T) {
+	_, workdir := setupIsolatedCLIEnv(t)
+	seedSampleGoRepo(t, workdir)
+	t.Setenv("NO_COLOR", "")
+
+	// 1. Non-TTY buffer output (like execRootCmd or redirected stdout) must emit zero ANSI escapes.
+	out, _, err := execRootCmd(t, "", "quickstart", "--non-interactive")
+	if err != nil {
+		t.Fatalf("quickstart --non-interactive: %v", err)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Errorf("non-TTY quickstart output leaked ANSI escape sequences:\n%q", out)
+	}
+
+	// 2. Real OS pipe (simulating `uta quickstart --non-interactive | cat`) must emit zero ANSI escapes.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	rep := quickstartReport{
+		Workdir:            workdir,
+		Languages:          []string{"Go"},
+		IndexedEntries:     4,
+		VerifyCmd:          "go test ./...",
+		AvailableProviders: []string{"claude", "codex"},
+		DefaultWorker:      "claude",
+		HeterogeneousReady: true,
+		Missions: []quickstartMission{
+			{ID: "1", Title: "Brief", Tier: "direct", Goal: "explain @README.md", Command: `uta "explain @README.md"`},
+		},
+	}
+	done := make(chan string, 1)
+	go func() {
+		raw, _ := io.ReadAll(pr)
+		_ = pr.Close()
+		done <- string(raw)
+	}()
+	renderQuickstartSummary(pw, rep, false)
+	_ = pw.Close()
+	piped := <-done
+	if strings.Contains(piped, "\x1b[") {
+		t.Errorf("piped quickstart output leaked ANSI escape sequences:\n%q", piped)
+	}
+	if !strings.Contains(piped, "uta Quickstart — Your AI Coordinator is Ready") {
+		t.Errorf("piped output missing summary header:\n%s", piped)
+	}
+
+	// 3. NO_COLOR=1 and --no-color both disable ANSI color cleanly.
+	t.Setenv("NO_COLOR", "1")
+	var buf bytes.Buffer
+	renderQuickstartSummary(&buf, rep, false)
+	if strings.Contains(buf.String(), "\x1b[") {
+		t.Errorf("NO_COLOR=1 leaked ANSI escape sequences:\n%q", buf.String())
+	}
+	if quickstartUseColor(os.Stdout, false) {
+		t.Errorf("quickstartUseColor returned true with NO_COLOR=1")
+	}
+	t.Setenv("NO_COLOR", "")
+	if quickstartUseColor(os.Stdout, true) {
+		t.Errorf("quickstartUseColor returned true with noColor=true")
 	}
 }

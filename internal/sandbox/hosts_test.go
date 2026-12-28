@@ -10,11 +10,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -319,6 +321,7 @@ func TestHostsNetworkInThePolicy(t *testing.T) {
 }
 
 func TestHostsAreSaidWhereTheNetworkIs(t *testing.T) {
+	t.Setenv(TrustRepoEnv, "1")
 	work := tree(t, ".uta/sandbox.yaml")
 	if err := os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte("network: hosts\nhosts: [example.com, '*.golang.org']\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -449,4 +452,315 @@ func TestBridge(t *testing.T) {
 	if _, err := os.Stat(marker); err == nil {
 		t.Error("the command ran although the bridge could not listen")
 	}
+}
+
+func TestIsBlockedProxyIP(t *testing.T) {
+	cases := []struct {
+		ip      string
+		blocked bool
+	}{
+		{"127.0.0.1", true},
+		{"127.255.255.254", true},
+		{"::1", true},
+		{"::ffff:127.0.0.1", true},
+		{"169.254.169.254", true},
+		{"::ffff:169.254.169.254", true},
+		{"fe80::1", true},
+		{"fe80::1%en0", true},
+		{"10.0.0.1", true},
+		{"172.16.0.1", true},
+		{"172.31.255.254", true},
+		{"192.168.1.1", true},
+		{"fc00::1", true},
+		{"fd12:3456::1", true},
+		{"0.0.0.0", true},
+		{"0.1.2.3", true},
+		{"::", true},
+		{"100.64.0.1", true},
+		{"100.100.100.200", true},
+		{"64:ff9b::169.254.169.254", true},
+		{"224.0.0.1", true},
+		{"255.255.255.255", true},
+		{"93.184.216.34", false},
+		{"1.1.1.1", false},
+		{"2606:2800:220:1:248:1893:25c8:1946", false},
+	}
+	for _, tc := range cases {
+		addr, err := netip.ParseAddr(tc.ip)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", tc.ip, err)
+		}
+		if got := isBlockedProxyIP(addr); got != tc.blocked {
+			t.Errorf("isBlockedProxyIP(%q) = %v, want %v", tc.ip, got, tc.blocked)
+		}
+	}
+	if !isBlockedProxyIP(netip.Addr{}) {
+		t.Error("invalid zero netip.Addr must be blocked")
+	}
+}
+
+func TestProxyBlocksSSRFByDefault(t *testing.T) {
+	var hits atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, "internal-secret")
+	}))
+	defer plain.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, "internal-tls-secret")
+	}))
+	defer secure.Close()
+
+	_, plainPort, _ := net.SplitHostPort(plain.Listener.Addr().String())
+	_, securePort, _ := net.SplitHostPort(secure.Listener.Addr().String())
+
+	// Use the default safe dialer (AllowPrivateIPs == false).
+	p, err := startProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+
+	// Even when private/loopback/metadata hosts are explicitly allowlisted
+	// (or a listed domain resolves to them via DNS rebinding), the dialer's
+	// Control hook must reject the connection before connect(2).
+	_, proxyURL, err := p.grantFor([]string{
+		"127.0.0.1:*",
+		"localhost:*",
+		"[::1]:*",
+		"169.254.169.254:*",
+		"10.0.0.1:*",
+		"192.168.1.1:*",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := through(t, proxyURL)
+
+	// Plain HTTP SSRF targets must be rejected with 403 Forbidden.
+	for _, targetURL := range []string{
+		"http://127.0.0.1:" + plainPort + "/",
+		"http://localhost:" + plainPort + "/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1:80/",
+		"http://192.168.1.1:80/",
+	} {
+		resp, err := client.Get(targetURL)
+		code, text := body(t, resp, err)
+		if code != http.StatusForbidden || !strings.Contains(text, "blocked") {
+			t.Errorf("GET %s: got status=%d body=%q, want 403 blocked", targetURL, code, text)
+		}
+	}
+
+	// HTTPS CONNECT SSRF targets must also be rejected before connect(2).
+	for _, targetURL := range []string{
+		"https://127.0.0.1:" + securePort + "/",
+		"https://localhost:" + securePort + "/",
+		"https://169.254.169.254:443/",
+	} {
+		if _, err := client.Get(targetURL); err == nil || !strings.Contains(err.Error(), "Forbidden") {
+			t.Errorf("CONNECT %s: got err=%v, want Forbidden", targetURL, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("local server received %d requests despite SSRF block", hits.Load())
+	}
+
+	// Opt-in AllowPrivateIPs allows local unit tests to reach 127.0.0.1.
+	p.AllowPrivateIPs = true
+	resp, err := client.Get("http://127.0.0.1:" + plainPort + "/")
+	if code, text := body(t, resp, err); code != http.StatusOK || text != "internal-secret" {
+		t.Errorf("with AllowPrivateIPs=true GET failed: %d %q", code, text)
+	}
+	resp, err = client.Get("https://127.0.0.1:" + securePort + "/")
+	if code, text := body(t, resp, err); code != http.StatusOK || text != "internal-tls-secret" {
+		t.Errorf("with AllowPrivateIPs=true CONNECT failed: %d %q", code, text)
+	}
+}
+
+func openRawConnect(t *testing.T, proxyPort int, token, target string) (net.Conn, string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", proxyPort), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := base64.StdEncoding.EncodeToString([]byte("uta:" + token))
+	_, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n", target, target, auth)
+	if err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(conn)
+	status, err := br.ReadString('\n')
+	if err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil || line == "\r\n" {
+			break
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	return conn, strings.TrimSpace(status)
+}
+
+func TestProxyTunnelConcurrencyCap(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	p, err := startProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	p.AllowPrivateIPs = true
+	p.maxTunnels = 2
+
+	target := ln.Addr().String()
+	g, _, err := p.grantFor([]string{"127.0.0.1:*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1, st1 := openRawConnect(t, p.port(), g.token, target)
+	defer c1.Close()
+	if !strings.Contains(st1, "200") {
+		t.Fatalf("first tunnel = %q, want 200", st1)
+	}
+	c2, st2 := openRawConnect(t, p.port(), g.token, target)
+	defer c2.Close()
+	if !strings.Contains(st2, "200") {
+		t.Fatalf("second tunnel = %q, want 200", st2)
+	}
+	// Third concurrent tunnel must be rejected with 429.
+	c3, st3 := openRawConnect(t, p.port(), g.token, target)
+	c3.Close()
+	if !strings.Contains(st3, "429") {
+		t.Fatalf("third tunnel = %q, want 429 Too Many Requests", st3)
+	}
+
+	// Closing one tunnel frees a slot.
+	c1.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c4, st4 := openRawConnect(t, p.port(), g.token, target)
+		if strings.Contains(st4, "200") {
+			c4.Close()
+			break
+		}
+		c4.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("slot never freed after closing first tunnel; last status = %q", st4)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestProxyTunnelIdleAndTotalTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	target := ln.Addr().String()
+
+	t.Run("idle timeout closes silent tunnel", func(t *testing.T) {
+		p, err := startProxy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.close()
+		p.AllowPrivateIPs = true
+		p.tunnelIdleTimeout = 80 * time.Millisecond
+		p.tunnelMaxDuration = 5 * time.Second
+
+		g, _, err := p.grantFor([]string{"127.0.0.1:*"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, st := openRawConnect(t, p.port(), g.token, target)
+		defer c.Close()
+		if !strings.Contains(st, "200") {
+			t.Fatalf("status = %q", st)
+		}
+		start := time.Now()
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 16)
+		if _, err := c.Read(buf); err == nil {
+			t.Fatal("expected silent tunnel to be closed")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("idle tunnel took %v to close, expected ~80ms", elapsed)
+		}
+	})
+
+	t.Run("total duration caps active trickling tunnel", func(t *testing.T) {
+		p, err := startProxy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.close()
+		p.AllowPrivateIPs = true
+		p.tunnelIdleTimeout = 5 * time.Second
+		p.tunnelMaxDuration = 150 * time.Millisecond
+
+		g, _, err := p.grantFor([]string{"127.0.0.1:*"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, st := openRawConnect(t, p.port(), g.token, target)
+		defer c.Close()
+		if !strings.Contains(st, "200") {
+			t.Fatalf("status = %q", st)
+		}
+		start := time.Now()
+		buf := make([]byte, 16)
+		closed := false
+		for time.Since(start) < 2*time.Second {
+			_ = c.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			if _, err := c.Write([]byte("x")); err != nil {
+				closed = true
+				break
+			}
+			if _, err := c.Read(buf); err != nil {
+				closed = true
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !closed {
+			t.Fatal("active trickling tunnel was not terminated by tunnelMaxDuration")
+		}
+	})
 }

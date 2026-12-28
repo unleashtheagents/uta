@@ -229,6 +229,13 @@ func newRunCmd() *cobra.Command {
 				if strategyFlag == "" && recovered.Strategy != "" {
 					strategyFlag = recovered.Strategy
 				}
+				if modeName := strings.TrimSpace(recovered.ModeName); modeName != "" && !cmd.Flags().Changed("mode") {
+					if curMode, _ := cmd.Flags().GetString("mode"); strings.TrimSpace(curMode) == "" {
+						if serr := cmd.Flags().Set("mode", modeName); serr != nil {
+							return fmt.Errorf("restore session mode %q: %w", modeName, serr)
+						}
+					}
+				}
 				preSet = recovered.PreSetSubtasks
 				priorOutcomes = recovered.PriorOutcomes
 				fmt.Fprintf(cmd.ErrOrStderr(),

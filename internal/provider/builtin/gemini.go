@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -104,6 +105,28 @@ func buildGeminiArgs(prompt, resumeID string, opts provider.RunOptions) []string
 	return args
 }
 
+// buildGeminiHeadlessArgs assembles argv for runHeadless, passing -p "" so
+// the prompt can be streamed over stdin (avoiding argv exposure in ps, E2BIG
+// on large prompts, and leading-dash flag confusion) while keeping
+// buildGeminiArgs compatible with callers that supply a prompt inline.
+// Note: Gemini CLI does not expose a --disallowedTools flag equivalent to
+// Claude Code; opts.DeniedTools/AllowedTools are enforced via the supervisor
+// capability gate and OS sandbox confinement.
+func buildGeminiHeadlessArgs(resumeID string, opts provider.RunOptions) []string {
+	return buildGeminiArgs("", resumeID, opts)
+}
+
+// geminiDefaultEnv returns the default environment overrides for headless
+// Gemini runs. GEMINI_CLI_TRUST_WORKSPACE=true prevents headless hangs on the
+// interactive trust dialog, unless the operator explicitly set it in the
+// process environment (e.g., GEMINI_CLI_TRUST_WORKSPACE=false).
+func geminiDefaultEnv() []string {
+	if strings.TrimSpace(os.Getenv("GEMINI_CLI_TRUST_WORKSPACE")) != "" {
+		return nil
+	}
+	return []string{"GEMINI_CLI_TRUST_WORKSPACE=true"}
+}
+
 func (g *Gemini) ResumeHeadless(ctx context.Context, sessionID, prompt string, opts provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
 	if sessionID == "" {
 		return provider.RunResult{}, fmt.Errorf("gemini resume: empty session id: %w", provider.ErrUnsupported)
@@ -112,7 +135,7 @@ func (g *Gemini) ResumeHeadless(ctx context.Context, sessionID, prompt string, o
 }
 
 func (g *Gemini) runHeadless(ctx context.Context, prompt, resumeID string, opts provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
-	args := buildGeminiArgs(prompt, resumeID, opts)
+	args := buildGeminiHeadlessArgs(resumeID, opts)
 
 	if opts.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -124,18 +147,17 @@ func (g *Gemini) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	if err != nil {
 		return provider.RunResult{}, fmt.Errorf("gemini: %w: binary 'gemini' not found on PATH", provider.ErrTransport)
 	}
-	// Gemini's workspace-trust dialog blocks indefinitely in headless mode
-	// without a TTY. Setting GEMINI_CLI_TRUST_WORKSPACE=true is the
-	// supported way to bypass it. We make it the default here so callers
-	// don't have to export it externally; opts.Env can still override
-	// because exec.Cmd honors the last occurrence of a key.
-	confined, err := cliCommand(ctx, g.Name(), binPath, args, opts, "GEMINI_CLI_TRUST_WORKSPACE=true")
+	confined, err := cliCommand(ctx, g.Name(), binPath, args, opts, geminiDefaultEnv()...)
 	if err != nil {
 		return provider.RunResult{}, err
 	}
 	defer confined.Release()
 	cmd := confined.Cmd
 
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return provider.RunResult{}, fmt.Errorf("gemini stdin pipe: %w", provider.ErrTransport)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return provider.RunResult{}, fmt.Errorf("gemini stdout pipe: %w", provider.ErrTransport)
@@ -146,6 +168,16 @@ func (g *Gemini) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	if err := cmd.Start(); err != nil {
 		return provider.RunResult{}, fmt.Errorf("gemini start: %w: %v", provider.ErrTransport, err)
 	}
+
+	stdinErrCh := make(chan error, 1)
+	go func() {
+		_, werr := io.WriteString(stdin, prompt)
+		cerr := stdin.Close()
+		if werr == nil {
+			werr = cerr
+		}
+		stdinErrCh <- werr
+	}()
 
 	var (
 		rawBuf    bytes.Buffer
@@ -177,6 +209,7 @@ func (g *Gemini) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	if exitErr, ok := waitErr.(*exec.ExitError); ok {
 		exit = exitErr.ExitCode()
 	}
+	stdinErr := <-stdinErrCh
 
 	// Gemini's stream-json envelope does not carry per-call token counts the
 	// way claude's does. Estimate token usage post-hoc from the byte length of
@@ -254,6 +287,9 @@ func (g *Gemini) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	}
 	if scanErr != nil {
 		return result, fmt.Errorf("gemini stream parse: %w: %v", provider.ErrTransport, scanErr)
+	}
+	if stdinErr != nil {
+		return result, fmt.Errorf("gemini stdin write: %w: %v", provider.ErrTransport, stdinErr)
 	}
 	return result, nil
 }

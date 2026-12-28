@@ -295,3 +295,35 @@ func TestParseGeminiLine_ToolCallPayloadIsFullEnvelope(t *testing.T) {
 		t.Fatalf("payload.type = %v, want tool_call", payload["type"])
 	}
 }
+
+func TestBuildGeminiHeadlessArgs_UsesStdinEmptyPrompt(t *testing.T) {
+	got := buildGeminiHeadlessArgs("sess-9", provider.RunOptions{
+		MCPConfigPath: "/tmp/uta-mcp.json",
+		ExtraArgs:     []string{"--model", "gemini-2.5-pro"},
+	})
+	want := []string{
+		"-p", "", "--output-format", "stream-json",
+		"-r", "sess-9",
+		"--mcp-config", "/tmp/uta-mcp.json",
+		"--model", "gemini-2.5-pro",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("args = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("args[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestGeminiDefaultEnv_RespectsExplicitOperatorSetting(t *testing.T) {
+	t.Setenv("GEMINI_CLI_TRUST_WORKSPACE", "")
+	if env := geminiDefaultEnv(); len(env) != 1 || env[0] != "GEMINI_CLI_TRUST_WORKSPACE=true" {
+		t.Fatalf("default env = %v, want GEMINI_CLI_TRUST_WORKSPACE=true", env)
+	}
+	t.Setenv("GEMINI_CLI_TRUST_WORKSPACE", "false")
+	if env := geminiDefaultEnv(); len(env) != 0 {
+		t.Fatalf("explicit operator setting must not be overridden, got %v", env)
+	}
+}

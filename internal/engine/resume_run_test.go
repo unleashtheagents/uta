@@ -264,3 +264,85 @@ func TestResumeRun_EndToEnd(t *testing.T) {
 		t.Errorf("meta_json missing resumed_from link: %q", sess.MetaJSON)
 	}
 }
+
+func TestBuildResumeRunRequest_FailsClosedOnMissingPromptBlob(t *testing.T) {
+	deps := newTestDeps(t)
+	const sessionID = "crashed-missing-blob"
+	if err := deps.Store.CreateSession(store.Session{
+		ID: sessionID, Goal: "ship feature", Worker: "worker",
+		Planner: "worker", Status: "failed", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p1, _ := deps.Blobs.Put([]byte("step 1"), "txt")
+	p2, _ := deps.Blobs.Put([]byte("step 2"), "txt")
+	p3, _ := deps.Blobs.Put([]byte("step 3"), "txt")
+
+	spec1 := SubtaskSpec{ID: "s1", Title: "design", Prompt: "step 1"}
+	spec2 := SubtaskSpec{ID: "s2", Title: "code", Prompt: "step 2", Needs: []string{"s1"}}
+	spec3 := SubtaskSpec{ID: "s3", Title: "docs", Prompt: "step 3", Needs: []string{"s2"}}
+
+	now := time.Now()
+	_ = deps.Store.CreateSubtask(store.Subtask{ID: "mb1", SessionID: sessionID, Ord: 0, SpecID: "s1", Title: "design", PromptRef: p1, Worker: "worker", Status: "pending", MetaJSON: subtaskSpecMeta(spec1)})
+	_ = deps.Store.UpdateSubtask(store.Subtask{ID: "mb1", Status: "completed", StartedAt: &now, CompletedAt: &now, ResultText: "done"})
+	_ = deps.Store.CreateSubtask(store.Subtask{ID: "mb2", SessionID: sessionID, Ord: 1, SpecID: "s2", Title: "code", PromptRef: p2, Worker: "worker", Status: "pending", MetaJSON: subtaskSpecMeta(spec2)})
+	_ = deps.Store.CreateSubtask(store.Subtask{ID: "mb3", SessionID: sessionID, Ord: 2, SpecID: "s3", Title: "docs", PromptRef: p3, Worker: "worker", Status: "pending", MetaJSON: subtaskSpecMeta(spec3)})
+
+	// Delete s2's prompt blob so s2 cannot be re-run. BuildResumeRunRequest must
+	// fail closed rather than dropping s2 from s3.Needs and running s3 on missing
+	// upstream work.
+	if err := deps.Blobs.Delete(p2); err != nil {
+		t.Fatalf("Blobs.Delete(%s): %v", p2, err)
+	}
+
+	_, _, err := BuildResumeRunRequest(deps.Store, deps.Blobs, sessionID)
+	if err == nil {
+		t.Fatal("expected BuildResumeRunRequest to fail closed when pending subtask prompt blob is missing, got nil")
+	}
+	if !strings.Contains(err.Error(), "prompt blob missing") || !strings.Contains(err.Error(), "s2") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestBuildResumeRunRequest_FailsClosedOnEmptyPromptBlob(t *testing.T) {
+	deps := newTestDeps(t)
+	const sessionID = "crashed-empty-blob"
+	if err := deps.Store.CreateSession(store.Session{
+		ID: sessionID, Goal: "ship", Worker: "worker", Status: "failed", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	emptyRef, _ := deps.Blobs.Put([]byte("   \n\t  "), "txt")
+	_ = deps.Store.CreateSubtask(store.Subtask{
+		ID: "eb1", SessionID: sessionID, Ord: 0, SpecID: "s1",
+		Title: "empty", PromptRef: emptyRef, Worker: "worker", Status: "pending",
+	})
+
+	_, _, err := BuildResumeRunRequest(deps.Store, deps.Blobs, sessionID)
+	if err == nil || !strings.Contains(err.Error(), "prompt blob is empty") {
+		t.Fatalf("expected fail-closed empty prompt error, got %v", err)
+	}
+}
+
+func TestBuildResumeRunRequest_FailsClosedOnMissingUpstreamDependency(t *testing.T) {
+	deps := newTestDeps(t)
+	const sessionID = "crashed-missing-dep"
+	if err := deps.Store.CreateSession(store.Session{
+		ID: sessionID, Goal: "ship", Worker: "worker", Status: "failed", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p1, _ := deps.Blobs.Put([]byte("step downstream"), "txt")
+	spec := SubtaskSpec{ID: "s2", Title: "downstream", Prompt: "step downstream", Needs: []string{"ghost-upstream"}}
+	_ = deps.Store.CreateSubtask(store.Subtask{
+		ID: "md1", SessionID: sessionID, Ord: 0, SpecID: "s2",
+		Title: "downstream", PromptRef: p1, Worker: "worker", Status: "pending",
+		MetaJSON: subtaskSpecMeta(spec),
+	})
+
+	_, _, err := BuildResumeRunRequest(deps.Store, deps.Blobs, sessionID)
+	if err == nil || !strings.Contains(err.Error(), "missing upstream subtask") || !strings.Contains(err.Error(), "ghost-upstream") {
+		t.Fatalf("expected fail-closed missing upstream error, got %v", err)
+	}
+}

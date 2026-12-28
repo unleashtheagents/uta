@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -30,20 +29,20 @@ var mutatingMCPTools = map[string]string{
 	"uta_whiteboard_set": "writes a new key/value entry to the inter-agent whiteboard database",
 }
 
-func registerWebP3Routes(mux *http.ServeMux, app *App, hub *webNotifyHub) {
+func registerWebP3Routes(mux *http.ServeMux, app *App, hub *webNotifyHub, getMCP func() *mcp.Server) {
 	nonces := hitl.NewNonceCache(hitl.DefaultMaxNonces)
 	a2aTasks := newA2ATaskRegistry(defaultMaxA2ATasks)
 	mux.HandleFunc("POST /api/mcp/invoke", func(w http.ResponseWriter, r *http.Request) {
-		handleWebMCPInvoke(w, r, app, hub)
+		handleWebMCPInvoke(w, r, getMCP, hub)
 	})
 	mux.HandleFunc("GET /api/mcp/resource", func(w http.ResponseWriter, r *http.Request) {
-		handleWebMCPResource(w, r, app)
+		handleWebMCPResource(w, r, getMCP)
 	})
 	mux.HandleFunc("GET /api/a2a/card", func(w http.ResponseWriter, r *http.Request) {
-		handleWebA2ACard(w, r, app)
+		handleWebA2ACard(w, r, getMCP)
 	})
 	mux.HandleFunc("POST /api/a2a/rpc", func(w http.ResponseWriter, r *http.Request) {
-		handleWebA2ARPC(w, r, app, hub, a2aTasks)
+		handleWebA2ARPCWithMCP(w, r, app, hub, a2aTasks, getMCP)
 	})
 	mux.HandleFunc("POST /api/hitl/callback", func(w http.ResponseWriter, r *http.Request) {
 		handleWebHITLCallback(w, r, app, hub, nonces)
@@ -153,44 +152,30 @@ func handleWebHITLCallback(w http.ResponseWriter, r *http.Request, app *App, hub
 }
 
 func callMCPJSONRPC(ctx context.Context, srv *mcp.Server, method string, params any) (*mcp.Message, error) {
-	reqObj := map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  method,
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	var paramsRaw json.RawMessage
 	if params != nil {
-		reqObj["params"] = params
+		b, err := json.Marshal(params)
+		if err != nil {
+			return nil, err
+		}
+		paramsRaw = b
 	}
-	reqLine, err := json.Marshal(reqObj)
-	if err != nil {
+	resp := srv.HandleMessage(ctx, mcp.Message{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  method,
+		Params:  paramsRaw,
+	})
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	reqLine = append(reqLine, '\n')
-
-	var outBuf bytes.Buffer
-	if err := srv.Serve(ctx, bytes.NewReader(reqLine), &outBuf); err != nil {
-		return nil, err
+	if resp == nil {
+		return nil, fmt.Errorf("mcp server returned no response for %s", method)
 	}
-
-	sc := bufio.NewScanner(&outBuf)
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var msg mcp.Message
-		if err := json.Unmarshal(line, &msg); err != nil {
-			continue
-		}
-		if len(msg.ID) > 0 && string(msg.ID) != "null" {
-			return &msg, nil
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	return nil, fmt.Errorf("mcp server returned no response for %s", method)
+	return resp, nil
 }
 
 func listLiveMCPTools(ctx context.Context, srv *mcp.Server) ([]mcp.Tool, error) {
@@ -213,11 +198,14 @@ func listLiveMCPTools(ctx context.Context, srv *mcp.Server) ([]mcp.Tool, error) 
 	return body.Tools, nil
 }
 
-func handleWebMCPInvoke(w http.ResponseWriter, r *http.Request, app *App, hub *webNotifyHub) {
+func handleWebMCPInvoke(w http.ResponseWriter, r *http.Request, getMCP func() *mcp.Server, hub *webNotifyHub) {
 	if !isSameOriginLocalRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	var req struct {
 		Tool      string          `json:"tool"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -243,7 +231,7 @@ func handleWebMCPInvoke(w http.ResponseWriter, r *http.Request, app *App, hub *w
 		}
 	}
 
-	srv := newConfiguredMCPServer(app)
+	srv := getMCP()
 	tools, err := listLiveMCPTools(r.Context(), srv)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -330,14 +318,14 @@ func handleWebMCPInvoke(w http.ResponseWriter, r *http.Request, app *App, hub *w
 	})
 }
 
-func handleWebMCPResource(w http.ResponseWriter, r *http.Request, app *App) {
+func handleWebMCPResource(w http.ResponseWriter, r *http.Request, getMCP func() *mcp.Server) {
 	uri := strings.TrimSpace(r.URL.Query().Get("uri"))
 	if uri == "" {
 		writeJSONError(w, http.StatusBadRequest, "missing uri query parameter")
 		return
 	}
 
-	srv := newConfiguredMCPServer(app)
+	srv := getMCP()
 	start := time.Now()
 	msg, err := callMCPJSONRPC(r.Context(), srv, "resources/read", map[string]any{
 		"uri": uri,
@@ -459,8 +447,8 @@ func mcpToolTags(name string) []string {
 	return tags
 }
 
-func handleWebA2ACard(w http.ResponseWriter, r *http.Request, app *App) {
-	srv := newConfiguredMCPServer(app)
+func handleWebA2ACard(w http.ResponseWriter, r *http.Request, getMCP func() *mcp.Server) {
+	srv := getMCP()
 	tools, err := listLiveMCPTools(r.Context(), srv)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

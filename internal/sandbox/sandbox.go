@@ -49,6 +49,9 @@ type Options struct {
 	// Mode, when not empty, decides over the mode in the rules files. It
 	// carries the --sandbox flag and UTA_SANDBOX.
 	Mode Mode
+	// ConfigFile, when not empty, is an explicit user-supplied rules file
+	// (such as --sandbox-config) loaded as a trusted layer.
+	ConfigFile string
 	// UTAHome is uta's home directory: the user's rules file is read from
 	// it, the sandbox cache lives in it, and commands cannot read the rest.
 	UTAHome string
@@ -137,12 +140,18 @@ func (s *Sandbox) rulesFor(workdir string, env []string) (*Rules, error) {
 	}
 	root = absolute(root, "")
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if l, ok := s.rules[root]; ok {
+		s.mu.Unlock()
 		return l.rules, l.err
 	}
-	rules, err := Load(root, s.opts.UTAHome)
+	rules, err := LoadWithConfig(root, s.opts.UTAHome, s.opts.ConfigFile)
 	s.rules[root] = &loadedRules{rules: rules, err: err}
+	s.mu.Unlock()
+	if err == nil && rules != nil && len(rules.Warnings) > 0 {
+		s.warnOnce("untrusted-rules:"+root, fmt.Sprintf(
+			"sandbox: untrusted project rules %s had weakening directives ignored (%s); set %s=1 or trust %s in %s to allow them.",
+			ProjectFile(root), strings.Join(rules.Warnings, "; "), TrustRepoEnv, canon(root), TrustedReposFile(s.opts.UTAHome)))
+	}
 	return rules, err
 }
 
@@ -385,7 +394,7 @@ func (s *Sandbox) confine(ctx context.Context, rules *Rules, workdir string, env
 		args := append([]string{"-p", seatbeltProfile(pol), "--"}, argv...)
 		c.Cmd = exec.CommandContext(ctx, be.bin, args...)
 	case backendBwrap:
-		release, err := holdDir(filepath.Join(pol.Workdir, ".uta"))
+		release, err := holdBwrapPaths(pol)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: %w", err)
 		}
@@ -927,7 +936,7 @@ func (s *Sandbox) StatusFor(provider, workdir string, env []string) (Status, err
 	}
 	st.Backend, st.Confined = be.name, true
 	if be.name == backendBwrap {
-		_, st.Unprotected = bwrapArgs(pol, lookupPath)
+		st.Unprotected = bwrapUnprotected(pol, lookupPath)
 	}
 	return st, nil
 }

@@ -151,7 +151,7 @@ func (s *Store) ListSessions(limit, offset int, statusFilter string) ([]Session,
 	q += pageSQL
 	args = append(args, pageArgs...)
 
-	rows, err := s.DB.Query(q, args...)
+	rows, err := s.ReadDB().Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +177,7 @@ func (s *Store) GetSession(id string) (Session, error) {
 	var sess Session
 	var createdNs int64
 	var completedNs sql.NullInt64
-	err := s.DB.QueryRow(
+	err := s.ReadDB().QueryRow(
 		`SELECT id, goal, worker, COALESCE(planner, ''), status, created_at, completed_at, COALESCE(final_answer_ref, ''), COALESCE(workflow_path, ''), meta_json, COALESCE(mode_name, '') FROM sessions WHERE id = ?`, id,
 	).Scan(&sess.ID, &sess.Goal, &sess.Worker, &sess.Planner, &sess.Status,
 		&createdNs, &completedNs, &sess.FinalAnswerRef, &sess.WorkflowPath, &sess.MetaJSON, &sess.ModeName)
@@ -208,7 +208,7 @@ func (s *Store) ListEvents(sessionID string, limit, offset int) ([]EventRow, err
 	pageSQL, pageArgs := paginationSQL(limit, offset)
 	q += pageSQL
 	args = append(args, pageArgs...)
-	rows, err := s.DB.Query(q, args...)
+	rows, err := s.ReadDB().Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +233,7 @@ func (s *Store) ListEvents(sessionID string, limit, offset int) ([]EventRow, err
 func (s *Store) LastSubtask(sessionID string) (Subtask, error) {
 	var t Subtask
 	var started, completed sql.NullInt64
-	err := s.DB.QueryRow(
+	err := s.ReadDB().QueryRow(
 		`SELECT id, session_id, ord, COALESCE(spec_id, ''), title, prompt_ref, worker, COALESCE(provider_session_id, ''), status, started_at, completed_at, COALESCE(result_text, ''), COALESCE(raw_output_ref, ''), COALESCE(error, ''), COALESCE(error_kind, ''), meta_json FROM subtasks WHERE session_id = ? ORDER BY ord DESC LIMIT 1`, sessionID,
 	).Scan(&t.ID, &t.SessionID, &t.Ord, &t.SpecID, &t.Title, &t.PromptRef, &t.Worker, &t.ProviderSessionID, &t.Status,
 		&started, &completed, &t.ResultText, &t.RawOutputRef, &t.Error, &t.ErrorKind, &t.MetaJSON)
@@ -324,7 +324,7 @@ func (s *Store) ModeStats(recentLimit int) (map[string]*ModeStat, error) {
 	}
 	out := map[string]*ModeStat{}
 
-	rows, err := s.DB.Query(
+	rows, err := s.ReadDB().Query(
 		`SELECT COALESCE(mode_name, '') AS mn,
 		        COUNT(*) AS n,
 		        MAX(created_at) AS last_used
@@ -355,7 +355,7 @@ func (s *Store) ModeStats(recentLimit int) (map[string]*ModeStat, error) {
 
 	// Subtask wall-clock seconds per mode. completed_at IS NOT NULL means
 	// the subtask terminated; we ignore in-flight rows.
-	stRows, err := s.DB.Query(
+	stRows, err := s.ReadDB().Query(
 		`SELECT COALESCE(s.mode_name, '') AS mn,
 		        COALESCE(SUM(CAST(t.completed_at AS REAL) - CAST(t.started_at AS REAL)), 0) AS ns
 		   FROM subtasks t
@@ -395,7 +395,7 @@ func (s *Store) ModeStats(recentLimit int) (map[string]*ModeStat, error) {
 
 	// Sentinel-alert counts last 24h per mode.
 	since := time.Now().Add(-24 * time.Hour).UnixNano()
-	alertRows, err := s.DB.Query(
+	alertRows, err := s.ReadDB().Query(
 		`SELECT COALESCE(s.mode_name, '') AS mn, COUNT(*) AS n
 		   FROM trajectory_events e
 		   JOIN sessions s ON s.id = e.session_id
@@ -429,11 +429,11 @@ func (s *Store) CountSessionsByMode(modeName string) (int, error) {
 	var n int
 	var err error
 	if modeName == "" {
-		err = s.DB.QueryRow(
+		err = s.ReadDB().QueryRow(
 			`SELECT COUNT(*) FROM sessions WHERE mode_name IS NULL OR mode_name = ''`,
 		).Scan(&n)
 	} else {
-		err = s.DB.QueryRow(
+		err = s.ReadDB().QueryRow(
 			`SELECT COUNT(*) FROM sessions WHERE mode_name = ?`, modeName,
 		).Scan(&n)
 	}
@@ -460,7 +460,7 @@ func (s *Store) recentSessionsForMode(modeName string, limit int) ([]Session, er
 	var rows *sql.Rows
 	var err error
 	if modeName == "" {
-		rows, err = s.DB.Query(
+		rows, err = s.ReadDB().Query(
 			`SELECT id, goal, worker, COALESCE(planner, ''), status, created_at, completed_at,
 			        COALESCE(final_answer_ref, ''), COALESCE(workflow_path, ''), meta_json,
 			        COALESCE(mode_name, '')
@@ -469,7 +469,7 @@ func (s *Store) recentSessionsForMode(modeName string, limit int) ([]Session, er
 			  ORDER BY created_at DESC
 			  LIMIT ?`, limit)
 	} else {
-		rows, err = s.DB.Query(
+		rows, err = s.ReadDB().Query(
 			`SELECT id, goal, worker, COALESCE(planner, ''), status, created_at, completed_at,
 			        COALESCE(final_answer_ref, ''), COALESCE(workflow_path, ''), meta_json,
 			        COALESCE(mode_name, '')
@@ -516,7 +516,7 @@ func (s *Store) ListSentinelAlertsSince(since time.Time, limit int) ([]SentinelA
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.DB.Query(
+	rows, err := s.ReadDB().Query(
 		`SELECT e.session_id, COALESCE(s.mode_name, ''), e.ts, e.payload_json
 		   FROM trajectory_events e
 		   JOIN sessions s ON s.id = e.session_id
@@ -573,7 +573,7 @@ func (s *Store) ResolveSessionID(idOrPrefix string) (string, error) {
 	}
 	if idOrPrefix == "latest" || idOrPrefix == "last" {
 		var id string
-		err := s.DB.QueryRow(`SELECT id FROM sessions ORDER BY created_at DESC LIMIT 1`).Scan(&id)
+		err := s.ReadDB().QueryRow(`SELECT id FROM sessions ORDER BY created_at DESC LIMIT 1`).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", errors.New("no sessions recorded yet")
 		}
@@ -583,7 +583,7 @@ func (s *Store) ResolveSessionID(idOrPrefix string) (string, error) {
 		return id, nil
 	}
 	var exact string
-	err := s.DB.QueryRow(`SELECT id FROM sessions WHERE id = ?`, idOrPrefix).Scan(&exact)
+	err := s.ReadDB().QueryRow(`SELECT id FROM sessions WHERE id = ?`, idOrPrefix).Scan(&exact)
 	if err == nil {
 		return exact, nil
 	}
@@ -592,7 +592,7 @@ func (s *Store) ResolveSessionID(idOrPrefix string) (string, error) {
 	}
 	// ESCAPE so a prefix containing % or _ can't widen the scan.
 	pattern := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(idOrPrefix) + "%"
-	rows, err := s.DB.Query(
+	rows, err := s.ReadDB().Query(
 		`SELECT id FROM sessions WHERE id LIKE ? ESCAPE '\' ORDER BY created_at DESC LIMIT 5`, pattern)
 	if err != nil {
 		return "", err
@@ -675,7 +675,7 @@ WHERE t.completed_at IS NOT NULL
 	q += `
 GROUP BY day, mode_name, provider
 ORDER BY day DESC, mode_name ASC, provider ASC`
-	rows, err := s.DB.Query(q, args...)
+	rows, err := s.ReadDB().Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -699,7 +699,7 @@ func (s *Store) SubtaskListBySession(sessionID string, limit, offset int) ([]Sub
 	pageSQL, pageArgs := paginationSQL(limit, offset)
 	q += pageSQL
 	args = append(args, pageArgs...)
-	rows, err := s.DB.Query(q, args...)
+	rows, err := s.ReadDB().Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -758,7 +758,7 @@ func (s *Store) InsertFileCheckpoint(cp FileCheckpoint) (int64, error) {
 // ListFileCheckpoints returns a session's checkpoints in the order they
 // were taken.
 func (s *Store) ListFileCheckpoints(sessionID string) ([]FileCheckpoint, error) {
-	rows, err := s.DB.Query(`SELECT id, session_id, COALESCE(subtask_id, ''), seq, ts, tool, path, workdir, existed, before_ref
+	rows, err := s.ReadDB().Query(`SELECT id, session_id, COALESCE(subtask_id, ''), seq, ts, tool, path, workdir, existed, before_ref
 		FROM file_checkpoints WHERE session_id = ? ORDER BY seq ASC`, sessionID)
 	if err != nil {
 		return nil, err
@@ -783,7 +783,7 @@ func (s *Store) ListFileCheckpoints(sessionID string) ([]FileCheckpoint, error) 
 // file checkpoint, or "" when none has.
 func (s *Store) LatestCheckpointSession() (string, error) {
 	var id string
-	err := s.DB.QueryRow(`SELECT session_id FROM file_checkpoints ORDER BY ts DESC LIMIT 1`).Scan(&id)
+	err := s.ReadDB().QueryRow(`SELECT session_id FROM file_checkpoints ORDER BY ts DESC LIMIT 1`).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

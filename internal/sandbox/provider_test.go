@@ -195,6 +195,7 @@ func TestProfileLinesExpandPlaceholders(t *testing.T) {
 // A provider's CLI is run as before where nothing confines it, and the
 // record says which of the two it was.
 func TestProviderCommand(t *testing.T) {
+	t.Setenv(TrustRepoEnv, "1")
 	work := tree(t, ".uta/sandbox.yaml")
 	if err := os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte(cliRules), 0o644); err != nil {
 		t.Fatal(err)
@@ -294,6 +295,7 @@ func TestProviderCommand(t *testing.T) {
 }
 
 func TestProviderStatusAndExplain(t *testing.T) {
+	t.Setenv(TrustRepoEnv, "1")
 	work := tree(t, ".uta/sandbox.yaml")
 	if err := os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte(cliRules), 0o644); err != nil {
 		t.Fatal(err)

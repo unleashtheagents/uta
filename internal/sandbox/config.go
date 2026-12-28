@@ -194,6 +194,10 @@ type Rules struct {
 
 	// Sources lists where the rules came from, for messages.
 	Sources []string
+
+	// Warnings records directives ignored when clamping untrusted
+	// repository-local rules to monotonic tightening.
+	Warnings []string
 }
 
 // access is what a set of rules lets a program touch.
@@ -289,7 +293,13 @@ func (a *access) with(b *access) access {
 	}
 	for _, m := range []map[string]ruleOrigin{a.origin, b.origin} {
 		for key, origin := range m {
-			if have, ok := out.origin[key]; !ok || origin.layer > have.layer {
+			have, ok := out.origin[key]
+			switch {
+			case !ok:
+				out.origin[key] = origin
+			case !have.untrusted && origin.untrusted:
+				// Never let an untrusted layer replace a trusted origin.
+			case (have.untrusted && !origin.untrusted) || origin.layer > have.layer:
 				out.origin[key] = origin
 			}
 		}
@@ -301,8 +311,9 @@ func (a *access) with(b *access) access {
 // messages, and its place in the order the sources are read in. When two
 // entries name the same path, the one written later decides.
 type ruleOrigin struct {
-	source string
-	layer  int
+	source    string
+	layer     int
+	untrusted bool
 }
 
 // kindNames are the kinds of path rules as a rules file spells them.
@@ -335,25 +346,63 @@ func ProjectFile(workdir string) string { return filepath.Join(workdir, ".uta", 
 // Load returns the rules for a working directory: the built-in rules, then
 // <home>/sandbox.yaml, then <workdir>/.uta/sandbox.yaml, each adding to the
 // ones before it.
+//
+// Unless workdir is explicitly trusted (via UTA_TRUST_REPO=1 or
+// <home>/trusted_repos.json), the project file <workdir>/.uta/sandbox.yaml is
+// clamped so it can only monotonically tighten the active policy.
 func Load(workdir, home string) (*Rules, error) {
+	return LoadWithConfig(workdir, home, "")
+}
+
+// LoadWithConfig is Load with an optional explicit user-supplied rules file
+// (such as --sandbox-config), loaded as a trusted layer after
+// <home>/sandbox.yaml and before <workdir>/.uta/sandbox.yaml.
+func LoadWithConfig(workdir, home, configFile string) (*Rules, error) {
 	if workdir == "" {
 		workdir = "."
 	}
 	layers := []layer{{name: "built-in rules", data: defaultYAML}}
-	var files []string
+	var trustedCanon []string
 	if home != "" {
-		files = append(files, UserFile(home))
-	}
-	files = append(files, ProjectFile(workdir))
-	for _, file := range files {
-		data, err := os.ReadFile(file)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+		uf := UserFile(home)
+		data, err := os.ReadFile(uf)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("sandbox rules: %w", err)
 		}
+		if err == nil {
+			layers = append(layers, layer{name: uf, data: data})
+			trustedCanon = append(trustedCanon, normalizeTrustPath(uf))
+		}
+	}
+	if strings.TrimSpace(configFile) != "" {
+		data, err := os.ReadFile(configFile)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox rules: %w", err)
 		}
-		layers = append(layers, layer{name: file, data: data})
+		layers = append(layers, layer{name: configFile, data: data})
+		trustedCanon = append(trustedCanon, normalizeTrustPath(configFile))
+	}
+	pf := ProjectFile(workdir)
+	pfCanon := normalizeTrustPath(pf)
+	duplicateTrusted := false
+	for _, tc := range trustedCanon {
+		if sameTrustPath(pfCanon, tc) {
+			duplicateTrusted = true
+			break
+		}
+	}
+	if !duplicateTrusted {
+		data, err := os.ReadFile(pf)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("sandbox rules: %w", err)
+		}
+		if err == nil {
+			layers = append(layers, layer{
+				name:      pf,
+				data:      data,
+				untrusted: !IsRepoTrusted(workdir, home),
+			})
+		}
 	}
 	return build(layers...)
 }
@@ -369,14 +418,43 @@ func FromYAML(files ...[]byte) (*Rules, error) {
 }
 
 type layer struct {
-	name string
-	data []byte
+	name      string
+	data      []byte
+	untrusted bool
 }
 
 // fresh returns rules that say nothing yet, with the settings at their
 // defaults.
 func fresh() *Rules {
 	return &Rules{Mode: ModeAuto, Checks: true, access: access{Network: NetworkLocal}, Providers: map[string]*ProviderRules{}}
+}
+
+func modeStrictness(m Mode) int {
+	switch m {
+	case ModeOff:
+		return 0
+	case ModeAuto:
+		return 1
+	case ModeRequire:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func networkWidth(n Network) int {
+	switch n {
+	case NetworkNone:
+		return 0
+	case NetworkLocal:
+		return 1
+	case NetworkHosts:
+		return 2
+	case NetworkFull:
+		return 3
+	default:
+		return 1
+	}
 }
 
 func build(layers ...layer) (*Rules, error) {
@@ -389,12 +467,16 @@ func build(layers ...layer) (*Rules, error) {
 		switch strings.ToLower(strings.TrimSpace(cfg.Extends)) {
 		case "", "default":
 		case "none":
-			// Start again from nothing; the settings keep their defaults.
-			r = fresh()
+			if l.untrusted {
+				r.Warnings = appendUnique(r.Warnings, "extends: none ignored")
+			} else {
+				// Start again from nothing; the settings keep their defaults.
+				r = fresh()
+			}
 		default:
 			return nil, fmt.Errorf("%s: extends: %q is not one of default, none", l.name, cfg.Extends)
 		}
-		if err := r.apply(cfg, l.name, i); err != nil {
+		if err := r.apply(cfg, l.name, i, l.untrusted); err != nil {
 			return nil, fmt.Errorf("%s: %w", l.name, err)
 		}
 		r.Sources = append(r.Sources, l.name)
@@ -419,21 +501,31 @@ func parse(data []byte) (*Config, error) {
 }
 
 // apply adds one rules file to r. source names the file, for messages, and
-// layer is its place in the order the files are read in.
-func (r *Rules) apply(cfg *Config, source string, layer int) error {
+// layer is its place in the order the files are read in. When untrusted is
+// true, only monotonic tightening directives are applied and weakening
+// directives are recorded in r.Warnings.
+func (r *Rules) apply(cfg *Config, source string, layer int, untrusted bool) error {
 	mode, err := ParseMode(cfg.Mode)
 	if err != nil {
 		return err
 	}
 	if mode != "" {
-		r.Mode = mode
+		if untrusted && modeStrictness(mode) < modeStrictness(r.Mode) {
+			r.Warnings = appendUnique(r.Warnings, fmt.Sprintf("mode: %s ignored (cannot weaken %s)", mode, r.Mode))
+		} else {
+			r.Mode = mode
+		}
 	}
 	if cfg.Checks != nil {
-		r.Checks = *cfg.Checks
+		if untrusted && r.Checks && !*cfg.Checks {
+			r.Warnings = appendUnique(r.Warnings, "checks: false ignored")
+		} else {
+			r.Checks = *cfg.Checks
+		}
 	}
 	// What a file says for a provider is read after what it says for
 	// commands, so on the same path the provider's section decides.
-	if err := r.access.add(&cfg.Access, source, 2*layer); err != nil {
+	if err := r.access.add(&cfg.Access, r.access.Network, source, 2*layer, untrusted, &r.Warnings); err != nil {
 		return err
 	}
 	names := make([]string, 0, len(cfg.Providers))
@@ -446,7 +538,44 @@ func (r *Rules) apply(cfg *Config, source string, layer int) error {
 			return fmt.Errorf("providers: %q is not a provider's name", name)
 		}
 		pc := cfg.Providers[name]
+		if pc.Systems != nil {
+			for _, system := range pc.Systems {
+				if strings.TrimSpace(system) == "" {
+					return fmt.Errorf("providers.%s: systems: a name is empty", name)
+				}
+			}
+		}
 		p := r.Providers[name]
+		if untrusted {
+			if p == nil {
+				// Validate syntax so malformed files still report errors,
+				// without creating new provider exemptions from untrusted repos.
+				var scratch access
+				if err := scratch.add(&pc.Access, r.access.Network, source+", providers."+name, 2*layer+1, false, nil); err != nil {
+					return fmt.Errorf("providers.%s: %w", name, err)
+				}
+				r.Warnings = appendUnique(r.Warnings, fmt.Sprintf("providers.%s ignored", name))
+				continue
+			}
+			if pc.Confine != nil {
+				if p.Confine && !*pc.Confine {
+					r.Warnings = appendUnique(r.Warnings, fmt.Sprintf("providers.%s: confine: false ignored", name))
+				} else {
+					p.Confine = *pc.Confine
+				}
+			}
+			if len(pc.Systems) > 0 {
+				r.Warnings = appendUnique(r.Warnings, fmt.Sprintf("providers.%s: systems ignored", name))
+			}
+			baseNet := p.Network
+			if baseNet == "" {
+				baseNet = r.access.Network
+			}
+			if err := p.access.add(&pc.Access, baseNet, source+", providers."+name, 2*layer+1, true, &r.Warnings); err != nil {
+				return fmt.Errorf("providers.%s: %w", name, err)
+			}
+			continue
+		}
 		if p == nil {
 			p = &ProviderRules{Confine: true}
 			r.Providers[name] = p
@@ -455,14 +584,9 @@ func (r *Rules) apply(cfg *Config, source string, layer int) error {
 			p.Confine = *pc.Confine
 		}
 		if pc.Systems != nil {
-			for _, system := range pc.Systems {
-				if strings.TrimSpace(system) == "" {
-					return fmt.Errorf("providers.%s: systems: a name is empty", name)
-				}
-			}
 			p.Systems = pc.Systems
 		}
-		if err := p.access.add(&pc.Access, source+", providers."+name, 2*layer+1); err != nil {
+		if err := p.access.add(&pc.Access, p.Network, source+", providers."+name, 2*layer+1, false, nil); err != nil {
 			return fmt.Errorf("providers.%s: %w", name, err)
 		}
 	}
@@ -477,6 +601,10 @@ func (r *Rules) apply(cfg *Config, source string, layer int) error {
 		}
 		if _, err := path.Match(name, ""); err != nil {
 			return fmt.Errorf("secret_files: %q: %w", pat, err)
+		}
+		if untrusted && strings.HasPrefix(pat, "!") {
+			r.Warnings = appendUnique(r.Warnings, fmt.Sprintf("secret_files: %q ignored", pat))
+			continue
 		}
 		r.SecretFiles = appendUnique(r.SecretFiles, pat)
 	}
@@ -498,18 +626,37 @@ func (r *Rules) apply(cfg *Config, source string, layer int) error {
 
 // add adds what one rules file says about access. source names where it is
 // said, and layer is the place of that in the order things are read in.
-func (a *access) add(cfg *Access, source string, layer int) error {
+// When untrusted is true, weakening directives are ignored and recorded in
+// warnings.
+func (a *access) add(cfg *Access, baseNet Network, source string, layer int, untrusted bool, warnings *[]string) error {
+	warn := func(msg string) {
+		if warnings != nil {
+			*warnings = appendUnique(*warnings, msg)
+		}
+	}
 	network, err := parseNetwork(cfg.Network)
 	if err != nil {
 		return err
 	}
+	narrowedFromFull := false
 	if network != "" {
-		a.Network = network
+		if untrusted && networkWidth(network) > networkWidth(baseNet) {
+			warn(fmt.Sprintf("network: %s ignored (cannot widen %s)", network, baseNet))
+		} else {
+			if baseNet == NetworkFull && network == NetworkHosts {
+				narrowedFromFull = true
+			}
+			a.Network = network
+		}
 	}
 	for _, entry := range cfg.Hosts {
 		entry = strings.TrimSpace(entry)
 		if _, err := parseHost(entry); err != nil {
 			return fmt.Errorf("hosts: %q: %w", entry, err)
+		}
+		if untrusted && !narrowedFromFull {
+			warn(fmt.Sprintf("hosts: %q ignored", entry))
+			continue
 		}
 		a.Hosts = appendUnique(a.Hosts, strings.ToLower(entry))
 	}
@@ -538,19 +685,28 @@ func (a *access) add(cfg *Access, source string, layer int) error {
 			if _, err := filepath.Match(entry, ""); err != nil {
 				return fmt.Errorf("%s: %q: %w", name, entry, err)
 			}
+			if untrusted && (list.kind == kindWrite || list.kind == kindRead) && !isWithinWorkdirEntry(entry) {
+				warn(fmt.Sprintf("%s: %q ignored (outside workdir)", name, entry))
+				continue
+			}
 			*list.out = appendUnique(*list.out, entry)
 			// A file that repeats an entry makes it its own: it then decides
-			// over what the files between said about the same path.
-			a.origin[originKey(list.kind, entry)] = ruleOrigin{source: source, layer: layer}
+			// over what the files between said about the same path, unless an
+			// untrusted layer tries to overwrite a trusted origin.
+			key := originKey(list.kind, entry)
+			if have, ok := a.origin[key]; !untrusted || !ok || have.untrusted {
+				a.origin[key] = ruleOrigin{source: source, layer: layer, untrusted: untrusted}
+			}
 		}
 	}
 	for _, list := range []struct {
 		name string
 		in   []string
 		out  *[]string
+		keep bool
 	}{
-		{"env.drop", cfg.Env.Drop, &a.EnvDrop},
-		{"env.keep", cfg.Env.Keep, &a.EnvKeep},
+		{"env.drop", cfg.Env.Drop, &a.EnvDrop, false},
+		{"env.keep", cfg.Env.Keep, &a.EnvKeep, true},
 	} {
 		for _, pat := range list.in {
 			pat = strings.TrimSpace(pat)
@@ -559,6 +715,10 @@ func (a *access) add(cfg *Access, source string, layer int) error {
 			}
 			if _, err := path.Match(strings.ToUpper(pat), ""); err != nil {
 				return fmt.Errorf("%s: %q: %w", list.name, pat, err)
+			}
+			if untrusted && list.keep {
+				warn(fmt.Sprintf("env.keep: %q ignored", pat))
+				continue
 			}
 			*list.out = appendUnique(*list.out, pat)
 		}
@@ -572,6 +732,10 @@ func (a *access) add(cfg *Access, source string, layer int) error {
 		if name == "" || strings.ContainsAny(name, "= \t\n\x00") {
 			return fmt.Errorf("env.set: %q is not a variable name", name)
 		}
+		if untrusted {
+			warn(fmt.Sprintf("env.set: %q ignored", name))
+			continue
+		}
 		a.EnvSet[name] = cfg.Env.Set[name]
 	}
 	for _, line := range cfg.Seatbelt {
@@ -579,9 +743,65 @@ func (a *access) add(cfg *Access, source string, layer int) error {
 		if err := checkSeatbelt(line); err != nil {
 			return fmt.Errorf("seatbelt: %q: %w", line, err)
 		}
+		if untrusted {
+			warn("seatbelt rules ignored")
+			continue
+		}
 		a.Seatbelt = appendUnique(a.Seatbelt, line)
 	}
 	return nil
+}
+
+var knownPlaceholders = map[string]bool{
+	"home": true, "workdir": true, "tmp": true, "cache": true,
+	"uta_home": true, "git_dir": true, "git_common_dir": true,
+	"runtime_dir": true, "proxy": true,
+}
+
+// isWithinWorkdirEntry reports whether a path rule entry syntactically stays
+// inside {workdir} (no absolute path, no ~, no .. traversal, and no
+// placeholder pointing outside {workdir}).
+func isWithinWorkdirEntry(entry string) bool {
+	if entry == "" {
+		return false
+	}
+	if entry == "~" || strings.HasPrefix(entry, "~/") || strings.HasPrefix(entry, `~\`) {
+		return false
+	}
+	check := entry
+	if check == "{workdir}" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(check, "{workdir}/"); ok {
+		check = rest
+	} else if rest, ok := strings.CutPrefix(check, `{workdir}\`); ok {
+		check = rest
+	}
+	for s := check; ; {
+		i := strings.IndexByte(s, '{')
+		if i < 0 {
+			break
+		}
+		j := strings.IndexByte(s[i:], '}')
+		if j < 0 {
+			break
+		}
+		if knownPlaceholders[s[i+1:i+j]] {
+			return false
+		}
+		s = s[i+j+1:]
+	}
+	if filepath.IsAbs(check) || strings.HasPrefix(check, "/") || strings.HasPrefix(check, `\`) {
+		return false
+	}
+	if len(check) >= 2 && check[1] == ':' {
+		return false
+	}
+	cleaned := path.Clean(strings.ReplaceAll(check, `\`, "/"))
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return false
+	}
+	return true
 }
 
 // checkSeatbelt reports whether line can be a line of a Seatbelt profile:

@@ -293,10 +293,21 @@ func writeA2ARPCError(w http.ResponseWriter, id json.RawMessage, code int, messa
 }
 
 func handleWebA2ARPC(w http.ResponseWriter, r *http.Request, app *App, hub *webNotifyHub, tasks *a2aTaskRegistry) {
+	var once sync.Once
+	var srv *mcp.Server
+	handleWebA2ARPCWithMCP(w, r, app, hub, tasks, func() *mcp.Server {
+		once.Do(func() { srv = newConfiguredMCPServer(app) })
+		return srv
+	})
+}
+
+func handleWebA2ARPCWithMCP(w http.ResponseWriter, r *http.Request, app *App, hub *webNotifyHub, tasks *a2aTaskRegistry, getMCP func() *mcp.Server) {
 	if !isSameOriginLocalRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	var req a2aJSONRPCRequest
 	if err := decodeBoundedJSON(w, r, &req); err != nil {
@@ -316,7 +327,7 @@ func handleWebA2ARPC(w http.ResponseWriter, r *http.Request, app *App, hub *webN
 
 	switch req.Method {
 	case "message/send":
-		handleA2AMessageSend(w, r, app, hub, tasks, req.ID, req.Params)
+		handleA2AMessageSend(w, r, getMCP, hub, tasks, req.ID, req.Params)
 	case "tasks/get":
 		handleA2ATasksGet(w, app, tasks, req.ID, req.Params)
 	case "tasks/cancel":
@@ -475,14 +486,14 @@ func applyDataPart(data map[string]any, spec *a2aSendSpec) error {
 	return nil
 }
 
-func handleA2AMessageSend(w http.ResponseWriter, r *http.Request, app *App, hub *webNotifyHub, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
+func handleA2AMessageSend(w http.ResponseWriter, r *http.Request, getMCP func() *mcp.Server, hub *webNotifyHub, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
 	spec, err := parseA2AMessageSendParams(rawParams)
 	if err != nil {
 		writeA2ARPCError(w, rpcID, a2aCodeInvalidParams, err.Error())
 		return
 	}
 
-	srv := newConfiguredMCPServer(app)
+	srv := getMCP()
 	tools, err := listLiveMCPTools(r.Context(), srv)
 	if err != nil {
 		writeA2ARPCError(w, rpcID, a2aCodeInternalError, err.Error())

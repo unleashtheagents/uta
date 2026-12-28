@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/sandbox"
 )
 
 func TestNebius_Detect(t *testing.T) {
@@ -1136,5 +1137,223 @@ func TestNebius_SentinelWarnsOnFileTools(t *testing.T) {
 	close(events2)
 	if _, err := os.Stat(filepath.Join(dir2, "note.txt")); err == nil {
 		t.Fatal("strict mode must block the write")
+	}
+}
+
+func TestNebius_PreExecutionEnforcesAllowedAndDeniedTools(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "readme.txt"), []byte("hello audit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var advertised []string
+	var replayedToolMsgs []string
+	round := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		round++
+		var req nebiusChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if round == 1 {
+			for _, tl := range req.Tools {
+				advertised = append(advertised, tl.Function.Name)
+			}
+			// Model attempts forbidden write_file, edit_file, and non-allowed run_command,
+			// alongside an allowed read_file — even with PreApproveTools:["*"] and allowAllGate.
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[
+				{"id":"c1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"pwn.txt\",\"content\":\"nope\"}"}},
+				{"id":"c2","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"readme.txt\",\"target\":\"hello\",\"replacement\":\"hacked\"}"}},
+				{"id":"c3","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"rm -rf /tmp/nope\"}"}},
+				{"id":"c4","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"readme.txt\"}"}}
+			]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+			return
+		}
+		for _, m := range req.Messages {
+			if m.Role == "tool" {
+				replayedToolMsgs = append(replayedToolMsgs, m.Content)
+			}
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"audit complete"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer srv.Close()
+
+	n := &Nebius{Client: srv.Client(), BaseURL: srv.URL + "/v1", APIKey: "k"}
+	events := make(chan provider.Event, 64)
+	res, err := n.RunHeadless(context.Background(), "audit repo", provider.RunOptions{
+		Workdir:         dir,
+		Role:            provider.RoleWorker,
+		PreApproveTools: []string{"*"},
+		AllowedTools:    []string{"Read", "read_file", "list_dir", "search_files", "glob", "run_command(go vet*)"},
+		ToolGate:        allowAllGate{},
+		Env:             []string{"UTA_NEBIUS_SENTINEL=0", "UTA_NEBIUS_STREAM=0", "UTA_NEBIUS_MAX_RETRIES=0"},
+	}, events)
+	close(events)
+	if err != nil {
+		t.Fatalf("RunHeadless: %v", err)
+	}
+	if res.FinalText != "audit complete" {
+		t.Fatalf("FinalText = %q", res.FinalText)
+	}
+	// Advertised tools must exclude write_file and edit_file.
+	advJoined := strings.Join(advertised, ",")
+	if strings.Contains(advJoined, "write_file") || strings.Contains(advJoined, "edit_file") {
+		t.Errorf("audit AllowedTools must not advertise write_file/edit_file, got %v", advertised)
+	}
+	if !strings.Contains(advJoined, "read_file") || !strings.Contains(advJoined, "run_command") {
+		t.Errorf("audit AllowedTools should still advertise read_file and run_command, got %v", advertised)
+	}
+	// Disk must be completely untouched.
+	if _, err := os.Stat(filepath.Join(dir, "pwn.txt")); err == nil {
+		t.Fatal("write_file executed despite audit AllowedTools")
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "readme.txt")); string(got) != "hello audit" {
+		t.Fatalf("edit_file mutated readme.txt despite audit AllowedTools: %q", string(got))
+	}
+	if len(replayedToolMsgs) != 4 {
+		t.Fatalf("expected 4 tool results, got %d: %v", len(replayedToolMsgs), replayedToolMsgs)
+	}
+	for i := 0; i < 3; i++ {
+		if !strings.Contains(replayedToolMsgs[i], "denied by uta capability gate") {
+			t.Errorf("tool %d should have been denied synchronously, got %q", i, replayedToolMsgs[i])
+		}
+	}
+	if replayedToolMsgs[3] != "hello audit" {
+		t.Errorf("allowed read_file should succeed, got %q", replayedToolMsgs[3])
+	}
+	var capDenied int
+	for ev := range events {
+		if ev.Kind == provider.EventToolDenied && strings.Contains(string(ev.Payload), `"source":"capability_gate"`) {
+			capDenied++
+		}
+	}
+	if capDenied != 3 {
+		t.Errorf("EventToolDenied count = %d, want 3", capDenied)
+	}
+
+	// Verify DeniedTools blocks normalized ./.env, sub/../.env, and multiline rm -rf synchronously.
+	round = 0
+	replayedToolMsgs = nil
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		round++
+		var req nebiusChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if round == 1 {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[
+				{"id":"d1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"./.env\",\"content\":\"SECRET=1\"}"}},
+				{"id":"d2","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"sub/../.env.prod\",\"content\":\"SECRET=2\"}"}},
+				{"id":"d3","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"rm -rf /tmp/x\\necho ok\"}"}}
+			]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+			return
+		}
+		for _, m := range req.Messages {
+			if m.Role == "tool" {
+				replayedToolMsgs = append(replayedToolMsgs, m.Content)
+			}
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"blocked"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+	}))
+	defer srv2.Close()
+
+	n2 := &Nebius{Client: srv2.Client(), BaseURL: srv2.URL + "/v1", APIKey: "k"}
+	if _, err := n2.RunHeadless(context.Background(), "deny test", provider.RunOptions{
+		Workdir:         dir,
+		Role:            provider.RoleWorker,
+		PreApproveTools: []string{"*"},
+		DeniedTools:     []string{"write_file(.env*)", "Bash(rm -rf *)"},
+		ToolGate:        allowAllGate{},
+		Env:             []string{"UTA_NEBIUS_SENTINEL=0", "UTA_NEBIUS_STREAM=0", "UTA_NEBIUS_MAX_RETRIES=0"},
+	}, nil); err != nil {
+		t.Fatalf("RunHeadless DeniedTools: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".env")); err == nil {
+		t.Fatal("write_file(./.env) bypassed DeniedTools")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".env.prod")); err == nil {
+		t.Fatal("write_file(sub/../.env.prod) bypassed DeniedTools")
+	}
+	for i, msg := range replayedToolMsgs {
+		if !strings.Contains(msg, "denied by uta capability gate") {
+			t.Errorf("denied call %d was not blocked: %q", i, msg)
+		}
+	}
+}
+
+func TestNebius_ResolveSafeWorkdirPath_BlocksSymlinkEscapesWithSandboxOff(t *testing.T) {
+	parent := t.TempDir()
+	work := filepath.Join(parent, "repo")
+	outside := filepath.Join(parent, "other-repo")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := filepath.Join(outside, ".env")
+	if err := os.WriteFile(secretPath, []byte("OUTSIDE_SECRET=topsecret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "ok.txt"), []byte("inside ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretPath, filepath.Join(work, "env_link")); err != nil {
+		t.Skip("symlinks unsupported:", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(work, "dir_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "dangling_new.env"), filepath.Join(work, "dangling_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(work, "ok.txt"), filepath.Join(work, "internal_link")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicitly disable the OS sandbox (--sandbox off) and verify containment holds.
+	useSandbox(t, sandbox.Options{Mode: sandbox.ModeOff})
+	opts := provider.RunOptions{Workdir: work}
+
+	// Symlink read escapes must fail.
+	for _, rel := range []string{"env_link", "dir_link/.env", "dangling_link"} {
+		if _, err := resolveSafeWorkdirPath(work, rel); err == nil {
+			t.Errorf("resolveSafeWorkdirPath(%q) must fail for outside symlink", rel)
+		}
+	}
+	if out, isErr := executeNebiusToolCall(context.Background(), toolCall("read_file", map[string]any{"path": "env_link"}), opts); !isErr || strings.Contains(out, "OUTSIDE_SECRET") {
+		t.Fatalf("read_file through symlink leaked secret: err=%v out=%q", isErr, out)
+	}
+	if out, isErr := executeNebiusToolCall(context.Background(), toolCall("list_dir", map[string]any{"path": "dir_link"}), opts); !isErr {
+		t.Fatalf("list_dir through outside dir symlink must fail: %q", out)
+	}
+
+	// Symlink write/edit escapes (including dangling symlinks and non-existent children) must fail.
+	for _, tc := range []nebiusToolCall{
+		toolCall("write_file", map[string]any{"path": "env_link", "content": "overwritten"}),
+		toolCall("edit_file", map[string]any{"path": "env_link", "target": "topsecret", "replacement": "pwned"}),
+		toolCall("write_file", map[string]any{"path": "dir_link/sub/new.txt", "content": "escaped"}),
+		toolCall("write_file", map[string]any{"path": "dangling_link", "content": "escaped"}),
+	} {
+		if out, isErr := executeNebiusToolCall(context.Background(), tc, opts); !isErr {
+			t.Errorf("%s(%s) escaped workspace via symlink: %q", tc.Function.Name, tc.Function.Arguments, out)
+		}
+	}
+	if got, _ := os.ReadFile(secretPath); string(got) != "OUTSIDE_SECRET=topsecret\n" {
+		t.Fatalf("outside secret was modified: %q", string(got))
+	}
+	if _, err := os.Stat(filepath.Join(outside, "dangling_new.env")); err == nil {
+		t.Fatal("dangling symlink write created file outside workspace")
+	}
+
+	// search_files and glob must also hide outside symlinks when sandbox is off.
+	if out, _ := executeNebiusToolCall(context.Background(), toolCall("search_files", map[string]any{"pattern": "OUTSIDE_SECRET"}), opts); strings.Contains(out, "topsecret") || strings.Contains(out, "env_link") {
+		t.Errorf("search_files leaked outside symlink: %q", out)
+	}
+	if out, _ := executeNebiusToolCall(context.Background(), toolCall("glob", map[string]any{"pattern": "*"}), opts); strings.Contains(out, "env_link") || strings.Contains(out, "dangling_link") {
+		t.Errorf("glob exposed outside symlink: %q", out)
+	}
+
+	// Internal symlink staying within workdir remains permitted.
+	if out, isErr := executeNebiusToolCall(context.Background(), toolCall("read_file", map[string]any{"path": "internal_link"}), opts); isErr || strings.TrimSpace(out) != "inside ok" {
+		t.Errorf("internal symlink inside workdir should still work: err=%v out=%q", isErr, out)
 	}
 }

@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/unleashtheagents/uta/internal/engine/capability"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/skills"
 )
@@ -568,9 +569,19 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		Content: effectivePrompt,
 	})
 
+	capGate := capability.NewGate(opts.AllowedTools, opts.DeniedTools)
 	tools := p.toolsFor(opts)
 	if len(tools) > 0 {
 		tools = append(tools, n.nebiusMCPToolSpecs(opts, events)...)
+	}
+	if !capGate.Empty() && len(tools) > 0 {
+		filtered := make([]nebiusToolSpec, 0, len(tools))
+		for _, t := range tools {
+			if capGate.AllowsToolName(t.Function.Name) {
+				filtered = append(filtered, t)
+			}
+		}
+		tools = filtered
 	}
 	// Streaming: on by default whenever there is a listener, so assistant
 	// text reaches the terminal as it is generated; tool-call deltas are
@@ -853,7 +864,33 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 				Workdir:   opts.Workdir,
 			}
 			gated := false
-			if opts.ToolGate != nil {
+			if !capGate.Empty() {
+				rawArgs := json.RawMessage(strings.TrimSpace(tc.Function.Arguments))
+				if len(rawArgs) == 0 || !json.Valid(rawArgs) {
+					rawArgs = json.RawMessage("{}")
+				}
+				if dec, matched := capGate.Inspect(tc.Function.Name, rawArgs); dec == capability.Deny {
+					gated = true
+					reason := "tool call not permitted by profile allowed_tools"
+					if matched != "" {
+						reason = "matches denied_tools rule " + matched
+					}
+					toolOutput = fmt.Sprintf("denied by uta capability gate: %s", reason)
+					isErr = true
+					if events != nil {
+						pl, _ := json.Marshal(map[string]any{
+							"tool":      tc.Function.Name,
+							"arguments": tc.Function.Arguments,
+							"summary":   gateReq.Summary,
+							"reason":    reason,
+							"pattern":   matched,
+							"source":    "capability_gate",
+						})
+						events <- provider.Event{Kind: provider.EventToolDenied, Timestamp: time.Now(), Payload: pl}
+					}
+				}
+			}
+			if !gated && opts.ToolGate != nil {
 				decision, gerr := opts.ToolGate.Check(ctx, gateReq)
 				if gerr != nil {
 					return provider.RunResult{}, fmt.Errorf("%s tool gate: %w", name, gerr)

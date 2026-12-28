@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,29 +10,53 @@ import (
 	"time"
 
 	"github.com/unleashtheagents/uta/internal/skills"
-	"github.com/unleashtheagents/uta/internal/store"
 )
 
 func TestSkillsCrystallize_RedactsSecretsAndIsDiscoverable(t *testing.T) {
 	tmp := t.TempDir()
-	sess := store.Session{
+	syntheticSecret := strings.Join([]string{"sk-ant-api03-", "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"}, "")
+	trace := skills.SessionTrace{
 		ID:        "99887766-1111-2222-3333-444444444444",
-		Goal:      "Add token-bucket rate limiter with secret sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF",
+		Goal:      "Add token-bucket rate limiter with secret " + syntheticSecret,
 		Worker:    "claude",
 		Status:    "completed",
 		ModeName:  "dev",
-		CreatedAt: time.Now(),
-	}
-	subs := []store.Subtask{
-		{SpecID: "s1", Title: "Implement limiter", Worker: "claude", Status: "completed", ResultText: "Added internal/ratelimit/limiter.go"},
-	}
-	events := []store.EventRow{
-		{Kind: "gate_passed", Payload: []byte(`{"cmd":"go test -race ./internal/ratelimit/..."}`)},
-		{Kind: "subtask_tool_call", Payload: []byte(`{"tool_name":"edit_file"}`)},
+		CreatedAt: time.Now().UTC(),
+		Subtasks: []skills.SubtaskTrace{
+			{
+				ID:         "s1",
+				Ord:        1,
+				Title:      "Implement limiter",
+				Status:     "completed",
+				ResultText: "Added internal/ratelimit/limiter.go",
+			},
+		},
+		Events: []skills.EventTrace{
+			{Kind: "gate_passed", Payload: json.RawMessage(`{"cmd":"go test -race ./internal/ratelimit/...","exit":0}`)},
+			{Kind: "subtask_tool_call", Payload: json.RawMessage(`{"name":"edit_file"}`)},
+		},
 	}
 
-	slug := sanitizeSkillSlug("rate-limit-gateway")
-	md := renderCrystallizedSkillMarkdown(slug, sess, subs, events, "All 14 race tests passed.")
+	outDir := filepath.Join(tmp, ".agents", "skills")
+	rep, err := skills.Crystallize(context.Background(), []skills.SessionTrace{trace}, skills.CrystallizeOptions{
+		Workdir:     tmp,
+		OutDir:      outDir,
+		SkillName:   "rate-limit-gateway",
+		RequireGate: true,
+	})
+	if err != nil {
+		t.Fatalf("skills.Crystallize: %v", err)
+	}
+	if len(rep.Skills) != 1 || !rep.Skills[0].Written {
+		t.Fatalf("expected 1 written crystallized skill, got %+v", rep.Skills)
+	}
+
+	sk := rep.Skills[0]
+	raw, err := os.ReadFile(sk.Path)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", sk.Path, err)
+	}
+	md := string(raw)
 	if strings.Contains(md, "sk-ant-api03-") {
 		t.Fatalf("crystallized SKILL.md leaked secret:\n%s", md)
 	}
@@ -38,17 +64,9 @@ func TestSkillsCrystallize_RedactsSecretsAndIsDiscoverable(t *testing.T) {
 		t.Fatalf("crystallized SKILL.md missing verification gate:\n%s", md)
 	}
 
-	skillFile := filepath.Join(tmp, ".agents", "skills", slug, "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(skillFile), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(skillFile, []byte(md), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
 	// Verify skills.Discover finds the newly crystallized skill!
 	cat := skills.Discover(tmp, "")
-	if _, ok := cat.Find(slug); !ok {
-		t.Fatalf("crystallized skill %q was not discovered by skills.Discover; items=%+v", slug, cat.Items)
+	if _, ok := cat.Find(sk.Slug); !ok {
+		t.Fatalf("crystallized skill %q was not discovered by skills.Discover; items=%+v", sk.Slug, cat.Items)
 	}
 }

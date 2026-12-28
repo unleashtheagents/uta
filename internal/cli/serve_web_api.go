@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -21,7 +20,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
-func registerWebAPIRoutes(mux *http.ServeMux, app *App, hub *webNotifyHub, ledgerCache *webLedgerCache) {
+func registerWebAPIRoutes(mux *http.ServeMux, app *App, hub *webNotifyHub, ledgerCache *webLedgerCache, getMCP func() *mcp.Server) {
 	mux.HandleFunc("GET /api/cost", func(w http.ResponseWriter, r *http.Request) {
 		handleWebCost(w, r, app)
 	})
@@ -50,7 +49,7 @@ func registerWebAPIRoutes(mux *http.ServeMux, app *App, hub *webNotifyHub, ledge
 		handleWebIdeas(w, r, app)
 	})
 	mux.HandleFunc("GET /api/mcp/schema", func(w http.ResponseWriter, r *http.Request) {
-		handleWebMCPSchema(w, r, app)
+		handleWebMCPSchema(w, r, getMCP)
 	})
 	mux.HandleFunc("GET /api/acp/config", func(w http.ResponseWriter, r *http.Request) {
 		handleWebACPConfig(w, r)
@@ -822,66 +821,43 @@ func handleWebIdeas(w http.ResponseWriter, r *http.Request, app *App) {
 	})
 }
 
-func handleWebMCPSchema(w http.ResponseWriter, r *http.Request, app *App) {
-	srv := newConfiguredMCPServer(app)
-	reqs := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":2,"method":"resources/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"resources/templates/list"}`,
-		`{"jsonrpc":"2.0","id":4,"method":"prompts/list"}`,
-		"",
-	}, "\n")
-	var outBuf bytes.Buffer
-	if err := srv.Serve(r.Context(), strings.NewReader(reqs), &outBuf); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
+func handleWebMCPSchema(w http.ResponseWriter, r *http.Request, getMCP func() *mcp.Server) {
+	srv := getMCP()
 	tools := []any{}
 	resources := []any{}
 	templates := []any{}
 	prompts := []any{}
 
-	sc := bufio.NewScanner(&outBuf)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		var msg mcp.Message
-		if err := json.Unmarshal(sc.Bytes(), &msg); err != nil || msg.Error != nil {
-			continue
+	if msg, err := callMCPJSONRPC(r.Context(), srv, "tools/list", nil); err == nil && msg.Error == nil {
+		var body struct {
+			Tools []any `json:"tools"`
 		}
-		var id int
-		if err := json.Unmarshal(msg.ID, &id); err != nil {
-			continue
+		if json.Unmarshal(msg.Result, &body) == nil && body.Tools != nil {
+			tools = body.Tools
 		}
-		switch id {
-		case 1:
-			var body struct {
-				Tools []any `json:"tools"`
-			}
-			if json.Unmarshal(msg.Result, &body) == nil && body.Tools != nil {
-				tools = body.Tools
-			}
-		case 2:
-			var body struct {
-				Resources []any `json:"resources"`
-			}
-			if json.Unmarshal(msg.Result, &body) == nil && body.Resources != nil {
-				resources = body.Resources
-			}
-		case 3:
-			var body struct {
-				ResourceTemplates []any `json:"resourceTemplates"`
-			}
-			if json.Unmarshal(msg.Result, &body) == nil && body.ResourceTemplates != nil {
-				templates = body.ResourceTemplates
-			}
-		case 4:
-			var body struct {
-				Prompts []any `json:"prompts"`
-			}
-			if json.Unmarshal(msg.Result, &body) == nil && body.Prompts != nil {
-				prompts = body.Prompts
-			}
+	}
+	if msg, err := callMCPJSONRPC(r.Context(), srv, "resources/list", nil); err == nil && msg.Error == nil {
+		var body struct {
+			Resources []any `json:"resources"`
+		}
+		if json.Unmarshal(msg.Result, &body) == nil && body.Resources != nil {
+			resources = body.Resources
+		}
+	}
+	if msg, err := callMCPJSONRPC(r.Context(), srv, "resources/templates/list", nil); err == nil && msg.Error == nil {
+		var body struct {
+			ResourceTemplates []any `json:"resourceTemplates"`
+		}
+		if json.Unmarshal(msg.Result, &body) == nil && body.ResourceTemplates != nil {
+			templates = body.ResourceTemplates
+		}
+	}
+	if msg, err := callMCPJSONRPC(r.Context(), srv, "prompts/list", nil); err == nil && msg.Error == nil {
+		var body struct {
+			Prompts []any `json:"prompts"`
+		}
+		if json.Unmarshal(msg.Result, &body) == nil && body.Prompts != nil {
+			prompts = body.Prompts
 		}
 	}
 

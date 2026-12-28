@@ -29,7 +29,17 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/unleashtheagents/uta/internal/engine/capability"
+	"github.com/unleashtheagents/uta/internal/sandbox"
 )
+
+// AllowRepoHooksEnv explicitly permits (or, when set to a false value like
+// "0", explicitly refuses) executing repo-local pre_tool/post_tool shell
+// hooks from <workdir>/.uta/permissions.yaml.
+const AllowRepoHooksEnv = "UTA_ALLOW_REPO_HOOKS"
+
+// ErrUntrustedHook is reported in HookResult.Err when a repo-local shell hook
+// is refused because its repository is not explicitly trusted.
+var ErrUntrustedHook = errors.New("refusing to execute shell hook from untrusted repository")
 
 // Verdict is what the rules say about a call.
 type Verdict int
@@ -61,7 +71,18 @@ type Hook struct {
 	Run string `yaml:"run"`
 	// Timeout caps the hook; 0 means 60s.
 	Timeout time.Duration `yaml:"timeout,omitempty"`
+
+	// untrusted is true when loaded from a repo-local .uta/permissions.yaml
+	// whose repository is not explicitly trusted. Untrusted hooks are refused
+	// instead of executed.
+	untrusted bool
+	source    string
+	trustHome string
 }
+
+// Untrusted reports whether the hook came from an untrusted repository-local
+// permissions file and will be refused rather than executed.
+func (h Hook) Untrusted() bool { return h.untrusted }
 
 // Hooks groups the two hook points.
 type Hooks struct {
@@ -137,31 +158,84 @@ func Save(path string, f File) error {
 // LoadMerged builds the effective policy for a workdir: the global file
 // plus the project file. Lists are unioned; project hooks run after
 // global hooks.
+//
+// Repo-local hooks from <workdir>/.uta/permissions.yaml are marked untrusted
+// and refused at execution time unless explicitly trusted via
+// UTA_ALLOW_REPO_HOOKS=1, UTA_TRUST_REPO=1, or <home>/trusted_repos.json.
 func LoadMerged(home, workdir string) (*Policy, error) {
 	p := &Policy{}
-	paths := []string{}
+	type sourceFile struct {
+		path    string
+		isLocal bool
+	}
+	var sources []sourceFile
+	globalPath := ""
 	if strings.TrimSpace(home) != "" {
-		paths = append(paths, GlobalFile(home))
+		globalPath = GlobalFile(home)
+		sources = append(sources, sourceFile{path: globalPath})
 	}
 	if strings.TrimSpace(workdir) != "" {
-		paths = append(paths, ProjectFile(workdir))
+		projectPath := ProjectFile(workdir)
+		if !samePath(globalPath, projectPath) {
+			sources = append(sources, sourceFile{path: projectPath, isLocal: true})
+		}
 	}
-	for _, path := range paths {
-		f, err := Load(path)
+	repoTrusted := false
+	if strings.TrimSpace(workdir) != "" {
+		repoTrusted = areRepoHooksTrusted(workdir, home)
+	}
+	for _, src := range sources {
+		f, err := Load(src.path)
 		if err != nil {
 			return nil, err
 		}
-		if _, statErr := os.Stat(path); statErr == nil {
-			p.Sources = append(p.Sources, path)
+		if _, statErr := os.Stat(src.path); statErr == nil {
+			p.Sources = append(p.Sources, src.path)
 		}
 		p.Allow = append(p.Allow, f.Allow...)
 		p.Ask = append(p.Ask, f.Ask...)
 		p.Deny = append(p.Deny, f.Deny...)
-		p.Hooks.PreTool = append(p.Hooks.PreTool, f.Hooks.PreTool...)
-		p.Hooks.PostTool = append(p.Hooks.PostTool, f.Hooks.PostTool...)
+		for _, h := range f.Hooks.PreTool {
+			h.source = src.path
+			h.trustHome = home
+			h.untrusted = src.isLocal && !repoTrusted
+			p.Hooks.PreTool = append(p.Hooks.PreTool, h)
+		}
+		for _, h := range f.Hooks.PostTool {
+			h.source = src.path
+			h.trustHome = home
+			h.untrusted = src.isLocal && !repoTrusted
+			p.Hooks.PostTool = append(p.Hooks.PostTool, h)
+		}
 	}
 	p.compile()
 	return p, nil
+}
+
+func areRepoHooksTrusted(workdir, home string) bool {
+	if allowed, ok := sandbox.ParseTrustEnv(os.Getenv(AllowRepoHooksEnv)); ok {
+		return allowed
+	}
+	return sandbox.IsRepoTrusted(workdir, home)
+}
+
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if absA, err := filepath.Abs(a); err == nil {
+		a = absA
+	}
+	if absB, err := filepath.Abs(b); err == nil {
+		b = absB
+	}
+	if realA, err := filepath.EvalSymlinks(a); err == nil {
+		a = realA
+	}
+	if realB, err := filepath.EvalSymlinks(b); err == nil {
+		b = realB
+	}
+	return a == b
 }
 
 // New builds a policy from in-memory lists (tests, embedded defaults).
@@ -273,13 +347,17 @@ type HookResult struct {
 
 // RunPreHooks runs matching pre-tool hooks in order. It returns the first
 // result whose exit status is 2 (a block) or nil when none blocked; other
-// failures are collected in warnings.
+// failures (including refused untrusted repo hooks) are collected in warnings.
 func (p *Policy) RunPreHooks(ctx context.Context, env HookEnv) (block *HookResult, warnings []HookResult) {
 	if p == nil {
 		return nil, nil
 	}
 	for _, h := range p.Hooks.PreTool {
 		if !hookMatches(h, env.Tool, env.Args) {
+			continue
+		}
+		if h.untrusted {
+			warnings = append(warnings, untrustedHookWarning(h))
 			continue
 		}
 		r := runHook(ctx, h, env)
@@ -294,13 +372,18 @@ func (p *Policy) RunPreHooks(ctx context.Context, env HookEnv) (block *HookResul
 }
 
 // RunPostHooks runs matching post-tool hooks and returns the outputs of
-// those that exited 2 (feedback for the model) plus other failures.
+// those that exited 2 (feedback for the model) plus other failures (including
+// refused untrusted repo hooks).
 func (p *Policy) RunPostHooks(ctx context.Context, env HookEnv) (feedback []HookResult, warnings []HookResult) {
 	if p == nil {
 		return nil, nil
 	}
 	for _, h := range p.Hooks.PostTool {
 		if !hookMatches(h, env.Tool, env.Args) {
+			continue
+		}
+		if h.untrusted {
+			warnings = append(warnings, untrustedHookWarning(h))
 			continue
 		}
 		r := runHook(ctx, h, env)
@@ -312,6 +395,22 @@ func (p *Policy) RunPostHooks(ctx context.Context, env HookEnv) (feedback []Hook
 		}
 	}
 	return feedback, warnings
+}
+
+func untrustedHookWarning(h Hook) HookResult {
+	src := h.source
+	if src == "" {
+		src = ".uta/permissions.yaml"
+	}
+	return HookResult{
+		Hook: h,
+		Exit: -1,
+		Err:  ErrUntrustedHook,
+		Output: fmt.Sprintf(
+			"refused untrusted repo hook from %s (set %s=1, %s=1, or trust this repository in %s to allow)",
+			src, AllowRepoHooksEnv, sandbox.TrustRepoEnv, sandbox.TrustedReposFile(h.trustHome),
+		),
+	}
 }
 
 func hookMatches(h Hook, tool string, args string) bool {

@@ -257,10 +257,202 @@ func tokenizeIntentWords(s string) []string {
 	})
 }
 
+// commonSubcommandAliases maps frequent CLI aliases and high-signal typos
+// (including edit distance > 2, such as `worktrees` -> `workspaces` or
+// `mcp`/`web` -> `serve`) to their canonical registered root subcommand.
+// Entries only take effect when the target exists in knownSubcommands.
+var commonSubcommandAliases = map[string]string{
+	"worktrees":  "workspaces",
+	"worktree":   "workspaces",
+	"wt":         "workspaces",
+	"sesions":    "sessions",
+	"sessons":    "sessions",
+	"session":    "sessions",
+	"prr":        "pr",
+	"prs":        "pr",
+	"demoo":      "demo",
+	"mcp":        "serve",
+	"web":        "serve",
+	"server":     "serve",
+	"provider":   "providers",
+	"skill":      "skills",
+	"limit":      "limits",
+	"permission": "permissions",
+	"perms":      "permissions",
+	"perm":       "permissions",
+	"idea":       "ideas",
+	"threads":    "thread",
+	"modes":      "mode",
+	"vibes":      "vibe",
+	"issues":     "issue",
+	"missions":   "mission",
+	"projects":   "project",
+	"dashboard":  "dash",
+}
+
+// naturalLanguageStarterWords lists common English words that frequently
+// start unquoted natural-language goals (`uta explain ...`, `uta show ...`,
+// `uta fix ...`, `uta rename ...`) and must never be misclassified as fuzzy
+// typos of short CLI subcommands.
+var naturalLanguageStarterWords = map[string]bool{
+	"analyze": true, "are": true, "auto": true, "bash": true, "both": true,
+	"can": true, "check": true, "clean": true, "close": true, "code": true,
+	"compare": true, "configure": true, "could": true, "data": true,
+	"debug": true, "deploy": true, "describe": true, "diagnose": true,
+	"do": true, "document": true, "does": true, "dump": true, "even": true,
+	"ever": true, "explain": true, "fast": true, "file": true, "find": true,
+	"give": true, "hash": true, "head": true, "how": true, "hunt": true,
+	"inspect": true, "install": true, "into": true, "investigate": true,
+	"is": true, "keep": true, "last": true, "line": true, "list": true,
+	"live": true, "make": true, "measure": true, "merge": true, "more": true,
+	"move": true, "need": true, "node": true, "open": true, "parse": true,
+	"pass": true, "path": true, "please": true, "print": true, "profile": true,
+	"pull": true, "push": true, "read": true, "real": true, "report": true,
+	"review": true, "save": true, "scan": true, "search": true, "send": true,
+	"share": true, "short": true, "should": true, "show": true, "solve": true,
+	"sort": true, "split": true, "state": true, "step": true, "stop": true,
+	"summarize": true, "sync": true, "task": true, "tell": true, "test": true,
+	"time": true, "trace": true, "unit": true, "validate": true, "verify": true,
+	"view": true, "was": true, "were": true, "what": true, "when": true,
+	"where": true, "which": true, "who": true, "why": true, "will": true,
+	"with": true, "would": true,
+}
+
+// SuggestSubcommandTypo checks whether token looks like a mistyped or aliased
+// root subcommand (via commonSubcommandAliases or length-aware
+// Damerau-Levenshtein distance <= 2 against knownSubcommands) rather than an
+// ordinary natural-language opening word.
+func SuggestSubcommandTypo(token string, knownSubcommands []string) (string, bool) {
+	tok := strings.ToLower(strings.TrimSpace(token))
+	if tok == "" || strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "@") ||
+		strings.HasPrefix(tok, ".") || strings.ContainsAny(tok, " \t\n/") {
+		return "", false
+	}
+
+	knownSet := make(map[string]bool, len(knownSubcommands))
+	candidates := make([]string, 0, len(knownSubcommands))
+	for _, raw := range knownSubcommands {
+		sub := strings.ToLower(strings.TrimSpace(raw))
+		if sub == "" || strings.HasPrefix(sub, "__") || knownSet[sub] {
+			continue
+		}
+		knownSet[sub] = true
+		candidates = append(candidates, sub)
+	}
+	if knownSet[tok] {
+		return "", false
+	}
+	if target, ok := commonSubcommandAliases[tok]; ok && knownSet[target] {
+		return target, true
+	}
+	if len(tok) < 2 || mutatingIntentVerbs[tok] || naturalLanguageStarterWords[tok] {
+		return "", false
+	}
+
+	best := ""
+	bestDist := 3
+	for _, sub := range candidates {
+		maxDist := 2
+		if len(sub) <= 4 {
+			maxDist = 1
+		}
+		if len(sub) <= 2 && len(tok) == 2 {
+			// For 2-letter subcommands (`pr`, `ws`, `qs`), only treat a 2-letter
+			// token as a typo when it is an exact transposition (e.g. `rp` -> `pr`),
+			// avoiding false positives on common 2-letter words like `or`/`as`/`us`.
+			if tok[0] != sub[1] || tok[1] != sub[0] {
+				continue
+			}
+		}
+		d := damerauLevenshtein(tok, sub)
+		if d == 0 || d > maxDist {
+			continue
+		}
+		if betterTypoCandidate(tok, sub, d, best, bestDist) {
+			best = sub
+			bestDist = d
+		}
+	}
+	return best, best != ""
+}
+
+func betterTypoCandidate(tok, cand string, dist int, best string, bestDist int) bool {
+	if best == "" || dist < bestDist {
+		return true
+	}
+	if dist > bestDist {
+		return false
+	}
+	candSamePrefix := len(tok) > 0 && len(cand) > 0 && tok[0] == cand[0]
+	bestSamePrefix := len(tok) > 0 && len(best) > 0 && tok[0] == best[0]
+	if candSamePrefix != bestSamePrefix {
+		return candSamePrefix
+	}
+	candLenDiff := len(cand) - len(tok)
+	if candLenDiff < 0 {
+		candLenDiff = -candLenDiff
+	}
+	bestLenDiff := len(best) - len(tok)
+	if bestLenDiff < 0 {
+		bestLenDiff = -bestLenDiff
+	}
+	if candLenDiff != bestLenDiff {
+		return candLenDiff < bestLenDiff
+	}
+	return cand < best
+}
+
+// damerauLevenshtein computes the optimal string alignment distance between a
+// and b (insertions, deletions, substitutions, and adjacent transpositions
+// each cost 1).
+func damerauLevenshtein(a, b string) int {
+	ra := []rune(a)
+	rb := []rune(b)
+	la, lb := len(ra), len(rb)
+	if la == 0 {
+		return lb
+	}
+	if lb == 0 {
+		return la
+	}
+	d := make([][]int, la+1)
+	for i := range d {
+		d[i] = make([]int, lb+1)
+		d[i][0] = i
+	}
+	for j := 0; j <= lb; j++ {
+		d[0][j] = j
+	}
+	for i := 1; i <= la; i++ {
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			v := d[i-1][j] + 1 // deletion
+			if ins := d[i][j-1] + 1; ins < v {
+				v = ins
+			}
+			if sub := d[i-1][j-1] + cost; sub < v {
+				v = sub
+			}
+			if i > 1 && j > 1 && ra[i-1] == rb[j-2] && ra[i-2] == rb[j-1] {
+				if tr := d[i-2][j-2] + 1; tr < v {
+					v = tr
+				}
+			}
+			d[i][j] = v
+		}
+	}
+	return d[la][lb]
+}
+
 // LooksLikeNaturalLanguageGoal reports whether CLI positional arguments passed
 // to the root `uta` command represent a multi-word natural-language goal (e.g.
 // `uta "add unit tests for internal/paths"` or `uta explain @README.md`) rather
-// than a known subcommand, flag, or single-word subcommand typo (`uta doctr`).
+// than a known subcommand, flag, single-word typo (`uta doctr`), or probable
+// multi-word subcommand typo (`uta sesions list`, `uta worktrees list`,
+// `uta prr 123`).
 func LooksLikeNaturalLanguageGoal(args []string, knownSubcommands []string) bool {
 	if len(args) == 0 {
 		return false
@@ -276,6 +468,9 @@ func LooksLikeNaturalLanguageGoal(args []string, knownSubcommands []string) bool
 	}
 	if len(args) == 1 {
 		return len(strings.Fields(first)) >= 2
+	}
+	if _, isTypo := SuggestSubcommandTypo(first, knownSubcommands); isTypo {
+		return false
 	}
 	totalWords := 0
 	for _, a := range args {

@@ -15,6 +15,10 @@ func holdDir(string) (func(), error) {
 	return nil, errors.New("not supported on this system")
 }
 
+func holdFile(string) (func(), error) {
+	return nil, errors.New("not supported on this system")
+}
+
 func isolateProcess(attr *syscall.SysProcAttr) *syscall.SysProcAttr { return attr }
 
 func killGroup(pid int) error {

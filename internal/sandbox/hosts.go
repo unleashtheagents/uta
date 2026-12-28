@@ -11,14 +11,59 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
+
+// ErrBlockedAddress is returned when the hosts proxy refuses a connection
+// whose resolved destination IP is loopback, link-local/cloud metadata, or
+// private/non-routable space (SSRF and DNS rebinding defense).
+var ErrBlockedAddress = errors.New("destination IP address is blocked by sandbox proxy")
+
+const (
+	defaultMaxTunnels        = 64
+	defaultTunnelIdleTimeout = 5 * time.Minute
+	defaultTunnelMaxDuration = 30 * time.Minute
+)
+
+var (
+	prefixThisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+	prefixCGNAT       = netip.MustParsePrefix("100.64.0.0/10")
+	prefixReservedV4  = netip.MustParsePrefix("240.0.0.0/4")
+	prefixNAT64       = netip.MustParsePrefix("64:ff9b::/96")
+)
+
+// isBlockedProxyIP reports whether addr must never be dialed by the sandbox
+// proxy by default (loopback, link-local / cloud metadata, RFC1918/ULA private
+// networks, unspecified, CGNAT, NAT64, multicast, and reserved/broadcast).
+func isBlockedProxyIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() ||
+		addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsPrivate() {
+		return true
+	}
+	if addr.Is4() {
+		return prefixThisNetwork.Contains(addr) ||
+			prefixCGNAT.Contains(addr) ||
+			prefixReservedV4.Contains(addr)
+	}
+	return prefixNAT64.Contains(addr)
+}
 
 // "network: hosts" is the network between "this machine" and "everything":
 // a command reaches this machine and the hosts the rules list, by name.
@@ -182,8 +227,21 @@ type proxy struct {
 	// the internet.
 	dial func(ctx context.Context, network, addr string) (net.Conn, error)
 
-	mu     sync.Mutex
-	grants map[string]*grant // by the list they are for
+	// AllowPrivateIPs disables the default SSRF/DNS-rebinding block on
+	// loopback, link-local, and RFC1918 destinations. Intended ONLY for local
+	// unit tests that dial httptest.NewServer on 127.0.0.1.
+	AllowPrivateIPs bool
+
+	// Tunnel resource caps (zero falls back to defaults).
+	maxTunnels        int
+	tunnelIdleTimeout time.Duration
+	tunnelMaxDuration time.Duration
+
+	closed     chan struct{}
+	closeOnce  sync.Once
+	mu         sync.Mutex
+	grants     map[string]*grant // by the list they are for
+	tunnels    int
 }
 
 func startProxy() (*proxy, error) {
@@ -191,8 +249,15 @@ func startProxy() (*proxy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: the proxy for network: hosts cannot listen: %w", err)
 	}
-	p := &proxy{tcp: tcp, grants: map[string]*grant{}}
-	p.dial = (&net.Dialer{Timeout: 30 * time.Second}).DialContext
+	p := &proxy{
+		tcp:               tcp,
+		grants:            map[string]*grant{},
+		closed:            make(chan struct{}),
+		maxTunnels:        defaultMaxTunnels,
+		tunnelIdleTimeout: defaultTunnelIdleTimeout,
+		tunnelMaxDuration: defaultTunnelMaxDuration,
+	}
+	p.dial = p.safeDialContext
 	p.srv = &http.Server{Handler: http.HandlerFunc(p.serve), ReadHeaderTimeout: 30 * time.Second}
 	if needsBridge {
 		// The directory is the proxy's alone: a socket in a directory a
@@ -215,10 +280,66 @@ func startProxy() (*proxy, error) {
 	return p, nil
 }
 
+// safeDialContext connects to addr while validating the resolved IP address
+// inside net.Dialer.Control immediately before connect(2), defeating both
+// direct SSRF and DNS rebinding attacks.
+func (p *proxy) safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{
+		Timeout: 30 * time.Second,
+		Control: p.dialControl,
+	}
+	return d.DialContext(ctx, network, addr)
+}
+
+func (p *proxy) dialControl(_, address string, _ syscall.RawConn) error {
+	if p.AllowPrivateIPs {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: invalid address %q", ErrBlockedAddress, address)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("%w: invalid IP %q", ErrBlockedAddress, host)
+	}
+	if isBlockedProxyIP(ip) {
+		return fmt.Errorf("%w: %s", ErrBlockedAddress, ip)
+	}
+	return nil
+}
+
+func (p *proxy) tryAcquireTunnel() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	limit := p.maxTunnels
+	if limit <= 0 {
+		limit = defaultMaxTunnels
+	}
+	if p.tunnels >= limit {
+		return false
+	}
+	p.tunnels++
+	return true
+}
+
+func (p *proxy) releaseTunnel() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tunnels > 0 {
+		p.tunnels--
+	}
+}
+
 func (p *proxy) close() {
 	if p == nil {
 		return
 	}
+	p.closeOnce.Do(func() {
+		if p.closed != nil {
+			close(p.closed)
+		}
+	})
 	p.srv.Close()
 	if p.dir != "" {
 		os.RemoveAll(p.dir)
@@ -323,8 +444,18 @@ func (p *proxy) serve(w http.ResponseWriter, r *http.Request) {
 // tunnel connects a program to a host and passes on what they say. For an
 // encrypted connection the proxy never sees more than the name.
 func (p *proxy) tunnel(w http.ResponseWriter, r *http.Request, target string) {
+	if !p.tryAcquireTunnel() {
+		http.Error(w, "uta sandbox: too many concurrent proxy connections", http.StatusTooManyRequests)
+		return
+	}
+	defer p.releaseTunnel()
+
 	upstream, err := p.dial(r.Context(), "tcp", target)
 	if err != nil {
+		if errors.Is(err, ErrBlockedAddress) {
+			http.Error(w, "uta sandbox: blocked connection to "+target+": "+err.Error(), http.StatusForbidden)
+			return
+		}
 		http.Error(w, "uta sandbox: cannot reach "+target+": "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -342,20 +473,105 @@ func (p *proxy) tunnel(w http.ResponseWriter, r *http.Request, target string) {
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
 		return
 	}
+
+	var lastActivity atomic.Int64
+	now := time.Now()
+	lastActivity.Store(now.UnixNano())
+	idleTimeout := p.tunnelIdleTimeout
+	maxDuration := p.tunnelMaxDuration
+	var hardDeadline time.Time
+	if maxDuration > 0 {
+		hardDeadline = now.Add(maxDuration)
+	}
+
+	tunnelDone := make(chan struct{})
+	var watchdogWG sync.WaitGroup
+	if idleTimeout > 0 || maxDuration > 0 || p.closed != nil {
+		watchdogWG.Add(1)
+		go func() {
+			defer watchdogWG.Done()
+			expire := func() {
+				past := time.Unix(1, 0)
+				_ = client.SetDeadline(past)
+				_ = upstream.SetDeadline(past)
+			}
+			for {
+				wait := time.Duration(-1)
+				cur := time.Now()
+				if !hardDeadline.IsZero() {
+					rem := hardDeadline.Sub(cur)
+					if rem <= 0 {
+						expire()
+						return
+					}
+					wait = rem
+				}
+				if idleTimeout > 0 {
+					last := time.Unix(0, lastActivity.Load())
+					rem := last.Add(idleTimeout).Sub(cur)
+					if rem <= 0 {
+						expire()
+						return
+					}
+					if wait < 0 || rem < wait {
+						wait = rem
+					}
+				}
+				if wait < 0 {
+					select {
+					case <-tunnelDone:
+						return
+					case <-p.closed:
+						expire()
+						return
+					}
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-tunnelDone:
+					timer.Stop()
+					return
+				case <-p.closed:
+					timer.Stop()
+					expire()
+					return
+				case <-timer.C:
+				}
+			}
+		}()
+	}
+
 	done := make(chan struct{}, 2)
 	go func() {
 		// What the program sent before the tunnel stood comes first.
-		io.Copy(upstream, buffered)
+		io.Copy(activityWriter{w: upstream, last: &lastActivity}, buffered)
 		closeWrite(upstream)
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(client, upstream)
+		io.Copy(activityWriter{w: client, last: &lastActivity}, upstream)
 		closeWrite(client)
 		done <- struct{}{}
 	}()
 	<-done
 	<-done
+	close(tunnelDone)
+	watchdogWG.Wait()
+}
+
+// activityWriter wraps a writer to record the time of the latest forwarded
+// chunk without exposing io.ReaderFrom, ensuring idle tracking stays accurate.
+type activityWriter struct {
+	w    io.Writer
+	last *atomic.Int64
+}
+
+func (a activityWriter) Write(p []byte) (int, error) {
+	n, err := a.w.Write(p)
+	if n > 0 {
+		a.last.Store(time.Now().UnixNano())
+	}
+	return n, err
 }
 
 func closeWrite(c net.Conn) {
@@ -382,11 +598,16 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, target string) {
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return p.dial(ctx, network, target)
 		},
-		DisableKeepAlives: true,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DisableKeepAlives:     true,
 	}
 	defer transport.CloseIdleConnections()
 	resp, err := transport.RoundTrip(out)
 	if err != nil {
+		if errors.Is(err, ErrBlockedAddress) {
+			http.Error(w, "uta sandbox: blocked connection to "+target+": "+err.Error(), http.StatusForbidden)
+			return
+		}
 		http.Error(w, "uta sandbox: cannot reach "+target+": "+err.Error(), http.StatusBadGateway)
 		return
 	}

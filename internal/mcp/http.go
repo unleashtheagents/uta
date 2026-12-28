@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +22,18 @@ import (
 const (
 	SessionHeader         = "Mcp-Session-Id"
 	ProtocolVersionHeader = "MCP-Protocol-Version"
+
+	// DefaultMaxHTTPSessions bounds concurrent Streamable HTTP sessions to
+	// prevent unbounded memory growth from arbitrary Mcp-Session-Id headers.
+	DefaultMaxHTTPSessions = 1024
+	// DefaultHTTPSessionTTL evicts idle Streamable HTTP sessions after 1 hour.
+	DefaultHTTPSessionTTL = time.Hour
+)
+
+var (
+	maxHTTPSessions = DefaultMaxHTTPSessions
+	httpSessionTTL  = DefaultHTTPSessionTTL
+	httpNowFunc     = time.Now
 )
 
 // ProtectedResourceMetadata is the RFC 9728 OAuth Protected Resource Metadata
@@ -41,13 +54,14 @@ type HTTPServerOptions struct {
 }
 
 type httpSessionState struct {
-	sess *mcpSession
+	sess     *mcpSession
+	lastSeen atomic.Int64 // UnixNano
 
 	mu      sync.Mutex
 	sseSubs map[chan []byte]struct{}
 }
 
-func newHTTPSessionState(id string) *httpSessionState {
+func newHTTPSessionState(id string, now time.Time) *httpSessionState {
 	st := &httpSessionState{
 		sess: &mcpSession{
 			id:    id,
@@ -55,7 +69,23 @@ func newHTTPSessionState(id string) *httpSessionState {
 		},
 		sseSubs: map[chan []byte]struct{}{},
 	}
+	st.touch(now)
 	return st
+}
+
+func (st *httpSessionState) touch(now time.Time) {
+	st.lastSeen.Store(now.UnixNano())
+}
+
+func (st *httpSessionState) lastSeenTime() time.Time {
+	return time.Unix(0, st.lastSeen.Load())
+}
+
+func (st *httpSessionState) hasActiveSSE() bool {
+	st.mu.Lock()
+	n := len(st.sseSubs)
+	st.mu.Unlock()
+	return n > 0
 }
 
 func (st *httpSessionState) attachSSE(ch chan []byte) {
@@ -109,28 +139,92 @@ func randomSessionID() string {
 	return hex.EncodeToString(b[:])
 }
 
+func (s *Server) evictIdleHTTPSessionsLocked(now time.Time) {
+	if httpSessionTTL <= 0 {
+		return
+	}
+	for id, st := range s.httpSessions {
+		if st == nil || (!st.hasActiveSSE() && now.Sub(st.lastSeenTime()) >= httpSessionTTL) {
+			delete(s.httpSessions, id)
+		}
+	}
+}
+
+func (s *Server) evictOldestHTTPSessionLocked() {
+	var (
+		victimID     string
+		victimSeen   int64
+		victimHasSSE bool
+		found        bool
+	)
+	for id, st := range s.httpSessions {
+		if st == nil {
+			delete(s.httpSessions, id)
+			return
+		}
+		hasSSE := st.hasActiveSSE()
+		seen := st.lastSeen.Load()
+		if !found ||
+			(victimHasSSE && !hasSSE) ||
+			(victimHasSSE == hasSSE && seen < victimSeen) {
+			victimID = id
+			victimSeen = seen
+			victimHasSSE = hasSSE
+			found = true
+		}
+	}
+	if found {
+		delete(s.httpSessions, victimID)
+	}
+}
+
 func (s *Server) getOrCreateHTTPSession(id string, create bool) *httpSessionState {
 	s.httpMu.Lock()
 	defer s.httpMu.Unlock()
+	if s.httpSessions == nil {
+		s.httpSessions = map[string]*httpSessionState{}
+	}
+	now := httpNowFunc()
+	s.evictIdleHTTPSessionsLocked(now)
+
 	if id != "" {
 		if st, ok := s.httpSessions[id]; ok {
+			st.touch(now)
 			return st
 		}
 	}
 	if !create {
 		if st, ok := s.httpSessions["default"]; ok {
+			st.touch(now)
 			return st
 		}
-		st := newHTTPSessionState("default")
+		for maxHTTPSessions > 0 && len(s.httpSessions) >= maxHTTPSessions {
+			s.evictOldestHTTPSessionLocked()
+		}
+		st := newHTTPSessionState("default", now)
 		s.httpSessions["default"] = st
 		return st
 	}
 	if id == "" {
 		id = randomSessionID()
 	}
-	st := newHTTPSessionState(id)
+	for maxHTTPSessions > 0 && len(s.httpSessions) >= maxHTTPSessions {
+		s.evictOldestHTTPSessionLocked()
+	}
+	st := newHTTPSessionState(id, now)
 	s.httpSessions[id] = st
 	return st
+}
+
+// HandleMessage dispatches a single JSON-RPC 2.0 request in-process without
+// mutating stdio default-session state or active-request tables, making it
+// safe for concurrent callers sharing one *Server instance.
+func (s *Server) HandleMessage(ctx context.Context, msg Message) *Message {
+	sess := &mcpSession{
+		id:    "inproc",
+		proto: ProtocolVersion,
+	}
+	return s.handleWithSession(ctx, sess, msg)
 }
 
 func (s *Server) deleteHTTPSession(id string) bool {
@@ -541,11 +635,13 @@ func (s *Server) handleHTTPGetSSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case payload := <-ch:
+			st.touch(httpNowFunc())
 			if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload); err != nil {
 				return
 			}
 			flusher.Flush()
 		case <-ticker.C:
+			st.touch(httpNowFunc())
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
 				return
 			}

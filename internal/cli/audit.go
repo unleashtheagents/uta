@@ -14,35 +14,26 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/unleashtheagents/uta/internal/audit"
+	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/orgstate"
 	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
+	"github.com/unleashtheagents/uta/internal/researchdb"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
 // resolvePersonas merges engine.BuiltinPersonas with any user-defined personas
-// loaded from ~/.uta/personas/ at app startup. User personas with the same
-// id as a built-in override the built-in only when force: true.
+// loaded from ~/.uta/personas/ at app startup.
 func resolvePersonas(app *App) map[string]engine.CriticSpec {
-	out := map[string]engine.CriticSpec{}
-	for _, p := range engine.BuiltinPersonas {
-		out[p.ID] = p
+	var userPersonas []*config.Persona
+	if app != nil {
+		userPersonas = app.UserPersonas
 	}
-	for _, up := range app.UserPersonas {
-		_, exists := out[up.ID]
-		if exists && !up.Force {
-			continue
-		}
-		out[up.ID] = engine.CriticSpec{
-			ID:     up.ID,
-			Title:  up.Title,
-			Prompt: up.Prompt,
-			Worker: up.Worker,
-		}
-	}
-	return out
+	return audit.ResolvePersonas(userPersonas)
 }
 
 func newAuditCmd() *cobra.Command {
@@ -108,19 +99,6 @@ your own workflow YAML and using 'uta run -f' instead.`,
 			if err != nil {
 				return err
 			}
-			st, err := os.Stat(absPath)
-			if err != nil {
-				return fmt.Errorf("audit target: %w", err)
-			}
-			// targetDir is the directory the auditor agents see as their
-			// workdir. When the user passes a single contract file (e.g.
-			// `uta audit ./Token.sol`) we audit its containing directory
-			// and surface the file path via the UTA_AUDIT_FILE env var.
-			targetDir := absPath
-			isFileTarget := !st.IsDir()
-			if isFileTarget {
-				targetDir = filepath.Dir(absPath)
-			}
 
 			app, err := newApp(cmd.Context())
 			if err != nil {
@@ -132,106 +110,67 @@ your own workflow YAML and using 'uta run -f' instead.`,
 			if err != nil {
 				return err
 			}
-			// When --mode is set and the user did not pass --critic, the
-			// profile's personas become the critic list. This matches the
-			// "lets users override personas without rewriting flags"
-			// behavior the audit profile is designed for.
-			if len(critics) == 0 && mode != nil && len(mode.Personas) > 0 {
-				critics = mode.Personas
-			}
-
-			selected, err := resolveCritics(app, critics)
+			cond, err := parseStopCondition(stopWhen)
 			if err != nil {
 				return err
 			}
-			if toolsOnly {
-				selected = nil
-			}
-			if app.InProject() {
-				selected, err = applyVibeToCritics(app.ProjectRoot, effectiveModeName(mode), selected)
-				if err != nil {
-					return err
-				}
-			}
-			tools := buildToolSpecs(extraTools, toolTimeout)
-			// Profile-declared tools are appended after --tool flags so a
-			// user can still extend the audit profile's bundle without
-			// having to override it wholesale.
-			if mode != nil && len(mode.Tools) > 0 {
-				tools = append(tools, buildToolSpecs(mode.Tools, toolTimeout)...)
-			}
-			if !toolsOnly && len(selected) == 0 && len(tools) == 0 {
-				return errors.New("nothing to run: pass --critic, --tool, or omit --tools-only")
-			}
-			if toolsOnly && len(tools) == 0 {
-				return errors.New("--tools-only requires at least one --tool")
+
+			// Avoid double-merging mode.Env when applyOrchestrationPreamble
+			// runs ApplyProfileToReflector immediately below; let
+			// audit.BuildReflectorRequest handle persona/tool/vibe/policy
+			// assembly from a shallow copy without Env.
+			var buildProfile *profile.MissionProfile
+			if mode != nil {
+				cp := *mode
+				cp.Env = nil
+				buildProfile = &cp
 			}
 
-			if worker == "" && !toolsOnly {
+			var extraEnv []string
+			if app.InProject() && app.ContextDir != "" {
+				extraEnv = append(extraEnv,
+					"UTA_ORG_STATE="+orgstate.Path(app.ContextDir),
+					"UTA_RESEARCH_DB="+researchdb.Path(app.ContextDir),
+				)
+			}
+
+			req, err := audit.BuildReflectorRequest(audit.Options{
+				TargetPath:      absPath,
+				ProjectRoot:     app.ProjectRoot,
+				ProjectName:     app.ProjectName,
+				ContextDir:      app.ContextDir,
+				Workdir:         workdir,
+				Profile:         buildProfile,
+				ModeName:        effectiveModeName(mode),
+				Critics:         critics,
+				UserPersonas:    app.UserPersonas,
+				ExtraTools:      extraTools,
+				ToolsOnly:       toolsOnly,
+				Fix:             fix,
+				PostGate:        postGate,
+				MaxIterations:   iter,
+				StopWhen:        cond,
+				DefaultWorker:   worker,
+				CriticTimeout:   criticTimeout,
+				ToolTimeout:     toolTimeout,
+				ReviseTimeout:   reviseTimeout,
+				RunTimeout:      runTimeout,
+				PreApproveTools: preApprove,
+				Env:             extraEnv,
+				WorkflowPath:    fileFlag,
+			})
+			if err != nil {
+				return err
+			}
+
+			if req.DefaultWorker == "" && !req.ToolsOnly {
 				detections := app.Registry.DetectAll(cmd.Context())
 				avail := availableProviders(app.Registry.Names(), detections)
 				if len(avail) == 0 {
 					return errNoProviders
 				}
 				worker = defaultWorker(avail)
-			}
-
-			cond, err := parseStopCondition(stopWhen)
-			if err != nil {
-				return err
-			}
-
-			var reviser *engine.ReviserSpec
-			if fix {
-				reviser = &engine.ReviserSpec{
-					Prompt: `Be surgical. For each finding, apply the minimal fix that addresses the root
-cause without changing public API or unrelated behavior. After every batch
-of edits, prefer to keep the codebase compiling and passing existing tests.`,
-				}
-				if postGate != "" {
-					reviser.Gate = &engine.Gate{Cmd: postGate, Timeout: toolTimeout}
-				}
-			}
-
-			if workdir == "" {
-				if app.InProject() {
-					workdir = app.ProjectRoot
-				} else {
-					workdir = targetDir
-				}
-			}
-
-			// Build env vars (project + audit target paths).
-			env := []string{
-				"UTA_AUDIT_TARGET=" + absPath,
-			}
-			if isFileTarget {
-				env = append(env, "UTA_AUDIT_FILE="+absPath)
-			}
-			env = append(env, app.ProjectSubtaskEnv()...)
-
-			inputSummary := "the codebase rooted at " + absPath
-			if isFileTarget {
-				inputSummary = "the contract at " + absPath
-			}
-			req := engine.ReflectorRequest{
-				Goal:            "Audit " + absPath + " for security and correctness issues.",
-				InputSummary:    inputSummary,
-				Critics:         selected,
-				Tools:           tools,
-				ToolsOnly:       toolsOnly,
-				Reviser:         reviser,
-				MaxIterations:   iter,
-				StopWhen:        cond,
-				DefaultWorker:   worker,
-				CriticTimeout:   criticTimeout,
-				ReviseTimeout:   reviseTimeout,
-				RunTimeout:      runTimeout,
-				PreApproveTools: preApprove,
-				Workdir:         workdir,
-				Env:             env,
-				WorkflowPath:    fileFlag,
-				ContextDir:      app.ContextDir,
+				req.DefaultWorker = worker
 			}
 
 			ctx, cancel := signalContext(cmd.Context())
@@ -249,7 +188,7 @@ of edits, prefer to keep the codebase compiling and passing existing tests.`,
 				go streamJSONL(cmd.OutOrStdout(), ch, jsonlDone)
 			} else {
 				rdr := NewRenderer(cmd.ErrOrStderr(), noColor)
-				rdr.ShowGoal("audit "+absPath, worker)
+				rdr.ShowGoal("audit "+absPath, req.DefaultWorker)
 				renderDone = rdr.Subscribe(bus)
 			}
 
@@ -270,7 +209,7 @@ of edits, prefer to keep the codebase compiling and passing existing tests.`,
 				Bus:             bus,
 				Recorder:        recorder,
 				Cancel:          cancel,
-				Workdir:         workdir,
+				Workdir:         req.Workdir,
 				BudgetWallClock: budgetTime,
 				Mode:            mode,
 				ModePreloaded:   true,
@@ -288,8 +227,8 @@ of edits, prefer to keep the codebase compiling and passing existing tests.`,
 				Recorder:       recorder,
 				Bus:            bus,
 				Mode:           preamble.Mode,
-				WorkerName:     worker,
-				Workdir:        workdir,
+				WorkerName:     req.DefaultWorker,
+				Workdir:        req.Workdir,
 				Env:            req.Env,
 				Timeout:        criticTimeout,
 				PriorSessionID: result.SessionID,
@@ -419,134 +358,33 @@ func printPersonaList(w io.Writer, app *App) {
 	fmt.Fprintln(w, "Add your own by dropping a YAML into ~/.uta/personas/ — see `uta persona example`.")
 }
 
-// buildToolSpecs parses --tool flag values into ToolSpec structs.
-// Forms accepted:
-//
-//	<known-id>                    -> built-in adapter, default args (any name
-//	                                 returned by engine.KnownBuiltinTools, plus
-//	                                 the "forge" alias for "forge-test")
-//	any-other-string              -> raw shell command, id derived from binary name
-//	id=cmd args...                -> raw shell command with explicit id
+// buildToolSpecs delegates tool-flag parsing to internal/audit.BuildToolSpecs.
 func buildToolSpecs(values []string, timeout time.Duration) []engine.ToolSpec {
-	out := make([]engine.ToolSpec, 0, len(values))
-	for _, v := range values {
-		v = strings.TrimSpace(v)
-		if v == "" {
-			continue
-		}
-		var id, cmd string
-		if eq := strings.IndexByte(v, '='); eq > 0 {
-			id = strings.TrimSpace(v[:eq])
-			cmd = strings.TrimSpace(v[eq+1:])
-		} else {
-			cmd = v
-		}
-		spec := engine.ToolSpec{ID: id, Timeout: timeout}
-		// If the cmd is exactly one of the built-in adapter IDs (and no
-		// explicit id= prefix), let ResolveToolSpec fill in defaults.
-		if id == "" && isBuiltinToolID(cmd) {
-			spec.ID = strings.ToLower(cmd)
-			// Cmd, Args, Adapter filled by ResolveToolSpec
-		} else {
-			// Run as a shell command. Default to the "findings" adapter so
-			// any tool whose stdout contains {"findings":[...]} (the same
-			// shape critics produce) gets its findings parsed automatically.
-			// Pure-output tools just silently report zero findings.
-			spec.Cmd = cmd
-			spec.ShellMode = true
-			if spec.ID == "" {
-				if fields := strings.Fields(cmd); len(fields) > 0 {
-					spec.ID = fields[0]
-				} else {
-					spec.ID = "tool"
-				}
-			}
-			spec.Adapter = "findings"
-		}
-		out = append(out, spec)
-	}
-	return out
+	return audit.BuildToolSpecs(values, timeout)
 }
 
-// isBuiltinToolID reports whether name matches one of the engine's built-in
-// tool adapter IDs (slither, mythril, forge-test, aderyn, ...) or the
-// "forge" alias. Compared case-insensitively so user input like "Slither"
-// still resolves to the built-in adapter.
+// isBuiltinToolID delegates built-in tool adapter recognition to internal/audit.
 func isBuiltinToolID(name string) bool {
-	name = strings.ToLower(strings.TrimSpace(name))
-	if name == "" {
-		return false
-	}
-	if name == "forge" {
-		// alias for forge-test; both are recognized by ResolveToolSpec.
-		return true
-	}
-	for _, known := range engine.KnownBuiltinTools() {
-		if name == known {
-			return true
-		}
-	}
-	return false
+	specs := audit.BuildToolSpecs([]string{name}, 0)
+	return len(specs) == 1 && !specs[0].ShellMode
 }
 
-// applyVibeToCritics reads <project>/.uta/profiles/<mode>.vibe.md when
-// present and appends its contents as a `## Current vibe` section to
-// every critic's Prompt. Returns the (possibly-mutated) slice unchanged
-// when no vibe file exists, so callers can call this unconditionally.
+// applyVibeToCritics delegates per-mode vibe injection to
+// internal/audit.ApplyVibeToCritics while preserving a no-op on empty modeName.
 func applyVibeToCritics(projectRoot, modeName string, in []engine.CriticSpec) ([]engine.CriticSpec, error) {
-	if len(in) == 0 || projectRoot == "" || modeName == "" {
+	if len(in) == 0 || strings.TrimSpace(projectRoot) == "" || strings.TrimSpace(modeName) == "" {
 		return in, nil
 	}
-	body, err := profile.ReadVibe(projectRoot, modeName)
-	if err != nil {
-		return in, err
-	}
-	section := profile.VibePromptSection(body)
-	if section == "" {
-		return in, nil
-	}
-	out := make([]engine.CriticSpec, len(in))
-	for i, c := range in {
-		if !strings.Contains(c.Prompt, "## Current vibe") {
-			prompt := strings.TrimRight(c.Prompt, "\n")
-			c.Prompt = prompt + "\n\n" + section
-		}
-		out[i] = c
-	}
-	return out, nil
+	return audit.ApplyVibeToCritics(projectRoot, modeName, in)
 }
 
+// resolveCritics delegates persona selection to internal/audit.ResolveCritics.
 func resolveCritics(app *App, ids []string) ([]engine.CriticSpec, error) {
-	registry := resolvePersonas(app)
-	if len(ids) == 0 {
-		// Default selection: trail-of-bits + openzeppelin-style. Keeps the
-		// v0.4 default behavior even though we now ship more personas.
-		out := []engine.CriticSpec{}
-		for _, id := range []string{"trail-of-bits", "openzeppelin-style"} {
-			if c, ok := registry[id]; ok {
-				out = append(out, c)
-			}
-		}
-		return out, nil
+	var userPersonas []*config.Persona
+	if app != nil {
+		userPersonas = app.UserPersonas
 	}
-	out := make([]engine.CriticSpec, 0, len(ids))
-	var missing []string
-	for _, id := range ids {
-		if c, ok := registry[id]; ok {
-			out = append(out, c)
-			continue
-		}
-		missing = append(missing, id)
-	}
-	if len(missing) > 0 {
-		known := make([]string, 0, len(registry))
-		for id := range registry {
-			known = append(known, id)
-		}
-		sort.Strings(known)
-		return nil, fmt.Errorf("unknown critic(s): %s. Available: %s", strings.Join(missing, ","), strings.Join(known, ", "))
-	}
-	return out, nil
+	return audit.ResolveCritics(ids, userPersonas)
 }
 
 func parseStopCondition(s string) (engine.StopCondition, error) {

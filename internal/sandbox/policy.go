@@ -29,6 +29,9 @@ type pathRule struct {
 	// layer is the place of the source in the order the sources are read
 	// in: the built-in rules, the user's file, the project's file.
 	layer int
+	// untrusted is set for rules loaded from an untrusted repo-local file.
+	// Untrusted rules can only tighten the trusted baseline, never weaken it.
+	untrusted bool
 }
 
 // alwaysLayer is the layer of the rules that hold whatever the rules files
@@ -65,10 +68,12 @@ type Scope struct {
 // rules are read first, then the user's file, then the project's), and when
 // both are written in the same place, the deny decides.
 type Policy struct {
-	Workdir string
-	Network Network
-	Tmp     string
-	Cache   string
+	Workdir      string
+	Network      Network
+	Tmp          string
+	Cache        string
+	GitDir       string
+	GitCommonDir string
 	// Env is the environment of a command, as KEY=value.
 	Env []string
 	// Seatbelt holds lines the rules add to the macOS profile.
@@ -90,6 +95,7 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 	p := &Policy{Workdir: sc.Workdir, Network: r.Network, Tmp: canon(sc.Tmp), Cache: canon(sc.Cache)}
 
 	gitDir, gitCommon := gitDirs(sc.Workdir)
+	p.GitDir, p.GitCommonDir = canon(gitDir), canon(gitCommon)
 	vars := map[string]string{
 		"home":           canon(sc.UserHome),
 		"workdir":        sc.Workdir,
@@ -189,12 +195,13 @@ func (p *Policy) addRuleFrom(kind ruleKind, target, entry string, origin ruleOri
 		}
 	}
 	for _, path := range paths {
-		rule := pathRule{path: path, kind: kind, entry: entry, source: origin.source, layer: origin.layer}
+		rule := pathRule{path: path, kind: kind, entry: entry, source: origin.source, layer: origin.layer, untrusted: origin.untrusted}
 		dup := false
 		for i, have := range p.rules {
 			if have.kind == kind && have.path == path {
-				// Two entries that come to the same path: the later one counts.
-				if rule.layer > have.layer {
+				// Two entries that come to the same path: the later one counts,
+				// except an untrusted rule never replaces a trusted rule.
+				if !(!have.untrusted && rule.untrusted) && ((have.untrusted && !rule.untrusted) || rule.layer > have.layer) {
 					p.rules[i] = rule
 				}
 				dup = true
@@ -327,9 +334,19 @@ func (p *Policy) Readable(target string) bool {
 // decideRead is Readable with the rule that decided, which is nil when no
 // rule names the path or a directory above it.
 func (p *Policy) decideRead(target string) (allowed bool, by *pathRule) {
+	if ok, trustedBy := p.decideReadSet(target, true); !ok {
+		return false, trustedBy
+	}
+	return p.decideReadSet(target, false)
+}
+
+func (p *Policy) decideReadSet(target string, trustedOnly bool) (allowed bool, by *pathRule) {
 	allowed = true
 	for i := range p.rules {
 		r := &p.rules[i]
+		if trustedOnly && r.untrusted {
+			continue
+		}
 		if r.kind == kindDenyWrite || !within(target, r.path) {
 			continue
 		}
@@ -341,12 +358,15 @@ func (p *Policy) decideRead(target string) (allowed bool, by *pathRule) {
 }
 
 // outranks reports whether rule r, which denies or allows, decides over
-// the rule that decided so far: the deeper path first, then the rule that
-// was written later, then the deny.
+// the rule that decided so far: Always rules beat file rules regardless of
+// depth, then the deeper path, then the rule that was written later, then
+// the deny.
 func outranks(r *pathRule, deny bool, best *pathRule, bestDenies bool) bool {
 	switch {
 	case best == nil:
 		return true
+	case (r.layer == alwaysLayer) != (best.layer == alwaysLayer):
+		return r.layer == alwaysLayer
 	case len(r.path) != len(best.path):
 		return len(r.path) > len(best.path)
 	case r.layer != best.layer:
@@ -364,8 +384,18 @@ func (p *Policy) Writable(target string) bool {
 
 // decideWrite is Writable with the rule that decided.
 func (p *Policy) decideWrite(target string) (allowed bool, by *pathRule) {
+	if ok, trustedBy := p.decideWriteSet(target, true); !ok {
+		return false, trustedBy
+	}
+	return p.decideWriteSet(target, false)
+}
+
+func (p *Policy) decideWriteSet(target string, trustedOnly bool) (allowed bool, by *pathRule) {
 	for i := range p.rules {
 		r := &p.rules[i]
+		if trustedOnly && r.untrusted {
+			continue
+		}
 		if r.kind == kindRead || !within(target, r.path) {
 			continue
 		}

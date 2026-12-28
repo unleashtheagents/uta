@@ -27,6 +27,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/redact"
+	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/steer"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -212,9 +213,12 @@ func openBrowserOS(rawURL string) error {
 
 func runWebServerWithOptions(ctx context.Context, app *App, port int, errOut io.Writer, opts webServerOptions) error {
 	token := strings.TrimSpace(os.Getenv("UTA_WEB_TOKEN"))
+	mcpToken := strings.TrimSpace(os.Getenv("UTA_MCP_TOKEN"))
 	authLabel := "none (localhost only)"
 	if token != "" {
 		authLabel = "bearer (UTA_WEB_TOKEN set)"
+	} else if mcpToken != "" {
+		authLabel = "none on /api/*; bearer on /mcp (UTA_MCP_TOKEN fallback)"
 	}
 
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
@@ -226,9 +230,11 @@ func runWebServerWithOptions(ctx context.Context, app *App, port int, errOut io.
 
 	handler, _, _ := newWebServerHandler(ctx, app, errOut, token)
 	server := &http.Server{
-		Handler:      handler,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      0, // SSE streams and long-running synchronous MCP/A2A/worktree RPCs manage their own lifetimes via context
+		IdleTimeout:       120 * time.Second,
 	}
 
 	modeTag := "live"
@@ -239,6 +245,9 @@ func runWebServerWithOptions(ctx context.Context, app *App, port int, errOut io.
 	fmt.Fprintf(errOut, "  mode:     %s\n", modeTag)
 	fmt.Fprintf(errOut, "  project:  %s   version: %s\n", mcpProjectLabel(app), version.Version)
 	fmt.Fprintf(errOut, "  auth:     %s\n", authLabel)
+	if token == "" && mcpToken != "" {
+		fmt.Fprintf(errOut, "  warning:  UTA_MCP_TOKEN is set without UTA_WEB_TOKEN — co-hosted /mcp requires UTA_MCP_TOKEN, while /api/* remains unauthenticated on localhost; set UTA_WEB_TOKEN to protect all web endpoints\n")
+	}
 	if opts.OpenBrowser {
 		if berr := openBrowserFunc(urlStr); berr != nil {
 			fmt.Fprintf(errOut, "  browser:  could not open automatically (%v) — open the URL above\n", berr)
@@ -929,7 +938,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			}
 			out = append(out, row)
 		}
-		return mcp.TextResult(jsonDump(out))
+		return mcp.TextResult(redactedJSONDump(out))
 	})
 
 	mustRegister(mcp.Tool{
@@ -960,7 +969,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if err != nil {
 			return mcp.ErrorResult("list ideas: " + err.Error())
 		}
-		return mcp.TextResult(jsonDump(ideas))
+		return mcp.TextResult(redactedJSONDump(ideas))
 	})
 
 	mustRegister(mcp.Tool{
@@ -998,7 +1007,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if err := board.Insert(idea); err != nil {
 			return mcp.ErrorResult("insert: " + err.Error())
 		}
-		return mcp.TextResult(jsonDump(idea))
+		return mcp.TextResult(redactedJSONDump(idea))
 	})
 
 	mustRegister(mcp.Tool{
@@ -1022,7 +1031,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if err != nil {
 			return mcp.ErrorResult("get: " + err.Error())
 		}
-		return mcp.TextResult(jsonDump(idea))
+		return mcp.TextResult(redactedJSONDump(idea))
 	})
 
 	mustRegister(mcp.Tool{
@@ -1116,6 +1125,10 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if strings.TrimSpace(p.Path) == "" {
 			return mcp.ArgError("path is required")
 		}
+		auditPath, perr := confineAuditPath(app, p.Path)
+		if perr != nil {
+			return mcp.ArgError("%v", perr)
+		}
 		selected, err := resolveCritics(app, p.Critics)
 		if err != nil {
 			return mcp.ErrorResult(err.Error())
@@ -1146,14 +1159,14 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			Whiteboard: whiteboard.New(app.Store.DB),
 		})
 		req := engine.ReflectorRequest{
-			Goal:          "MCP-triggered audit of " + p.Path,
-			InputSummary:  "the codebase rooted at " + p.Path,
+			Goal:          "MCP-triggered audit of " + auditPath,
+			InputSummary:  "the codebase rooted at " + auditPath,
 			Critics:       selected,
 			MaxIterations: 1,
 			DefaultWorker: worker,
 			CriticTimeout: t,
 			RunTimeout:    t + 5*time.Minute,
-			Workdir:       p.Path,
+			Workdir:       auditPath,
 			Env:           app.ProjectSubtaskEnv(),
 			ContextDir:    app.ContextDir,
 			HITL:          hitlApprover,
@@ -1172,7 +1185,8 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			ErrOut:        os.Stderr,
 		}, forAuditRequest(&req))
 		if perr != nil {
-			return mcp.ErrorResult("orchestration setup failed: " + perr.Error())
+			cleanErr, _ := redact.String("orchestration setup failed: " + perr.Error())
+			return mcp.ErrorResult(cleanErr)
 		}
 		defer preamble.Close()
 		result, err := sup.RunReflector(runCtx, req)
@@ -1189,7 +1203,8 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			ErrOut:         os.Stderr,
 		})
 		if err != nil {
-			return mcp.ErrorResult("audit: " + err.Error())
+			cleanErr, _ := redact.String("audit: " + err.Error())
+			return mcp.ErrorResult(cleanErr)
 		}
 		out := map[string]any{
 			"session_id":      result.SessionID,
@@ -1197,7 +1212,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			"stopped_because": result.StoppedBecause,
 			"findings":        result.FinalFindings,
 		}
-		return mcp.TextResult(jsonDump(out))
+		return mcp.TextResult(redactedJSONDump(out))
 	})
 
 	mustRegister(mcp.Tool{
@@ -1308,9 +1323,10 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			ErrOut:         os.Stderr,
 		})
 		if err != nil {
-			return mcp.ErrorResult("run: " + err.Error())
+			cleanErr, _ := redact.String("run: " + err.Error())
+			return mcp.ErrorResult(cleanErr)
 		}
-		return mcp.TextResult(jsonDump(map[string]any{
+		return mcp.TextResult(redactedJSONDump(map[string]any{
 			"session_id":   res.SessionID,
 			"status":       res.Status,
 			"final_answer": res.FinalAnswer,
@@ -1352,7 +1368,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 				out["policy"] = prog.Mission.Policy.Name
 			}
 		}
-		return mcp.TextResult(jsonDump(out))
+		return mcp.TextResult(redactedJSONDump(out))
 	})
 
 	mustRegister(mcp.Tool{
@@ -1379,7 +1395,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		}
 		prog, diags, ok := checkInlineSteer(p.Source)
 		if !ok {
-			return mcp.ErrorResult("program did not compile: " + jsonDump(diags))
+			return mcp.ErrorResult("program did not compile: " + redactedJSONDump(diags))
 		}
 		policy, pds := resolveMissionPolicy(app, prog, p.Source, io.Discard)
 		if len(pds) > 0 {
@@ -1387,7 +1403,8 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			for i, d := range pds {
 				msgs[i] = d.Error()
 			}
-			return mcp.ErrorResult("program did not compile: " + strings.Join(msgs, "; "))
+			cleanErr, _ := redact.String("program did not compile: " + strings.Join(msgs, "; "))
+			return mcp.ErrorResult(cleanErr)
 		}
 		dets := app.Registry.DetectAll(ctx)
 		avail := availableProviders(app.Registry.Names(), dets)
@@ -1409,40 +1426,66 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if s.CanElicit(ctx) {
 			missionHITL = &mcpHITLApprover{server: s}
 		}
+		workdir := app.ProjectRoot
+		if strings.TrimSpace(workdir) == "" {
+			workdir, _ = os.Getwd()
+		}
+		toolGate, terr := newToolGate(app, workdir, nil, strings.NewReader(""), os.Stderr)
+		if terr != nil {
+			cleanErr, _ := redact.String("permissions: " + terr.Error())
+			return mcp.ErrorResult(cleanErr)
+		}
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		bus := trajectory.NewBus()
+		recorder := trajectory.NewRecorder(app.Store)
+		sent := sentinel.NewSentinel(sentinel.Config{
+			PublishOnBus: bus,
+			Recorder:     recorder,
+			Cancel:       cancel,
+		})
+		sentDone := make(chan struct{})
+		go func() {
+			defer close(sentDone)
+			sent.Watch(runCtx, bus)
+		}()
 		sup := engine.New(engine.Deps{
 			Store: app.Store, Blobs: app.Blobs,
-			Recorder: trajectory.NewRecorder(app.Store),
+			Recorder: recorder,
 			Bus:      bus, Registry: app.Registry, Usage: app.Usage,
 			Memory:     memory.NewFromEnv(app.Store.DB),
 			Whiteboard: whiteboard.New(app.Store.DB),
 		})
-		res, err := sup.RunMission(ctx, engine.MissionRequest{
+		res, err := sup.RunMission(runCtx, engine.MissionRequest{
 			Program:         prog,
 			SourceFile:      "mcp-inline.steer",
 			DefaultWorker:   worker,
 			Available:       avail,
-			Workdir:         app.ProjectRoot,
+			Workdir:         workdir,
 			Env:             app.ProjectSubtaskEnv(),
 			Policy:          policy,
 			ResumeSessionID: p.ResumeSession,
 			HITL:            missionHITL,
 			HITLStateDir:    app.StateDir,
+			ToolGate:        toolGate,
 			Surface:         principal.SurfaceMCP,
 		})
 		bus.Shutdown()
+		cancel()
+		<-sentDone
 		if err != nil {
 			if errors.Is(err, engine.ErrMissionSuspended) {
-				return mcp.TextResult(jsonDump(map[string]any{
+				return mcp.TextResult(redactedJSONDump(map[string]any{
 					"session_id": res.SessionID,
 					"status":     res.Status,
 					"next": fmt.Sprintf("awaiting human signature — run `uta hitl approve %s` (or --deny), then call uta_mission_run again with resume_session=%q",
 						res.SessionID, res.SessionID),
 				}))
 			}
-			return mcp.ErrorResult(fmt.Sprintf("mission %s (session %s): %v", res.Status, res.SessionID, err))
+			cleanErr, _ := redact.String(fmt.Sprintf("mission %s (session %s): %v", res.Status, res.SessionID, err))
+			return mcp.ErrorResult(cleanErr)
 		}
-		return mcp.TextResult(jsonDump(map[string]any{
+		return mcp.TextResult(redactedJSONDump(map[string]any{
 			"session_id":   res.SessionID,
 			"status":       res.Status,
 			"final_answer": res.FinalAnswer,
@@ -1460,7 +1503,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if err != nil {
 			return mcp.TextResult(`{"idea":null,"reason":"backlog empty"}`)
 		}
-		return mcp.TextResult(jsonDump(idea))
+		return mcp.TextResult(redactedJSONDump(idea))
 	})
 
 	for _, spec := range engine.WhiteboardToolSpecs() {
@@ -1473,11 +1516,70 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			wb := whiteboard.New(app.Store.DB)
 			out, err := engine.DispatchWhiteboardTool(wb, spec.Name, args)
 			if err != nil {
-				return mcp.ErrorResult(err.Error())
+				cleanErr, _ := redact.String(err.Error())
+				return mcp.ErrorResult(cleanErr)
 			}
-			return mcp.TextResult(out)
+			cleanOut, _ := redact.String(out)
+			return mcp.TextResult(cleanOut)
 		})
 	}
+}
+
+func isSubpath(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// confineAuditPath resolves requested against app.ProjectRoot (falling back to
+// cwd when outside a project) and rejects any lexical or symlink escape outside
+// that canonical root.
+func confineAuditPath(app *App, requested string) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return "", errors.New("path is required")
+	}
+	root := ""
+	if app != nil {
+		root = strings.TrimSpace(app.ProjectRoot)
+	}
+	if root == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve working directory: %w", err)
+		}
+		root = cwd
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve project root: %w", err)
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", fmt.Errorf("resolve project root symlinks: %w", err)
+	}
+
+	candidate := requested
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(rootAbs, candidate)
+	}
+	candAbs, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve audit path: %w", err)
+	}
+	candReal, err := filepath.EvalSymlinks(candAbs)
+	if err != nil {
+		if !isSubpath(rootAbs, candAbs) && !isSubpath(rootReal, candAbs) {
+			return "", fmt.Errorf("path %q escapes project root", requested)
+		}
+		return "", fmt.Errorf("invalid audit path %q: %w", requested, err)
+	}
+	if !isSubpath(rootReal, candReal) {
+		return "", fmt.Errorf("path %q escapes project root", requested)
+	}
+	return candReal, nil
 }
 
 func redactedJSONDump(v any) string {

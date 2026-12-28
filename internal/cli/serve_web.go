@@ -2,13 +2,17 @@ package cli
 
 import (
 	"bytes"
+	"compress/gzip"
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,6 +37,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
+	"github.com/unleashtheagents/uta/internal/redact"
 	"github.com/unleashtheagents/uta/internal/skills"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/store"
@@ -42,9 +47,13 @@ import (
 )
 
 const (
-	maxWebRequestBodyBytes = 1 << 20 // 1 MiB cap for JSON mutation payloads
-	webCSPHeader           = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
-	webTokenCookieName     = "uta_web_token"
+	maxWebRequestBodyBytes          = 1 << 20 // 1 MiB cap for JSON mutation payloads
+	webCSPHeader                    = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+	webTokenCookieName              = "uta_web_token"
+	defaultMaxWebSSEClients         = 64
+	defaultMaxWebLedgerCacheEntries = 512
+	webSSEFallbackPollInterval      = 2 * time.Second
+	webAssetCacheControl            = "public, max-age=300"
 )
 
 func setWebSecurityHeaders(w http.ResponseWriter) {
@@ -79,17 +88,48 @@ func isLocalhostHost(hostHeader string) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
+func splitHostPortDefault(hostport, defaultPort string) (string, string) {
+	raw := strings.TrimSpace(hostport)
+	if raw == "" {
+		return "", ""
+	}
+	if h, p, err := net.SplitHostPort(raw); err == nil {
+		return strings.ToLower(strings.TrimSpace(h)), strings.TrimSpace(p)
+	}
+	h := raw
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	return strings.ToLower(strings.TrimSpace(h)), defaultPort
+}
+
 func isSameOriginLocalRequest(r *http.Request) bool {
 	if sec := r.Header.Get("Sec-Fetch-Site"); sec != "" && sec != "same-origin" && sec != "none" {
 		return false
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		u, err := url.Parse(origin)
-		if err != nil || u.Scheme == "" {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 			return false
 		}
-		host := strings.ToLower(u.Hostname())
-		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		originHost := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if originHost != "127.0.0.1" && originHost != "localhost" && originHost != "::1" {
+			return false
+		}
+		originPort := strings.TrimSpace(u.Port())
+		if originPort == "" {
+			if u.Scheme == "https" {
+				originPort = "443"
+			} else {
+				originPort = "80"
+			}
+		}
+		reqDefaultPort := "80"
+		if r.TLS != nil {
+			reqDefaultPort = "443"
+		}
+		reqHost, reqPort := splitHostPortDefault(r.Host, reqDefaultPort)
+		if reqHost == "" || originHost != reqHost || originPort != reqPort {
 			return false
 		}
 	}
@@ -116,10 +156,10 @@ func checkWebBearerToken(r *http.Request, expected string) bool {
 }
 
 // wrapWebMiddleware applies security headers, Host localhost verification,
-// and optional UTA_WEB_TOKEN auth on /api/* endpoints. The static shell on /
-// stays accessible so the UI can prompt for a token when /api/* returns 401.
-// Co-hosted /mcp enforces Bearer auth (with RFC 9728 WWW-Authenticate) via
-// mcp.Server.HTTPHandler.
+// and optional UTA_WEB_TOKEN auth on /api/* and /.well-known/agent-card.json
+// endpoints. The static shell on / stays accessible so the UI can prompt for
+// a token when /api/* returns 401. Co-hosted /mcp enforces Bearer auth (with
+// RFC 9728 WWW-Authenticate) via mcp.Server.HTTPHandler.
 func wrapWebMiddleware(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setWebSecurityHeaders(w)
@@ -127,7 +167,9 @@ func wrapWebMiddleware(token string, next http.Handler) http.Handler {
 			writeJSONError(w, http.StatusForbidden, "forbidden host")
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/hitl/callback" && !checkWebBearerToken(r, token) {
+		needsAuth := (strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/hitl/callback") ||
+			r.URL.Path == "/.well-known/agent-card.json"
+		if needsAuth && !checkWebBearerToken(r, token) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -158,9 +200,10 @@ func writeJSONRedacted(w http.ResponseWriter, status int, v any) {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	clean, _ := redact.String(msg)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": clean})
 }
 
 type webSteerNotification struct {
@@ -171,16 +214,39 @@ type webSteerNotification struct {
 }
 
 type webNotifyHub struct {
-	mu        sync.Mutex
-	subs      map[chan struct{}]struct{}
-	steerSubs map[chan webSteerNotification]struct{}
+	mu         sync.Mutex
+	maxClients int
+	subs       map[chan struct{}]struct{}
+	steerSubs  map[chan webSteerNotification]struct{}
 }
 
 func newWebNotifyHub() *webNotifyHub {
-	return &webNotifyHub{
-		subs:      map[chan struct{}]struct{}{},
-		steerSubs: map[chan webSteerNotification]struct{}{},
+	return newWebNotifyHubWithLimit(defaultMaxWebSSEClients)
+}
+
+func newWebNotifyHubWithLimit(maxClients int) *webNotifyHub {
+	if maxClients <= 0 {
+		maxClients = defaultMaxWebSSEClients
 	}
+	return &webNotifyHub{
+		maxClients: maxClients,
+		subs:       map[chan struct{}]struct{}{},
+		steerSubs:  map[chan webSteerNotification]struct{}{},
+	}
+}
+
+func (h *webNotifyHub) trySubscribe() (chan struct{}, bool) {
+	if h == nil {
+		return make(chan struct{}, 1), true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.maxClients > 0 && len(h.subs) >= h.maxClients {
+		return nil, false
+	}
+	ch := make(chan struct{}, 1)
+	h.subs[ch] = struct{}{}
+	return ch, true
 }
 
 func (h *webNotifyHub) subscribe() chan struct{} {
@@ -252,25 +318,39 @@ func (h *webNotifyHub) broadcastSteer(sessionID, note string, pauseAfterWave boo
 }
 
 type webLedgerCacheEntry struct {
+	sessionID  string
 	eventCount int
 	lastID     int64
 	report     ledger.Report
 }
 
 // webLedgerCache caches ledger verification reports keyed by
-// (session_id, event_count, last_id) so 250ms SSE polls do not re-hash
-// unchanged sessions. Direct operator endpoints (/api/sessions,
-// /api/ledger/verify) verify fresh and call invalidate so in-place payload
-// edits are caught immediately.
+// (session_id, event_count, last_id) with an LRU cap so SSE polls do not
+// re-hash unchanged sessions or grow memory unboundedly. Direct operator
+// endpoints (/api/sessions, /api/ledger/verify) verify fresh and call
+// invalidate so in-place payload edits are caught immediately.
 type webLedgerCache struct {
-	mu      sync.Mutex
-	entries map[string]webLedgerCacheEntry
-	hits    atomic.Int64
-	misses  atomic.Int64
+	mu         sync.Mutex
+	maxEntries int
+	entries    map[string]*list.Element
+	lru        *list.List
+	hits       atomic.Int64
+	misses     atomic.Int64
 }
 
 func newWebLedgerCache() *webLedgerCache {
-	return &webLedgerCache{entries: map[string]webLedgerCacheEntry{}}
+	return newWebLedgerCacheWithLimit(defaultMaxWebLedgerCacheEntries)
+}
+
+func newWebLedgerCacheWithLimit(maxEntries int) *webLedgerCache {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxWebLedgerCacheEntries
+	}
+	return &webLedgerCache{
+		maxEntries: maxEntries,
+		entries:    map[string]*list.Element{},
+		lru:        list.New(),
+	}
 }
 
 func (c *webLedgerCache) invalidate(sessionID string) {
@@ -278,8 +358,21 @@ func (c *webLedgerCache) invalidate(sessionID string) {
 		return
 	}
 	c.mu.Lock()
-	delete(c.entries, sessionID)
+	if el, ok := c.entries[sessionID]; ok {
+		c.lru.Remove(el)
+		delete(c.entries, sessionID)
+	}
 	c.mu.Unlock()
+}
+
+func (c *webLedgerCache) size() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
 }
 
 func (c *webLedgerCache) verify(st *store.Store, sessionID string) (ledger.Report, error) {
@@ -296,11 +389,15 @@ func (c *webLedgerCache) verify(st *store.Store, sessionID string) (ledger.Repor
 	}
 
 	c.mu.Lock()
-	if ent, ok := c.entries[sessionID]; ok && ent.eventCount == evCount && ent.lastID == lastID {
-		rep := ent.report
-		c.mu.Unlock()
-		c.hits.Add(1)
-		return rep, nil
+	if el, ok := c.entries[sessionID]; ok {
+		ent := el.Value.(webLedgerCacheEntry)
+		if ent.eventCount == evCount && ent.lastID == lastID {
+			c.lru.MoveToFront(el)
+			rep := ent.report
+			c.mu.Unlock()
+			c.hits.Add(1)
+			return rep, nil
+		}
 	}
 	c.mu.Unlock()
 
@@ -309,11 +406,27 @@ func (c *webLedgerCache) verify(st *store.Store, sessionID string) (ledger.Repor
 	if err != nil {
 		return rep, err
 	}
-	c.mu.Lock()
-	c.entries[sessionID] = webLedgerCacheEntry{
+	entry := webLedgerCacheEntry{
+		sessionID:  sessionID,
 		eventCount: evCount,
 		lastID:     lastID,
 		report:     rep,
+	}
+	c.mu.Lock()
+	if el, ok := c.entries[sessionID]; ok {
+		el.Value = entry
+		c.lru.MoveToFront(el)
+	} else {
+		el := c.lru.PushFront(entry)
+		c.entries[sessionID] = el
+		for c.maxEntries > 0 && len(c.entries) > c.maxEntries {
+			oldest := c.lru.Back()
+			if oldest == nil {
+				break
+			}
+			c.lru.Remove(oldest)
+			delete(c.entries, oldest.Value.(webLedgerCacheEntry).sessionID)
+		}
 	}
 	c.mu.Unlock()
 	return rep, nil
@@ -675,29 +788,188 @@ func hitlPendingDigest(pending []*hitl.Pending) string {
 	return strings.Join(keys, ";")
 }
 
-func serveEmbeddedWebAsset(w http.ResponseWriter, r *http.Request, fileServer http.Handler) {
+type cachedWebAsset struct {
+	raw          []byte
+	gzipped      []byte
+	contentType  string
+	etag         string
+	weakETag     string
+	compressible bool
+}
+
+var embeddedWebAssetCache sync.Map // rel path -> *cachedWebAsset
+
+func isCompressibleWebAssetExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".html", ".htm", ".js", ".mjs", ".css", ".svg", ".json", ".txt", ".xml":
+		return true
+	default:
+		return false
+	}
+}
+
+func webAssetContentType(rel string, data []byte) string {
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".js", ".mjs":
+		return "application/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".woff2":
+		return "font/woff2"
+	}
+	if ct := mime.TypeByExtension(path.Ext(rel)); ct != "" {
+		return ct
+	}
+	return http.DetectContentType(data)
+}
+
+func loadCachedEmbeddedWebAsset(rel string) (*cachedWebAsset, bool, error) {
+	if v, ok := embeddedWebAssetCache.Load(rel); ok {
+		return v.(*cachedWebAsset), true, nil
+	}
+	info, err := fs.Stat(web.Assets, rel)
+	if err != nil || info.IsDir() {
+		return nil, false, nil
+	}
+	data, err := fs.ReadFile(web.Assets, rel)
+	if err != nil {
+		return nil, false, err
+	}
+	sum := sha256.Sum256(data)
+	tagHex := fmt.Sprintf("%x", sum[:16])
+	asset := &cachedWebAsset{
+		raw:          data,
+		contentType:  webAssetContentType(rel, data),
+		etag:         `"` + tagHex + `"`,
+		weakETag:     `W/"` + tagHex + `"`,
+		compressible: isCompressibleWebAssetExt(path.Ext(rel)),
+	}
+	if asset.compressible {
+		var gzBuf bytes.Buffer
+		gzw, gerr := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression)
+		if gerr == nil {
+			if _, werr := gzw.Write(data); werr == nil {
+				if cerr := gzw.Close(); cerr == nil {
+					asset.gzipped = gzBuf.Bytes()
+				}
+			}
+		}
+	}
+	actual, _ := embeddedWebAssetCache.LoadOrStore(rel, asset)
+	return actual.(*cachedWebAsset), true, nil
+}
+
+func clientAcceptsGzip(r *http.Request) bool {
+	for _, hdr := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(hdr, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			enc, params, hasParams := strings.Cut(part, ";")
+			if strings.TrimSpace(strings.ToLower(enc)) != "gzip" {
+				continue
+			}
+			if hasParams {
+				rejected := false
+				for _, param := range strings.Split(params, ";") {
+					k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+					if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+						if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
+							rejected = true
+						}
+					}
+				}
+				if rejected {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func ifNoneMatchMatches(headerVal, etag string) bool {
+	headerVal = strings.TrimSpace(headerVal)
+	if headerVal == "" || etag == "" {
+		return false
+	}
+	if headerVal == "*" {
+		return true
+	}
+	norm := func(s string) string {
+		s = strings.TrimSpace(s)
+		s = strings.TrimPrefix(s, "W/")
+		s = strings.TrimPrefix(s, "w/")
+		return s
+	}
+	want := norm(etag)
+	for _, cand := range strings.Split(headerVal, ",") {
+		if norm(cand) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func serveEmbeddedWebAsset(w http.ResponseWriter, r *http.Request) {
 	cleanPath := path.Clean("/" + r.URL.Path)
-	if cleanPath == "/" || cleanPath == "/index.html" {
-		data, err := fs.ReadFile(web.Assets, "index.html")
-		if err != nil {
-			http.Error(w, "dashboard assets unavailable", http.StatusInternalServerError)
+	rel := "index.html"
+	if cleanPath != "/" && cleanPath != "/index.html" {
+		rel = strings.TrimPrefix(cleanPath, "/")
+		if rel == "" || strings.Contains(rel, "..") {
+			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+	}
+
+	asset, found, err := loadCachedEmbeddedWebAsset(rel)
+	if err != nil {
+		http.Error(w, "dashboard assets unavailable", http.StatusInternalServerError)
 		return
 	}
-	rel := strings.TrimPrefix(cleanPath, "/")
-	if rel == "" || strings.Contains(rel, "..") {
+	if !found {
 		http.NotFound(w, r)
 		return
 	}
-	if info, err := fs.Stat(web.Assets, rel); err != nil || info.IsDir() {
-		http.NotFound(w, r)
+
+	useGzip := asset.compressible && len(asset.gzipped) > 0 && clientAcceptsGzip(r)
+	etag := asset.etag
+	if useGzip {
+		etag = asset.weakETag
+	}
+
+	h := w.Header()
+	h.Set("Content-Type", asset.contentType)
+	h.Set("Cache-Control", webAssetCacheControl)
+	h.Set("ETag", etag)
+	if asset.compressible {
+		h.Add("Vary", "Accept-Encoding")
+	}
+
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	fileServer.ServeHTTP(w, r)
+
+	body := asset.raw
+	if useGzip {
+		h.Set("Content-Encoding", "gzip")
+		body = asset.gzipped
+	}
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(body)
 }
 
 type unmatchedAPIWriter struct {
@@ -736,15 +1008,28 @@ type webServer struct {
 	provCache   webProviderCache
 	opts        webServerOpts
 
+	mcpSrvOnce sync.Once
+	mcpSrv     *mcp.Server
+
 	mcpOnce    sync.Once
 	mcpHandler http.Handler
 }
 
+func (s *webServer) mcpServer() *mcp.Server {
+	s.mcpSrvOnce.Do(func() {
+		s.mcpSrv = newConfiguredMCPServer(s.app)
+	})
+	return s.mcpSrv
+}
+
 func (s *webServer) mcpHTTPHandler() http.Handler {
 	s.mcpOnce.Do(func() {
-		srv := newConfiguredMCPServer(s.app)
-		s.mcpHandler = srv.HTTPHandler(mcp.HTTPServerOptions{
-			Token: s.token,
+		mcpToken := s.token
+		if mcpToken == "" {
+			mcpToken = strings.TrimSpace(os.Getenv("UTA_MCP_TOKEN"))
+		}
+		s.mcpHandler = s.mcpServer().HTTPHandler(mcp.HTTPServerOptions{
+			Token: mcpToken,
 			Path:  "/mcp",
 		})
 	})
@@ -786,16 +1071,15 @@ func newWebServerHandlerWithP2(ctx context.Context, app *App, errOut io.Writer, 
 	mux.HandleFunc("GET /api/nebius", s.handleNebius)
 	mux.HandleFunc("GET /api/skills", s.handleSkills)
 
-	registerWebAPIRoutes(mux, s.app, s.hub, s.ledgerCache)
+	registerWebAPIRoutes(mux, s.app, s.hub, s.ledgerCache, s.mcpServer)
 	registerWebP2Routes(s.opts.ctx, mux, s.app, s.hub, s.errOut, s.activeRuns, s.opts.ghRun)
-	registerWebP3Routes(mux, s.app, s.hub)
+	registerWebP3Routes(mux, s.app, s.hub, s.mcpServer)
 
-	fileServer := http.FileServer(http.FS(web.Assets))
-	rootHandler := s.newRootHandler(mux, fileServer)
+	rootHandler := s.newRootHandler(mux)
 	return wrapWebMiddleware(token, rootHandler), s.hub, s.ledgerCache
 }
 
-func (s *webServer) newRootHandler(mux *http.ServeMux, fileServer http.Handler) http.Handler {
+func (s *webServer) newRootHandler(mux *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/mcp" || r.URL.Path == "/.well-known/oauth-protected-resource" {
 			s.mcpHTTPHandler().ServeHTTP(w, r)
@@ -807,7 +1091,7 @@ func (s *webServer) newRootHandler(mux *http.ServeMux, fileServer http.Handler) 
 				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 				return
 			}
-			handleWebA2ACard(w, r, s.app)
+			handleWebA2ACard(w, r, s.mcpServer)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -831,7 +1115,7 @@ func (s *webServer) newRootHandler(mux *http.ServeMux, fileServer http.Handler) 
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		serveEmbeddedWebAsset(w, r, fileServer)
+		serveEmbeddedWebAsset(w, r)
 	})
 }
 
@@ -982,7 +1266,7 @@ func (s *webServer) handleDash(w http.ResponseWriter, r *http.Request) {
 	}
 	ver := version.Version
 	if ver == "" {
-		ver = "0.14.0"
+		ver = "dev"
 	}
 	projName := s.app.ProjectName
 	if projName == "" {
@@ -1571,6 +1855,11 @@ func (s *webServer) handleFork(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if !s.activeRuns.acquireSlot() {
+			writeJSONError(w, http.StatusTooManyRequests, "maximum concurrent web runs reached; cancel or wait for an active run to finish")
+			return
+		}
+
 		bus := trajectory.NewBus()
 		rec := trajectory.NewRecorder(s.app.Store)
 		var memStore *memory.Store
@@ -1630,6 +1919,7 @@ func (s *webServer) handleFork(w http.ResponseWriter, r *http.Request) {
 		if perr != nil {
 			cancelRun()
 			bus.Shutdown()
+			s.activeRuns.releaseSlot()
 			writeJSONError(w, http.StatusInternalServerError, "orchestration setup failed: "+perr.Error())
 			return
 		}
@@ -1686,6 +1976,7 @@ func (s *webServer) handleFork(w http.ResponseWriter, r *http.Request) {
 				preamble.Close()
 				cancelRun()
 				bus.Shutdown()
+				s.activeRuns.releaseSlot()
 				s.hub.notify()
 			}()
 			res, rerr := sup.Run(runCtx, runReq)
@@ -1706,6 +1997,9 @@ func (s *webServer) handleFork(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "fork dispatch failed: "+rerr.Error())
 			return
 		case <-time.After(webRunStartTimeout):
+			cancelRun()
+			writeJSONError(w, http.StatusServiceUnavailable, "timed out waiting for forked run session to start")
+			return
 		}
 
 		resumeCmd := ""
@@ -1891,6 +2185,15 @@ func (s *webServer) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 		_ = s.app.Store.DB.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM trajectory_events`).Scan(&lastID)
 	}
 
+	wakeCh, ok := s.hub.trySubscribe()
+	if !ok {
+		writeJSONError(w, http.StatusTooManyRequests, "too many concurrent SSE clients")
+		return
+	}
+	defer s.hub.unsubscribe(wakeCh)
+	steerCh := s.hub.subscribeSteer()
+	defer s.hub.unsubscribeSteer(steerCh)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -1914,12 +2217,7 @@ func (s *webServer) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, ": connected\nevent: snapshot\ndata: %s\n\nevent: hitl_updated\ndata: %s\n\n", snapJSON, hitlJSON)
 	flusher.Flush()
 
-	wakeCh := s.hub.subscribe()
-	defer s.hub.unsubscribe(wakeCh)
-	steerCh := s.hub.subscribeSteer()
-	defer s.hub.unsubscribeSteer(steerCh)
-
-	pollTicker := time.NewTicker(250 * time.Millisecond)
+	pollTicker := time.NewTicker(webSSEFallbackPollInterval)
 	defer pollTicker.Stop()
 	keepaliveTicker := time.NewTicker(15 * time.Second)
 	defer keepaliveTicker.Stop()
@@ -2161,39 +2459,6 @@ func (s *webServer) handleNebius(w http.ResponseWriter, r *http.Request) {
 func (s *webServer) handleSkills(w http.ResponseWriter, r *http.Request) {
 	cat := skills.Discover(s.app.ProjectRoot, s.app.GlobalHome)
 	writeJSONRedacted(w, http.StatusOK, cat)
-}
-
-func runWebServer(ctx context.Context, app *App, port int, errOut io.Writer) error {
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	token := strings.TrimSpace(os.Getenv("UTA_WEB_TOKEN"))
-	authLabel := "none"
-	if token != "" {
-		authLabel = "bearer"
-	}
-
-	handler, _, _ := newWebServerHandler(ctx, app, errOut, token)
-	server := &http.Server{
-		Addr:         addr,
-		Handler:      handler,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
-	}
-
-	fmt.Fprintf(errOut, "[uta web] dashboard server listening at http://%s · mcp=http://%s/mcp · version=%s · auth=%s · project=%s\n",
-		addr, addr, version.Version, authLabel, mcpProjectLabel(app))
-
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
-	}()
-
-	err := server.ListenAndServe()
-	if err != nil && err != http.ErrServerClosed {
-		return err
-	}
-	return nil
 }
 
 func sessionDigest(rows []webSessionRow) string {

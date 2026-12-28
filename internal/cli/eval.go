@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -16,6 +14,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/eval"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/paths"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
@@ -190,7 +189,7 @@ Pass --no-redact only for local fixtures you do not intend to commit or share.`,
 			}
 
 			if outFile != "" {
-				if err := writeEvalFileAtomic(outFile, data); err != nil {
+				if err := paths.WriteFileAtomic(outFile, data, 0o644); err != nil {
 					return err
 				}
 				// Self-validate with LoadSuite so exported suites never contain unknown/invalid fields.
@@ -217,60 +216,6 @@ Pass --no-redact only for local fixtures you do not intend to commit or share.`,
 	cmd.Flags().Float64Var(&budgetMultiplier, "budget-multiplier", eval.DefaultBudgetMultiplier, "scale recorded token/USD usage for regression ceilings")
 	cmd.Flags().BoolVar(&noRedact, "no-redact", false, "skip secret scrubbing (local fixtures only — do not commit or share)")
 	return cmd
-}
-
-func buildExportedEvalSuite(app *App, name string, sessionIDs []string) (*eval.Suite, error) {
-	inputs := make([]eval.SessionInput, 0, len(sessionIDs))
-	for _, sid := range sessionIDs {
-		sess, err := app.Store.GetSession(sid)
-		if err != nil {
-			return nil, err
-		}
-		subtasks, err := app.Store.SubtaskListBySession(sid, 0, 0)
-		if err != nil {
-			return nil, err
-		}
-		events, err := app.Store.ListEvents(sid, 0, 0)
-		if err != nil {
-			return nil, err
-		}
-		inputs = append(inputs, eval.SessionInput{
-			Session:  sess,
-			Subtasks: subtasks,
-			Events:   events,
-		})
-	}
-	art, err := eval.ExportSessionsArtifact(inputs, eval.ExportOptions{Name: name})
-	if err != nil {
-		return nil, err
-	}
-	suite := art.Suite
-	return &suite, nil
-}
-
-func writeEvalFileAtomic(outFile string, data []byte) error {
-	dir := filepath.Dir(outFile)
-	base := filepath.Base(outFile)
-	tmp, err := os.CreateTemp(dir, "."+base+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return err
-	}
-	if err := os.Rename(tmpName, outFile); err != nil {
-		cleanup()
-		return err
-	}
-	return nil
 }
 
 // makeEvalRunner adapts the supervisor to eval.RunFunc. Each cell is a

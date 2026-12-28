@@ -486,3 +486,28 @@ func TestAuditCmd_FlagsRegistered(t *testing.T) {
 		t.Errorf("--stop-when default = %q, want no_high_findings", f.DefValue)
 	}
 }
+
+func TestAuditCmd_WiredToInternalAuditValidation(t *testing.T) {
+	setupIsolatedCLIEnv(t)
+
+	// --list-personas routes through internal/audit.ResolvePersonas.
+	out, _, err := execRootCmd(t, "", "audit", "--list-personas")
+	if err != nil {
+		t.Fatalf("uta audit --list-personas: %v", err)
+	}
+	if !strings.Contains(out, "trail-of-bits") || !strings.Contains(out, "openzeppelin-style") {
+		t.Errorf("unexpected --list-personas output:\n%s", out)
+	}
+
+	// --tools-only without --tool fails via internal/audit.BuildReflectorRequest.
+	_, _, err = execRootCmd(t, "", "audit", "--tools-only")
+	if err == nil || !strings.Contains(err.Error(), "ToolsOnly requires at least one tool") {
+		t.Errorf("expected ToolsOnly error from internal/audit, got %v", err)
+	}
+
+	// Unknown --critic fails via internal/audit.ResolveCritics.
+	_, _, err = execRootCmd(t, "", "audit", "--critic", "no-such-persona")
+	if err == nil || !strings.Contains(err.Error(), "unknown critic(s): no-such-persona") {
+		t.Errorf("expected unknown critic error from internal/audit, got %v", err)
+	}
+}

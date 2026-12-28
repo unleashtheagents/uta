@@ -108,25 +108,34 @@ func TestSecretFilesAreFound(t *testing.T) {
 
 func TestSecretFilesFollowTheRules(t *testing.T) {
 	for name, c := range map[string]struct {
-		rules string
-		want  []string
+		rules   string
+		trusted bool
+		want    []string
 	}{
-		"a name taken off the list":  {secretRules + "secret_files: ['!*.pem']\n", []string{".env", "deep/a/b/c/id_rsa"}},
-		"a name added":               {secretRules + "secret_files: ['notes.txt']\n", []string{".env", "deep/a/b/c/id_rsa", "deploy/notes.txt", "deploy/prod.pem"}},
-		"a file hidden":              {"deny_read: [hidden, '.env']\nread: [accepted]\n", []string{"deep/a/b/c/id_rsa", "deploy/prod.pem"}},
-		"a file accepted":            {"deny_read: [hidden]\nread: [accepted, '.env', deploy]\n", []string{"deep/a/b/c/id_rsa"}},
-		"a directory hidden":         {"deny_read: [hidden, deep, deploy]\nread: [accepted]\n", []string{".env"}},
-		"no rules of its own":        {"", []string{".env", "accepted/test.pem", "deep/a/b/c/id_rsa", "deploy/prod.pem", "hidden/api.key"}},
-		"the sandbox's own list off": {"extends: none\n", nil},
+		"a name taken off the list":  {secretRules + "secret_files: ['!*.pem']\n", true, []string{".env", "deep/a/b/c/id_rsa"}},
+		"a name added":               {secretRules + "secret_files: ['notes.txt']\n", false, []string{".env", "deep/a/b/c/id_rsa", "deploy/notes.txt", "deploy/prod.pem"}},
+		"a file hidden":              {"deny_read: [hidden, '.env']\nread: [accepted]\n", false, []string{"deep/a/b/c/id_rsa", "deploy/prod.pem"}},
+		"a file accepted":            {"deny_read: [hidden]\nread: [accepted, '.env', deploy]\n", false, []string{"deep/a/b/c/id_rsa"}},
+		"a directory hidden":         {"deny_read: [hidden, deep, deploy]\nread: [accepted]\n", false, []string{".env"}},
+		"no rules of its own":        {"", false, []string{".env", "accepted/test.pem", "deep/a/b/c/id_rsa", "deploy/prod.pem", "hidden/api.key"}},
+		"the sandbox's own list off": {"extends: none\n", true, nil},
+		"untrusted cannot disable":   {"extends: none\nsecret_files: ['!*.pem']\n", false, []string{".env", "accepted/test.pem", "deep/a/b/c/id_rsa", "deploy/prod.pem", "hidden/api.key"}},
 	} {
-		sb, work, _ := secretProject(t, c.rules)
-		st, err := sb.Status(work, nil)
-		if err != nil {
-			t.Fatal(name, err)
-		}
-		if !reflect.DeepEqual(st.Secrets.Files, c.want) {
-			t.Errorf("%s: found %v, want %v", name, st.Secrets.Files, c.want)
-		}
+		t.Run(name, func(t *testing.T) {
+			if c.trusted {
+				t.Setenv(TrustRepoEnv, "1")
+			} else {
+				t.Setenv(TrustRepoEnv, "")
+			}
+			sb, work, _ := secretProject(t, c.rules)
+			st, err := sb.Status(work, nil)
+			if err != nil {
+				t.Fatal(name, err)
+			}
+			if !reflect.DeepEqual(st.Secrets.Files, c.want) {
+				t.Errorf("%s: found %v, want %v", name, st.Secrets.Files, c.want)
+			}
+		})
 	}
 }
 

@@ -419,40 +419,136 @@ func hasBlackboardScope(opts provider.RunOptions) bool {
 	return false
 }
 
-func resolveSafeWorkdirPath(workdir, rel string) (string, error) {
+var errSymlinkEscape = errors.New("symlink escapes workspace root")
+
+func isWithinBase(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// resolveRealPath resolves symlinks in path p, including non-existent
+// descendants and dangling symlinks whose target does not yet exist.
+func resolveRealPath(p string) (string, error) {
+	return resolveRealPathDepth(p, 0)
+}
+
+func resolveRealPathDepth(p string, depth int) (string, error) {
+	if depth > 40 {
+		return "", fmt.Errorf("too many levels of symbolic links: %s", p)
+	}
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	cur := filepath.Clean(p)
+	var tail []string
+	for {
+		fi, err := os.Lstat(cur)
+		if err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				linkTarget, rerr := os.Readlink(cur)
+				if rerr != nil {
+					return "", rerr
+				}
+				if !filepath.IsAbs(linkTarget) {
+					linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+				}
+				for i := len(tail) - 1; i >= 0; i-- {
+					linkTarget = filepath.Join(linkTarget, tail[i])
+				}
+				return resolveRealPathDepth(linkTarget, depth+1)
+			}
+			realBase, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			res := realBase
+			for i := len(tail) - 1; i >= 0; i-- {
+				res = filepath.Join(res, tail[i])
+			}
+			return filepath.Clean(res), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(p), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func lexicalWorkdirTarget(workdir, rel string) (string, string, error) {
 	if strings.TrimSpace(workdir) == "" {
 		var err error
 		workdir, err = os.Getwd()
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	absRoot, err := filepath.Abs(workdir)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	cleaned := filepath.Clean(strings.TrimSpace(rel))
 	if cleaned == "" {
 		cleaned = "."
 	}
 	if filepath.IsAbs(cleaned) {
-		return "", fmt.Errorf("absolute paths are not permitted: %s", rel)
+		return "", "", fmt.Errorf("absolute paths are not permitted: %s", rel)
 	}
 	target := filepath.Join(absRoot, cleaned)
-	relCheck, err := filepath.Rel(absRoot, target)
-	if err != nil || strings.HasPrefix(relCheck, "..") {
-		return "", fmt.Errorf("path escapes workspace root: %s", rel)
+	if !isWithinBase(absRoot, target) {
+		return "", "", fmt.Errorf("path escapes workspace root: %s", rel)
+	}
+	return absRoot, target, nil
+}
+
+func resolveSafeWorkdirPath(workdir, rel string) (string, error) {
+	absRoot, target, err := lexicalWorkdirTarget(workdir, rel)
+	if err != nil {
+		return "", err
+	}
+	realRoot, err := resolveRealPath(absRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace root: %w", err)
+	}
+	realTarget, err := resolveRealPath(target)
+	if err != nil {
+		return "", fmt.Errorf("resolve path %s: %w", rel, err)
+	}
+	if !isWithinBase(realRoot, realTarget) {
+		return "", fmt.Errorf("%w: %s", errSymlinkEscape, rel)
 	}
 	return target, nil
 }
 
-// toolPath resolves the path argument of a file tool and asks the sandbox
-// whether the tool may touch it. The first check is about the text of the
-// path; the sandbox looks at where it really leads, so a symbolic link
-// inside the workspace is not a way out of it.
+// toolPath resolves the path argument of a file tool, enforces realpath
+// workspace containment (even when the OS sandbox is off), and asks the
+// sandbox whether the tool may touch it.
 func toolPath(opts provider.RunOptions, rel string, write bool) (string, error) {
 	target, err := resolveSafeWorkdirPath(opts.Workdir, rel)
 	if err != nil {
+		if errors.Is(err, errSymlinkEscape) {
+			if sb := sandbox.Current(); sb != nil {
+				if _, rawTarget, lexErr := lexicalWorkdirTarget(opts.Workdir, rel); lexErr == nil {
+					if sbErr := sb.CheckRead(opts.Workdir, opts.Env, rawTarget); sbErr != nil {
+						return "", sbErr
+					}
+					if write {
+						if sbErr := sb.CheckWrite(opts.Workdir, opts.Env, rawTarget); sbErr != nil {
+							return "", sbErr
+						}
+					}
+				}
+			}
+		}
 		return "", err
 	}
 	sb := sandbox.Current()
@@ -507,10 +603,10 @@ type nebiusToolOutcome struct {
 	InjectionRule string
 }
 
-// fenceUntrustedWebOutput wraps external web/fetch content in a randomized
+// fenceUntrustedOutput wraps external web/fetch/MCP content in a randomized
 // cryptographic-nonce boundary fence (OWASP ASI01) and scans it for prompt
 // injection patterns, prepending an explicit warning banner when matched.
-func fenceUntrustedWebOutput(source, content string) (string, string) {
+func fenceUntrustedOutput(source, content string) (string, string) {
 	matched, rule := policy.DetectPromptInjection(content)
 	body := content
 	if matched {
@@ -521,6 +617,10 @@ func fenceUntrustedWebOutput(source, content string) (string, string) {
 		body = banner + content
 	}
 	return policy.FenceUntrusted(source, body), rule
+}
+
+func fenceUntrustedWebOutput(source, content string) (string, string) {
+	return fenceUntrustedOutput(source, content)
 }
 
 func executeNebiusToolCall(ctx context.Context, call nebiusToolCall, opts provider.RunOptions) (string, bool) {
@@ -1382,19 +1482,38 @@ func truncateRecallBody(body string, maxLen int) string {
 }
 
 // newVisibility returns the test a directory walk applies to every entry
-// below root: whether the sandbox lets the tools see it. A walk does not
-// follow symbolic links, so the real path of an entry is the real path of
-// the root plus what the walk added; only a link has to be resolved.
+// below root: whether workspace containment and the sandbox let the tools see
+// it. A walk does not follow symbolic links, so the real path of an entry is
+// the real path of the root plus what the walk added; only a link has to be
+// resolved, and links pointing outside root are always hidden even when the
+// sandbox is off.
 func newVisibility(opts provider.RunOptions, root string) (func(p string, d os.DirEntry) bool, error) {
+	realWorkRoot, err := resolveRealPath(root)
+	if err != nil {
+		realWorkRoot = filepath.Clean(root)
+	}
+	inWorkdir := func(p string, d os.DirEntry) bool {
+		if d.Type()&os.ModeSymlink == 0 {
+			return true
+		}
+		realP, rerr := resolveRealPath(p)
+		if rerr != nil {
+			return false
+		}
+		return isWithinBase(realWorkRoot, realP)
+	}
 	guard, err := sandbox.Current().Guard(opts.Workdir, opts.Env)
 	if err != nil {
 		return nil, err
 	}
 	if guard == nil {
-		return func(string, os.DirEntry) bool { return true }, nil
+		return inWorkdir, nil
 	}
 	realRoot := guard.Resolve(root)
 	return func(p string, d os.DirEntry) bool {
+		if !inWorkdir(p, d) {
+			return false
+		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return guard.Readable(p, false)
 		}

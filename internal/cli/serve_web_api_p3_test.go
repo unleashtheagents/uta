@@ -239,9 +239,28 @@ func TestWebP3_A2AAgentCard(t *testing.T) {
 	var errBuf strings.Builder
 	handler, _, _ := newWebServerHandler(context.Background(), app, &errBuf, "s3cr3t-token")
 
-	// 1. /.well-known/agent-card.json is served on loopback with nosniff even with bearer token configured
+	// 1. /.well-known/agent-card.json enforces auth when UTA_WEB_TOKEN is configured (matching /api/a2a/card)
+	unauthReq := httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil)
+	unauthReq.Host = "127.0.0.1:8080"
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /.well-known/agent-card.json = %d (want 401): %s", unauthRec.Code, unauthRec.Body.String())
+	}
+
+	// Cookie auth also works for /.well-known/agent-card.json.
+	cookieReq := httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil)
+	cookieReq.Host = "127.0.0.1:8080"
+	cookieReq.AddCookie(&http.Cookie{Name: webTokenCookieName, Value: "s3cr3t-token"})
+	cookieRec := httptest.NewRecorder()
+	handler.ServeHTTP(cookieRec, cookieReq)
+	if cookieRec.Code != http.StatusOK {
+		t.Fatalf("cookie /.well-known/agent-card.json = %d (want 200): %s", cookieRec.Code, cookieRec.Body.String())
+	}
+
 	req := httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil)
 	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Authorization", "Bearer s3cr3t-token")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -312,6 +331,7 @@ func TestWebP3_A2AAgentCard(t *testing.T) {
 	// 3. POST /.well-known/agent-card.json -> 405
 	postReq := httptest.NewRequest(http.MethodPost, "/.well-known/agent-card.json", nil)
 	postReq.Host = "127.0.0.1:8080"
+	postReq.Header.Set("Authorization", "Bearer s3cr3t-token")
 	postRec := httptest.NewRecorder()
 	handler.ServeHTTP(postRec, postReq)
 	if postRec.Code != http.StatusMethodNotAllowed {

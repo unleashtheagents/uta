@@ -379,6 +379,9 @@ func TestRealNetwork(t *testing.T) {
 	}
 	for _, network := range []Network{NetworkNone, NetworkLocal, NetworkFull} {
 		t.Run(string(network), func(t *testing.T) {
+			if network == NetworkFull {
+				t.Setenv(TrustRepoEnv, "1")
+			}
 			e := newReal(t, Options{}, "a.txt")
 			e.rules("network: " + string(network) + "\n")
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -512,6 +515,7 @@ func TestRealHintNamesTheFileAndTheRule(t *testing.T) {
 // A rules file gives back a path the built-in rules hide, and takes away
 // one they would allow: on the same path the file read later decides.
 func TestRealALaterFileDecides(t *testing.T) {
+	t.Setenv(TrustRepoEnv, "1")
 	e := newReal(t, Options{}, "a.txt", "locked/x")
 	e.rules("read: ['~/.ssh']\ndeny_write: ['{workdir}']\nwrite: [locked]\n")
 	key := filepath.Join(e.home, ".ssh", "id_test")
@@ -535,6 +539,7 @@ func TestRealALaterFileDecides(t *testing.T) {
 // A provider's CLI, here a shell script, in the real sandbox: it gets what
 // its section gives it and nothing else, and so does everything it starts.
 func TestRealProviderIsConfined(t *testing.T) {
+	t.Setenv(TrustRepoEnv, "1")
 	e := newReal(t, Options{}, "a.txt")
 	for name, content := range map[string]string{".cli/settings.json": "settings\n", ".cli/state/log": "log\n"} {
 		full := filepath.Join(e.home, filepath.FromSlash(name))
@@ -648,6 +653,7 @@ func TestHostsHelper(t *testing.T) {
 // "network: hosts" in the real sandbox: a confined program reaches a listed
 // host through the proxy, is refused another, and has no way around.
 func TestRealNetworkHosts(t *testing.T) {
+	t.Setenv(TrustRepoEnv, "1")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "page of "+r.Host) }))
 	defer server.Close()
 	addr := server.Listener.Addr().String()

@@ -13,6 +13,7 @@ import (
 
 	"github.com/mattn/go-isatty"
 
+	"github.com/unleashtheagents/uta/internal/engine/capability"
 	"github.com/unleashtheagents/uta/internal/policy"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
@@ -24,6 +25,7 @@ import (
 // files before write_file / edit_file so a run can be undone.
 type toolGate struct {
 	policy      *policy.Policy
+	capGate     *capability.Gate
 	preApprove  map[string]bool
 	autoApprove bool
 	interactive bool
@@ -38,6 +40,24 @@ type toolGate struct {
 	mu sync.Mutex
 	// sessionAllow remembers "yes for this run" answers per tool pattern.
 	sessionAllow map[string]bool
+}
+
+// SetCapabilityRules configures optional MissionProfile AllowedTools /
+// DeniedTools rules that are enforced synchronously before policy allow,
+// --yes auto-approve, --pre-approve, or interactive prompt decisions.
+// Passing empty lists clears any prior capability rules.
+func (g *toolGate) SetCapabilityRules(allowed, denied []string) *toolGate {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(allowed) == 0 && len(denied) == 0 {
+		g.capGate = nil
+		return g
+	}
+	g.capGate = capability.NewGate(allowed, denied)
+	return g
 }
 
 // newToolGate builds the gate for one run. stdin/errw are the terminal the
@@ -114,7 +134,19 @@ func (g *toolGate) decide(ctx context.Context, req provider.ToolRequest) provide
 	if !json.Valid(args) {
 		args = json.RawMessage("{}")
 	}
-	verdict, rule := g.policy.Decide(req.Tool, args)
+	g.mu.Lock()
+	capGate := g.capGate
+	pol := g.policy
+	g.mu.Unlock()
+	if capGate != nil && !capGate.Empty() {
+		if dec, matched := capGate.Inspect(req.Tool, args); dec == capability.Deny {
+			if matched != "" {
+				return provider.ToolDecision{Allow: false, Reason: "matches profile denied_tools rule " + matched, Source: "profile"}
+			}
+			return provider.ToolDecision{Allow: false, Reason: "tool call not permitted by profile allowed_tools", Source: "profile"}
+		}
+	}
+	verdict, rule := pol.Decide(req.Tool, args)
 	switch verdict {
 	case policy.Deny:
 		return provider.ToolDecision{Allow: false, Reason: "matches deny rule " + rule, Source: "policy"}

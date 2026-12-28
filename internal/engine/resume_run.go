@@ -122,15 +122,15 @@ func BuildResumeRunRequest(st *store.Store, blobs *store.Blobs, sessionID string
 			info.Completed++
 		default:
 			prompt, perr := readPromptBlob(blobs, sub.PromptRef)
-			if perr != nil || strings.TrimSpace(prompt) == "" {
-				prior = append(prior, SubtaskOutcome{
-					ID:     specID,
-					Title:  sub.Title,
-					Worker: sub.Worker,
-					Result: "subtask could not be recovered for re-run (prompt blob missing)",
-					Failed: true,
-				})
-				continue
+			if perr != nil {
+				return RunRequest{}, info, fmt.Errorf(
+					"cannot resume session %s: prompt blob missing for unfinished subtask %q (%s, ref=%q): %w",
+					sessionID, specID, sub.Title, sub.PromptRef, perr)
+			}
+			if strings.TrimSpace(prompt) == "" {
+				return RunRequest{}, info, fmt.Errorf(
+					"cannot resume session %s: prompt blob is empty for unfinished subtask %q (%s, ref=%q)",
+					sessionID, specID, sub.Title, sub.PromptRef)
 			}
 			spec := SubtaskSpec{
 				ID:           specID,
@@ -170,6 +170,10 @@ func BuildResumeRunRequest(st *store.Store, blobs *store.Blobs, sessionID string
 				activeNeeds = append(activeNeeds, dep)
 			case completedIDs[dep]:
 				priorNeeds = append(priorNeeds, dep)
+			default:
+				return RunRequest{}, info, fmt.Errorf(
+					"cannot resume session %s: unfinished subtask %q depends on missing upstream subtask %q",
+					sessionID, rerun[i].ID, dep)
 			}
 		}
 		rerun[i].Needs = activeNeeds
@@ -194,9 +198,12 @@ func BuildResumeRunRequest(st *store.Store, blobs *store.Blobs, sessionID string
 	return req, info, nil
 }
 
-// readPromptBlob loads a blob's text by ref. Empty ref is not an error here —
-// the caller decides what a missing blob means.
+// readPromptBlob loads a blob's text by ref. Empty ref or nil blob store is
+// returned as an error so callers fail closed on missing prompt blobs.
 func readPromptBlob(blobs *store.Blobs, ref string) (string, error) {
+	if blobs == nil {
+		return "", errors.New("blob store is nil")
+	}
 	if strings.TrimSpace(ref) == "" {
 		return "", errors.New("empty prompt ref")
 	}

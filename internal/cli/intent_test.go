@@ -1,6 +1,9 @@
 package cli
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestClassifyGoalIntent(t *testing.T) {
 	cases := []struct {
@@ -124,7 +127,12 @@ func TestClassifyGoalIntent(t *testing.T) {
 }
 
 func TestLooksLikeNaturalLanguageGoal(t *testing.T) {
-	known := []string{"run", "doctor", "sessions", "quickstart", "templates", "template", "recipes", "help", "completion"}
+	known := []string{
+		"run", "doctor", "sessions", "workspaces", "workspace", "ws",
+		"pr", "demo", "serve", "quickstart", "qs", "start",
+		"templates", "template", "recipes", "mode", "ctx", "resume",
+		"replay", "shadow", "init", "help", "completion",
+	}
 
 	cases := []struct {
 		name string
@@ -141,8 +149,28 @@ func TestLooksLikeNaturalLanguageGoal(t *testing.T) {
 		{"single-word typo doctr must stay Cobra unknown command", []string{"doctr"}, false},
 		{"single-word typo sessons must stay Cobra unknown command", []string{"sessons"}, false},
 		{"single-word hyphenated unknown cmd", []string{"nonexistent-cmd"}, false},
+		// Multi-word subcommand typos & aliases must NOT silently launch LLM agents.
+		{"multi-word typo sesions list", []string{"sesions", "list"}, false},
+		{"multi-word typo sessinos list", []string{"sessinos", "list"}, false},
+		{"multi-word alias worktrees list", []string{"worktrees", "list"}, false},
+		{"multi-word typo workspces list", []string{"workspces", "list"}, false},
+		{"multi-word typo prr 123", []string{"prr", "123"}, false},
+		{"multi-word typo demoo fast", []string{"demoo", "fast"}, false},
+		{"multi-word alias mcp start", []string{"mcp", "start"}, false},
+		{"multi-word alias web open", []string{"web", "open"}, false},
+		{"multi-word typo runs now", []string{"runs", "now"}, false},
+		// Genuine natural-language goals must still route cleanly.
 		{"single quoted multi-word goal", []string{"add unit tests for internal/paths"}, true},
+		{"single quoted fix goal", []string{"fix auth retry bug"}, true},
 		{"single quoted two-word goal", []string{"explain @README.md"}, true},
+		{"unquoted fix goal does not collide with ctx", []string{"fix", "auth", "retry", "bug"}, true},
+		{"unquoted explain goal", []string{"explain", "how", "ledger", "works"}, true},
+		{"unquoted add unit tests goal", []string{"add", "unit", "tests", "for", "parser"}, true},
+		{"unquoted rename goal does not collide with resume", []string{"rename", "foo", "to", "bar"}, true},
+		{"unquoted replace goal does not collide with replay", []string{"replace", "old", "with", "new"}, true},
+		{"unquoted show goal does not collide with shadow", []string{"show", "how", "auth", "works"}, true},
+		{"unquoted edit goal does not collide with init", []string{"edit", "main.go", "to", "log", "errors"}, true},
+		{"unquoted make goal does not collide with mode", []string{"make", "tests", "pass"}, true},
 		{"unquoted multi-arg goal", []string{"explain", "the", "architecture", "of", "this", "repo"}, true},
 		{"unquoted two-arg file ref goal", []string{"explain", "@README.md"}, true},
 	}
@@ -153,5 +181,61 @@ func TestLooksLikeNaturalLanguageGoal(t *testing.T) {
 				t.Errorf("LooksLikeNaturalLanguageGoal(%q) = %v, want %v", tc.args, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRootCmd_MultiWordSubcommandTyposRejectedWithSuggestions(t *testing.T) {
+	utaHome, _ := setupIsolatedCLIEnv(t)
+	// Install a fake provider so if any typo accidentally routed to an LLM agent,
+	// it would succeed instead of failing with unknown command.
+	installFakeCLIProvider(t, utaHome, "guardmock", "#!/bin/sh\necho 'UNEXPECTED_AGENT_RUN'\n")
+
+	typos := []struct {
+		name    string
+		args    []string
+		wantCmd string
+		suggest string
+	}{
+		{"sesions list", []string{"sesions", "list"}, "sesions", "sessions"},
+		{"worktrees list", []string{"worktrees", "list"}, "worktrees", "workspaces"},
+		{"prr 123", []string{"prr", "123"}, "prr", "pr"},
+		{"demoo fast", []string{"demoo", "fast"}, "demoo", "demo"},
+		{"mcp start", []string{"mcp", "start"}, "mcp", "serve"},
+		{"web open", []string{"web", "open"}, "web", "serve"},
+		{"workspces list", []string{"workspces", "list"}, "workspces", "workspaces"},
+	}
+
+	for _, tc := range typos {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, _, err := execRootCmd(t, "", tc.args...)
+			if err == nil {
+				t.Fatalf("uta %v: expected unknown command error, got nil (stdout=%q)", tc.args, stdout)
+			}
+			if strings.Contains(stdout, "UNEXPECTED_AGENT_RUN") {
+				t.Fatalf("uta %v silently launched an LLM agent!", tc.args)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, `unknown command "`+tc.wantCmd+`" for "uta"`) {
+				t.Errorf("error = %q, want unknown command message for %q", msg, tc.wantCmd)
+			}
+			if !strings.Contains(msg, "Did you mean") || !strings.Contains(msg, tc.suggest) {
+				t.Errorf("error = %q, want Did you mean suggestion %q", msg, tc.suggest)
+			}
+		})
+	}
+
+	// Verify genuine NL goals still execute cleanly against the mock provider.
+	for _, args := range [][]string{
+		{"fix auth retry bug"},
+		{"explain", "how", "ledger", "works"},
+		{"add", "unit", "tests", "for", "parser"},
+	} {
+		stdout, stderr, err := execRootCmd(t, "", append(args, "--direct")...)
+		if err != nil {
+			t.Fatalf("genuine NL goal %v failed: %v\nstderr:\n%s", args, err, stderr)
+		}
+		if !strings.Contains(stdout, "UNEXPECTED_AGENT_RUN") {
+			t.Errorf("genuine NL goal %v did not reach provider: stdout=%q", args, stdout)
+		}
 	}
 }

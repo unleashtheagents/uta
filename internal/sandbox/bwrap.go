@@ -1,5 +1,7 @@
 package sandbox
 
+import "path/filepath"
+
 // bwrapArgs returns the arguments that make bubblewrap enforce a policy.
 // lookup reports whether a path exists and whether it is a directory or a
 // symbolic link.
@@ -58,6 +60,131 @@ func bwrapArgs(p *Policy, lookup func(path string) (exists, dir, link bool)) (ar
 	}
 	args = append(args, "--chdir", p.Workdir)
 	return args, skipped
+}
+
+// bwrapHoldPlan returns missing (or symlinked) critical protected directories
+// and files inside writable existing parents that holdBwrapPaths must
+// materialize before invoking bubblewrap so commands cannot create them:
+//   - <workdir>/.uta (dir)
+//   - {git_common_dir}/hooks and submodule hooks dirs (dir)
+//   - {git_dir}/config.worktree and {git_common_dir}/config (file)
+func bwrapHoldPlan(p *Policy, lookup func(path string) (exists, dir, link bool)) (dirs, files []string) {
+	consider := func(target string, isDir bool) {
+		if target == "" || p.Writable(target) {
+			return
+		}
+		parent := parentOf(target)
+		if !p.Writable(parent) {
+			return
+		}
+		pExists, pDir, pLink := lookup(parent)
+		if !pExists || !pDir || pLink {
+			return
+		}
+		exists, _, link := lookup(target)
+		if exists && !link {
+			return
+		}
+		if isDir {
+			dirs = appendUnique(dirs, target)
+		} else {
+			files = appendUnique(files, target)
+		}
+	}
+
+	if p.Workdir != "" {
+		consider(filepath.Join(p.Workdir, ".uta"), true)
+	}
+	if p.GitCommonDir != "" {
+		consider(filepath.Join(p.GitCommonDir, "hooks"), true)
+		consider(filepath.Join(p.GitCommonDir, "config"), false)
+	}
+	if p.GitDir != "" {
+		consider(filepath.Join(p.GitDir, "config.worktree"), false)
+	}
+	for _, target := range p.paths() {
+		if p.GitCommonDir == "" && p.GitDir == "" {
+			break
+		}
+		inGit := (p.GitCommonDir != "" && within(target, p.GitCommonDir)) ||
+			(p.GitDir != "" && within(target, p.GitDir))
+		if !inGit {
+			continue
+		}
+		switch filepath.Base(target) {
+		case "hooks":
+			consider(target, true)
+		case "config", "config.worktree":
+			consider(target, false)
+		}
+	}
+	return dirs, files
+}
+
+// holdBwrapPaths secures <workdir>/.uta and any missing critical git
+// protected paths (such as {git_common_dir}/hooks and {git_dir}/config.worktree)
+// with temporary read-only placeholders so bubblewrap can bind-mount them.
+func holdBwrapPaths(p *Policy) (func(), error) {
+	var releases []func()
+	rollback := func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}
+
+	utaDir := filepath.Join(p.Workdir, ".uta")
+	rel, err := holdDir(utaDir)
+	if err != nil {
+		return nil, err
+	}
+	releases = append(releases, rel)
+
+	dirs, files := bwrapHoldPlan(p, lookupPath)
+	for _, d := range dirs {
+		if d == utaDir {
+			continue
+		}
+		r, err := holdDir(d)
+		if err != nil {
+			rollback()
+			return nil, err
+		}
+		releases = append(releases, r)
+	}
+	for _, f := range files {
+		r, err := holdFile(f)
+		if err != nil {
+			rollback()
+			return nil, err
+		}
+		releases = append(releases, r)
+	}
+	return rollback, nil
+}
+
+// bwrapUnprotected returns protected paths that bubblewrap cannot mount
+// because they do not exist yet and are not automatically held by
+// holdBwrapPaths.
+func bwrapUnprotected(p *Policy, lookup func(path string) (exists, dir, link bool)) []string {
+	_, skipped := bwrapArgs(p, lookup)
+	if len(skipped) == 0 {
+		return nil
+	}
+	dirs, files := bwrapHoldPlan(p, lookup)
+	held := make(map[string]bool, len(dirs)+len(files))
+	for _, d := range dirs {
+		held[d] = true
+	}
+	for _, f := range files {
+		held[f] = true
+	}
+	var out []string
+	for _, target := range skipped {
+		if !held[target] {
+			out = append(out, target)
+		}
+	}
+	return out
 }
 
 func parentOf(p string) string {

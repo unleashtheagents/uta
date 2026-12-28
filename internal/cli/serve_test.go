@@ -1372,3 +1372,280 @@ func TestMCPHITLApproverFor_PreservesElicitationAndAsyncFallback(t *testing.T) {
 		t.Errorf("expected fallback hitl.Gate.ForceAsync = true")
 	}
 }
+
+func TestMCPTools_RedactsAllJSONOutputs(t *testing.T) {
+	app := newServeTestApp(t)
+	app.ProjectRoot = t.TempDir()
+	secret := testRedactionFixtureToken()
+	dbURI := strings.Join([]string{"postgres://", "alice", ":", "dbSuperPass99", "@db.local:5432/uta"}, "")
+
+	prov := &stubServeProvider{
+		name: "claude",
+		run: func(_ context.Context, prompt string, _ provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+			if strings.Contains(prompt, `"subtasks"`) {
+				return provider.RunResult{
+					FinalText: `{"subtasks":[{"id":"s1","title":"check","prompt":"check"}]}`,
+					TokensIn:  5,
+					TokensOut: 5,
+				}, nil
+			}
+			if strings.Contains(prompt, "JSON") || strings.Contains(prompt, "findings") {
+				return provider.RunResult{
+					FinalText: fmt.Sprintf(`{"findings":[{"severity":"high","title":"leaked %s","detail":"uri %s"}]}`, secret, dbURI),
+					TokensIn:  5,
+					TokensOut: 5,
+				}, nil
+			}
+			return provider.RunResult{
+				FinalText: "answer with " + secret + " and " + dbURI,
+				TokensIn:  5,
+				TokensOut: 5,
+			}, nil
+		},
+	}
+	if err := app.Registry.Register(prov, false); err != nil {
+		t.Fatalf("Register provider: %v", err)
+	}
+
+	srv := newServeTestServer(t, app)
+	assertNoLeak := func(label, text string) {
+		t.Helper()
+		if strings.Contains(text, secret) || strings.Contains(text, "api03-") {
+			t.Errorf("%s leaked anthropic secret: %s", label, text)
+		}
+		if strings.Contains(text, "dbSuperPass99") {
+			t.Errorf("%s leaked db password: %s", label, text)
+		}
+		if !strings.Contains(text, "[REDACTED:") {
+			t.Errorf("%s missing redaction marker: %s", label, text)
+		}
+	}
+
+	// 1. Ideas tools (add, list, show, improve_pick)
+	addTR := toolResultFrom(t, "uta_ideas_add", callTool(t, srv, "uta_ideas_add", map[string]any{
+		"title":    "Rotate " + secret,
+		"body":     "DSN " + dbURI,
+		"severity": "high",
+	}))
+	assertNoLeak("uta_ideas_add", addTR.Content[0].Text)
+	var added improve.Idea
+	if err := json.Unmarshal([]byte(addTR.Content[0].Text), &added); err != nil {
+		t.Fatalf("decode added idea: %v", err)
+	}
+	assertNoLeak("uta_ideas_list", toolResultFrom(t, "uta_ideas_list", callTool(t, srv, "uta_ideas_list", map[string]any{})).Content[0].Text)
+	assertNoLeak("uta_ideas_show", toolResultFrom(t, "uta_ideas_show", callTool(t, srv, "uta_ideas_show", map[string]any{"id": added.ID})).Content[0].Text)
+	assertNoLeak("uta_improve_pick", toolResultFrom(t, "uta_improve_pick", callTool(t, srv, "uta_improve_pick", map[string]any{})).Content[0].Text)
+
+	// 2. Whiteboard tools (set, get, list)
+	wbVal, _ := json.Marshal(map[string]string{"tok": secret, "dsn": dbURI})
+	_ = toolResultFrom(t, "uta_whiteboard_set", callTool(t, srv, "uta_whiteboard_set", map[string]any{
+		"key":        "sec:test",
+		"value_json": string(wbVal),
+	}))
+	assertNoLeak("uta_whiteboard_get", toolResultFrom(t, "uta_whiteboard_get", callTool(t, srv, "uta_whiteboard_get", map[string]any{"key": "sec:test"})).Content[0].Text)
+	assertNoLeak("uta_whiteboard_list", toolResultFrom(t, "uta_whiteboard_list", callTool(t, srv, "uta_whiteboard_list", map[string]any{"limit": 10})).Content[0].Text)
+
+	// 3. uta_run
+	runTR := toolResultFrom(t, "uta_run", callTool(t, srv, "uta_run", map[string]any{
+		"goal":         "check redaction",
+		"worker":       "claude",
+		"max_subtasks": 1,
+	}))
+	if runTR.IsError {
+		t.Fatalf("uta_run IsError: %+v", runTR)
+	}
+	assertNoLeak("uta_run", runTR.Content[0].Text)
+
+	// 4. uta_audit
+	auditTR := toolResultFrom(t, "uta_audit", callTool(t, srv, "uta_audit", map[string]any{
+		"path":   app.ProjectRoot,
+		"worker": "claude",
+	}))
+	if auditTR.IsError {
+		t.Fatalf("uta_audit IsError: %+v", auditTR)
+	}
+	assertNoLeak("uta_audit", auditTR.Content[0].Text)
+
+	// 5. uta_mission_run
+	steerSrc := `
+agent fn leak_fn(q: Text) -> Text
+  prompt """ECHO ${q}"""
+
+mission redact_mission {
+  budget 10k tokens
+  emit leak_fn("go")
+}
+`
+	missionTR := toolResultFrom(t, "uta_mission_run", callTool(t, srv, "uta_mission_run", map[string]any{
+		"source": steerSrc,
+		"worker": "claude",
+	}))
+	if missionTR.IsError {
+		t.Fatalf("uta_mission_run IsError: %+v", missionTR)
+	}
+	assertNoLeak("uta_mission_run", missionTR.Content[0].Text)
+}
+
+func TestAuditTool_ConfinesPathToProjectRoot(t *testing.T) {
+	app := newServeTestApp(t)
+	root := t.TempDir()
+	outside := t.TempDir()
+	sub := filepath.Join(root, "pkg")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	symlinkEscape := filepath.Join(root, "escape-link")
+	if err := os.Symlink(outside, symlinkEscape); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	app.ProjectRoot = root
+
+	prov := &stubServeProvider{
+		name: "claude",
+		run: func(_ context.Context, _ string, _ provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+			return provider.RunResult{FinalText: `{"findings":[]}`, TokensIn: 5, TokensOut: 5}, nil
+		},
+	}
+	if err := app.Registry.Register(prov, false); err != nil {
+		t.Fatalf("Register provider: %v", err)
+	}
+
+	srv := newServeTestServer(t, app)
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"relative_traversal", "../"},
+		{"outside_abs", outside},
+		{"outside_nonexistent", filepath.Join(outside, "nope-not-there")},
+		{"symlink_escape", symlinkEscape},
+		{"symlink_escape_relative", "escape-link"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := toolResultFrom(t, "uta_audit", callTool(t, srv, "uta_audit", map[string]any{
+				"path":   tc.path,
+				"worker": "claude",
+			}))
+			if !tr.IsError {
+				t.Fatalf("expected path escape %q to be rejected, got %+v", tc.path, tr)
+			}
+			if !strings.Contains(tr.Content[0].Text, "escapes project root") {
+				t.Errorf("error text = %q, want mention of 'escapes project root'", tr.Content[0].Text)
+			}
+		})
+	}
+
+	// Relative path inside ProjectRoot succeeds.
+	okTR := toolResultFrom(t, "uta_audit", callTool(t, srv, "uta_audit", map[string]any{
+		"path":   "pkg",
+		"worker": "claude",
+	}))
+	if okTR.IsError {
+		t.Fatalf("valid subdir audit failed: %+v", okTR)
+	}
+}
+
+func TestMCPMissionRun_WiresToolGateAndSentinel(t *testing.T) {
+	app := newServeTestApp(t)
+	app.ProjectRoot = t.TempDir()
+
+	var (
+		mu      sync.Mutex
+		sawGate bool
+	)
+	prov := &stubServeProvider{
+		name: "claude",
+		run: func(_ context.Context, _ string, opts provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+			mu.Lock()
+			if opts.ToolGate != nil {
+				sawGate = true
+			}
+			mu.Unlock()
+			return provider.RunResult{FinalText: "done", TokensIn: 5, TokensOut: 5}, nil
+		},
+	}
+	if err := app.Registry.Register(prov, false); err != nil {
+		t.Fatalf("Register provider: %v", err)
+	}
+
+	steerSrc := `
+agent fn ping(q: Text) -> Text
+  prompt """PING ${q}"""
+
+mission check_governance {
+  budget 10k tokens
+  emit ping("ok")
+}
+`
+	srv := newServeTestServer(t, app)
+	tr := toolResultFrom(t, "uta_mission_run", callTool(t, srv, "uta_mission_run", map[string]any{
+		"source": steerSrc,
+		"worker": "claude",
+	}))
+	if tr.IsError {
+		t.Fatalf("uta_mission_run returned IsError: %+v", tr)
+	}
+	mu.Lock()
+	gotGate := sawGate
+	mu.Unlock()
+	if !gotGate {
+		t.Fatalf("expected non-nil ToolGate to be wired into MCP uta_mission_run")
+	}
+}
+
+func TestRunWebServerWithOptions_MCPTokenWarningAndFallback(t *testing.T) {
+	t.Setenv("UTA_WEB_TOKEN", "")
+	t.Setenv("UTA_MCP_TOKEN", "mcp-fallback-secret")
+
+	app := newServeTestApp(t)
+	port := pickFreePort(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var errOut bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- runWebServerWithOptions(ctx, app, port, &errOut, webServerOptions{})
+	}()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	var resp *http.Response
+	var err error
+	for i := 0; i < 40; i++ {
+		resp, err = http.Post(baseURL+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("POST /mcp: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("POST /mcp without token status = %d, want 401 (UTA_MCP_TOKEN fallback)", resp.StatusCode)
+	}
+
+	authReq, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	authReq.Header.Set("Content-Type", "application/json")
+	authReq.Header.Set("Authorization", "Bearer mcp-fallback-secret")
+	authResp, err := http.DefaultClient.Do(authReq)
+	if err != nil {
+		t.Fatalf("authenticated POST /mcp: %v", err)
+	}
+	_ = authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK {
+		t.Errorf("POST /mcp with UTA_MCP_TOKEN status = %d, want 200", authResp.StatusCode)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("runWebServerWithOptions error: %v", err)
+	}
+	banner := errOut.String()
+	if !strings.Contains(banner, "UTA_MCP_TOKEN") || !strings.Contains(banner, "UTA_WEB_TOKEN") || !strings.Contains(strings.ToLower(banner), "warning") {
+		t.Errorf("expected stderr warning when UTA_MCP_TOKEN set without UTA_WEB_TOKEN, got:\n%s", banner)
+	}
+}

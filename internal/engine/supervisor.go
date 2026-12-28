@@ -1093,6 +1093,7 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 		Env:             req.Env,
 		Timeout:         req.SubtaskTimeout,
 		PreApproveTools: req.PreApproveTools,
+		AllowedTools:    req.AllowedTools,
 		DeniedTools:     req.DeniedTools,
 		MaxRetries:      maxRetries,
 		MCPConfigPath:   req.MCPConfigPath,

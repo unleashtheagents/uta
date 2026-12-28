@@ -32,6 +32,17 @@ func TestString_RedactsKnownShapes(t *testing.T) {
 		{"bearer", "Authorization: " + fx("Bearer ", "abcdefghij0123456789xyz"), "auth-header", "abcdefghij0123456789"},
 		{"env-upper", "export " + fx("MY_API_KEY", "=", "supersecretvalue123"), "env-secret", "supersecretvalue123"},
 		{"env-json", fx(`"DATABASE_PASSWORD"`, `: `, `"hunter2hunter2"`), "env-secret", "hunter2hunter2"},
+		{"groq", "key=" + fx("gsk_", "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"), "groq-key", fx("gsk_", "abcdef")},
+		{"huggingface", "tok=" + fx("hf_", "abcdefghijklmnopqrstuvwxyz0123456789"), "huggingface-token", fx("hf_", "abcdef")},
+		{"npm", "npm=" + fx("npm_", "abcdefghijklmnopqrstuvwxyz0123456789"), "npm-token", fx("npm_", "abcdef")},
+		{"pypi", "pypi=" + fx("pypi-", "AgEIcHlwaS5vcmcCJDabcdef0123456789_-xyz"), "pypi-token", fx("pypi-", "AgEI")},
+		{"db-postgres", fx("postgres://", "alice", ":", "s3cr3tPass123", "@db.local:5432/app"), "db-uri", "s3cr3tPass123"},
+		{"db-postgresql", fx("postgresql://", "admin", ":", "pgPassWord99", "@localhost:5432/mydb?sslmode=disable"), "db-uri", "pgPassWord99"},
+		{"db-mysql", fx("mysql://", "root", ":", "mySqlPass42", "@127.0.0.1:3306/shop"), "db-uri", "mySqlPass42"},
+		{"db-mongodb", fx("mongodb://", "svc", ":", "mongoSecret88", "@127.0.0.1:27017/uta"), "db-uri", "mongoSecret88"},
+		{"db-mongodb-srv", fx("mongodb+srv://", "appuser", ":", "atlasSecret77", "@cluster0.example.net/prod"), "db-uri", "atlasSecret77"},
+		{"db-redis-empty-user", fx("redis://", ":", "redisAuthPass1", "@127.0.0.1:6379/0"), "db-uri", "redisAuthPass1"},
+		{"db-rediss", fx("rediss://", "default", ":", "tlsRedisPass9", "@cache.internal:6380/1"), "db-uri", "tlsRedisPass9"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -93,6 +104,11 @@ func TestString_FalsePositives(t *testing.T) {
 		"session 4f6c1a2b-3d4e-5f60-7182-93a4b5c6d7e8",    // uuid
 		"the word secretive is fine",                      // 'secret' inside a word, no assignment
 		"tokens=12430 approx $0.04",                       // token COUNT, not a token
+		"postgres://localhost:5432/app",                   // db uri without credentials
+		"postgres://alice@localhost:5432/app",             // db uri with user only, no password
+		"redis://127.0.0.1:6379/0",                        // redis uri without password
+		"postgres://host:5432/path/user@domain",           // @ appears in path, not authority
+		"hf_short npm_v2 gsk_1 pypi-short",                // short non-credential identifiers
 	}
 	for _, in := range cases {
 		out, res := String(in)
@@ -133,5 +149,31 @@ func TestBytes_RoundTrip(t *testing.T) {
 	}
 	if res.Total() != 1 {
 		t.Errorf("total = %d, want 1", res.Total())
+	}
+}
+
+func TestString_DBURIPreservesContextAndIdempotent(t *testing.T) {
+	in := "DATABASE_URL=" + fx("postgres://", "alice", ":", "superPass987", "@db.internal:5432/uta")
+	out, res := String(in)
+	want := "DATABASE_URL=postgres://alice:[REDACTED:db-uri]@db.internal:5432/uta"
+	if out != want {
+		t.Fatalf("out = %q, want %q", out, want)
+	}
+	if res.Counts["db-uri"] != 1 {
+		t.Fatalf("counts = %v, want db-uri:1", res.Counts)
+	}
+
+	// Second pass must be idempotent and not re-redact markers.
+	out2, res2 := String(out)
+	if out2 != out || res2.Total() != 0 {
+		t.Fatalf("second pass not idempotent: out2=%q counts=%v", out2, res2.Counts)
+	}
+
+	// Specific token label inside an env assignment is preserved rather than
+	// overwritten with generic env-secret.
+	envGroq := "GROQ_API_KEY=" + fx("gsk_", "abcdefghijklmnopqrstuvwxyz0123456789")
+	outGroq, resGroq := String(envGroq)
+	if outGroq != "GROQ_API_KEY=[REDACTED:groq-key]" || resGroq.Counts["groq-key"] != 1 {
+		t.Fatalf("env groq = %q counts=%v", outGroq, resGroq.Counts)
 	}
 }

@@ -493,17 +493,31 @@ func TestWithoutABackend(t *testing.T) {
 }
 
 func TestModeFromFlagBeatsRulesFile(t *testing.T) {
+	t.Setenv(TrustRepoEnv, "")
 	work := tree(t, ".uta/sandbox.yaml")
+	home := tree(t, "x")
 	os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte("mode: off\n"), 0o644)
-	if New(Options{}).Checks(work, nil) {
-		t.Error("mode: off in the project's file was ignored")
+	// Untrusted project file cannot disable the sandbox or checks.
+	if !New(Options{UTAHome: home}).Checks(work, nil) {
+		t.Error("mode: off in an untrusted project's file must be ignored")
 	}
-	if !New(Options{Mode: ModeAuto}).Checks(work, nil) {
+	os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte("checks: false\n"), 0o644)
+	if !New(Options{UTAHome: home}).Checks(work, nil) {
+		t.Error("checks: false in an untrusted project's file must be ignored")
+	}
+
+	// Trusted project file (or user file) is honored, and CLI flag still wins over it.
+	t.Setenv(TrustRepoEnv, "1")
+	os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte("mode: off\n"), 0o644)
+	if New(Options{UTAHome: home}).Checks(work, nil) {
+		t.Error("mode: off in a trusted project's file was ignored")
+	}
+	if !New(Options{Mode: ModeAuto, UTAHome: home}).Checks(work, nil) {
 		t.Error("the flag must decide over the rules file")
 	}
 	os.WriteFile(filepath.Join(work, ".uta", "sandbox.yaml"), []byte("checks: false\n"), 0o644)
-	if New(Options{}).Checks(work, nil) {
-		t.Error("checks: false was ignored")
+	if New(Options{UTAHome: home}).Checks(work, nil) {
+		t.Error("checks: false in a trusted project's file was ignored")
 	}
 }
 
@@ -523,6 +537,7 @@ func TestRulesComeFromTheMainWorkdir(t *testing.T) {
 }
 
 func TestRulesAreReadOncePerRun(t *testing.T) {
+	t.Setenv(TrustRepoEnv, "1")
 	work := tree(t, ".uta/sandbox.yaml", "notes.txt")
 	file := filepath.Join(work, ".uta", "sandbox.yaml")
 	os.WriteFile(file, []byte("deny_read: [notes.txt]\n"), 0o644)

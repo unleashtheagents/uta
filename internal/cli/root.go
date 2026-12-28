@@ -386,7 +386,7 @@ func NewRootCmd() *cobra.Command {
 	root.PersistentFlags().String("mode", "", "MissionProfile name (see 'uta mode list'). When set, the profile's env is merged in and its allowed_tools restricts --pre-approve.")
 
 	// Group commands so `uta --help` reads as a guided menu instead of a
-	// flat 28-entry list. addTo assigns the group id and registers.
+	// flat list of top-level commands. addTo assigns the group id and registers.
 	addTo := func(groupID string, cmds ...*cobra.Command) {
 		for _, c := range cmds {
 			c.GroupID = groupID
@@ -446,13 +446,13 @@ func NewRootCmd() *cobra.Command {
 		available := availableProviders(app.Registry.Names(), app.Registry.DetectAll(cmd.Context()))
 		if !shouldOpenShell(interactive, args) {
 			app.Close()
-			if len(args) == 0 && len(available) == 0 && strings.TrimSpace(os.Getenv("NEBIUS_API_KEY")) == "" {
+			if len(args) == 0 && len(available) == 0 && !hasConfiguredAPIProvider() {
 				fmt.Fprintln(cmd.OutOrStdout(), zeroProviderOnboardingText)
 				fmt.Fprintln(cmd.OutOrStdout())
 			}
 			return cmd.Help()
 		}
-		if len(available) == 0 && strings.TrimSpace(os.Getenv("NEBIUS_API_KEY")) == "" {
+		if len(available) == 0 && !hasConfiguredAPIProvider() {
 			fmt.Fprintln(cmd.OutOrStdout(), zeroProviderOnboardingText)
 			fmt.Fprintln(cmd.OutOrStdout())
 		}
@@ -461,7 +461,7 @@ func NewRootCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		if ran && strings.TrimSpace(os.Getenv("NEBIUS_API_KEY")) == "" && len(available) == 0 {
+		if ran && !hasConfiguredAPIProvider() && len(available) == 0 {
 			fmt.Fprintln(cmd.ErrOrStderr(), zeroProviderOnboardingText)
 			return nil
 		}
@@ -490,8 +490,37 @@ func unknownRootCommandError(cmd *cobra.Command, arg string) error {
 	if cmd.SuggestionsMinimumDistance <= 0 {
 		cmd.SuggestionsMinimumDistance = 2
 	}
+	var suggestions []string
+	seen := map[string]bool{}
+	addSuggestion := func(s string) {
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		suggestions = append(suggestions, s)
+	}
+
+	known := knownRootSubcommands(cmd)
+	low := strings.ToLower(strings.TrimSpace(arg))
+	if aliasTarget, ok := commonSubcommandAliases[low]; ok {
+		for _, k := range known {
+			if k == aliasTarget {
+				addSuggestion(aliasTarget)
+				break
+			}
+		}
+	}
+	if len(suggestions) == 0 {
+		if typoTarget, ok := SuggestSubcommandTypo(arg, known); ok {
+			addSuggestion(typoTarget)
+		}
+		for _, s := range cmd.SuggestionsFor(arg) {
+			addSuggestion(s)
+		}
+	}
+
 	var sb strings.Builder
-	if suggestions := cmd.SuggestionsFor(arg); len(suggestions) > 0 {
+	if len(suggestions) > 0 {
 		sb.WriteString("\n\nDid you mean this?\n")
 		for _, s := range suggestions {
 			_, _ = fmt.Fprintf(&sb, "\t%v\n", s)

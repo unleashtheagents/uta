@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,9 +14,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/cli/web"
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/improve"
@@ -162,7 +165,7 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	var errOut bytes.Buffer
 	port := pickFreePort(t)
 	go func() {
-		_ = runWebServer(ctx, app, port, &errOut)
+		_ = runWebServerWithOptions(ctx, app, port, &errOut, webServerOptions{})
 	}()
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
@@ -224,6 +227,9 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 	if got, _ := summary["ideas_total"].(float64); got != 1 {
 		t.Errorf("summary.ideas_total = %v, want 1", got)
+	}
+	if got, _ := summary["version"].(string); got == "" || got == "0.14.0" {
+		t.Errorf("summary.version = %q, must use version.Version (never hardcoded 0.14.0)", got)
 	}
 
 	// 3. Test API Sessions Endpoint (redaction + verified ledger badge)
@@ -432,9 +438,22 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 		t.Errorf("fork traversal status = %d, want 400", forkTravResp.StatusCode)
 	}
 
+	// Cross-port localhost Origin must be rejected (403).
+	forkCrossPort, _ := http.NewRequest(http.MethodPost, baseURL+"/api/sessions/fork",
+		strings.NewReader(`{"session_id":"12345678"}`))
+	forkCrossPort.Header.Set("Origin", fmt.Sprintf("http://127.0.0.1:%d", port+1))
+	forkCrossPortResp, err := http.DefaultClient.Do(forkCrossPort)
+	if err != nil {
+		t.Fatalf("POST /api/sessions/fork cross-port: %v", err)
+	}
+	_ = forkCrossPortResp.Body.Close()
+	if forkCrossPortResp.StatusCode != http.StatusForbidden {
+		t.Errorf("fork cross-port status = %d, want 403", forkCrossPortResp.StatusCode)
+	}
+
 	forkReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/sessions/fork",
 		strings.NewReader(`{"session_id":"12345678","subtask_id":"s1","goal":"forked deploy follow-up","execute":false}`))
-	forkReq.Header.Set("Origin", "http://127.0.0.1")
+	forkReq.Header.Set("Origin", baseURL)
 	forkResp, err := http.DefaultClient.Do(forkReq)
 	if err != nil {
 		t.Fatalf("POST /api/sessions/fork: %v", err)
@@ -691,7 +710,7 @@ func TestRunWebServer_SSEStreamAndLedgerTamperBadge(t *testing.T) {
 	var errOut bytes.Buffer
 	port := pickFreePort(t)
 	go func() {
-		_ = runWebServer(ctx, app, port, &errOut)
+		_ = runWebServerWithOptions(ctx, app, port, &errOut, webServerOptions{})
 	}()
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
@@ -1370,6 +1389,7 @@ func TestRunWebServer_ForkLiveExecution(t *testing.T) {
 // Feature 3: Co-hosted Streamable HTTP /mcp on --web
 
 func TestWebServer_CoHostedMCP(t *testing.T) {
+	t.Setenv("UTA_MCP_TOKEN", "")
 	app, _ := newTestWebApp(t)
 	var errOut bytes.Buffer
 
@@ -1469,4 +1489,369 @@ func TestWebServer_CoHostedMCP(t *testing.T) {
 	if okRec.Code != http.StatusOK || !strings.Contains(okRec.Body.String(), "uta_run") {
 		t.Fatalf("authenticated POST /mcp = %d: %s", okRec.Code, okRec.Body.String())
 	}
+
+	// 3. Fallback to UTA_MCP_TOKEN on co-hosted /mcp when UTA_WEB_TOKEN is unset.
+	t.Setenv("UTA_MCP_TOKEN", "fallback-mcp-tok")
+	fbHandler, _, _ := newWebServerHandler(context.Background(), app, &errOut, "")
+	fbUnauth := doWebReq(t, fbHandler, http.MethodPost, "/mcp",
+		`{"jsonrpc":"2.0","id":7,"method":"ping"}`, "")
+	if fbUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("co-hosted /mcp with UTA_MCP_TOKEN fallback without header = %d, want 401", fbUnauth.Code)
+	}
+	fbOKReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":8,"method":"ping"}`))
+	fbOKReq.Host = "127.0.0.1:8080"
+	fbOKReq.Header.Set("Content-Type", "application/json")
+	fbOKReq.Header.Set("Authorization", "Bearer fallback-mcp-tok")
+	fbOKRec := httptest.NewRecorder()
+	fbHandler.ServeHTTP(fbOKRec, fbOKReq)
+	if fbOKRec.Code != http.StatusOK {
+		t.Fatalf("co-hosted /mcp with UTA_MCP_TOKEN header = %d: %s", fbOKRec.Code, fbOKRec.Body.String())
+	}
+}
+
+func TestWebAssets_GzipETagCacheControlAnd304(t *testing.T) {
+	app, _ := newTestWebApp(t)
+	handler, _, _ := newWebServerHandler(context.Background(), app, &bytes.Buffer{}, "")
+
+	// 1. Compressible asset with Accept-Encoding: gzip -> gzipped + ETag + Cache-Control + 304.
+	for _, tc := range []struct {
+		urlPath string
+		fsPath  string
+		wantCT  string
+	}{
+		{"/", "index.html", "text/html"},
+		{"/js/app.js", "js/app.js", "application/javascript"},
+		{"/css/layout.css", "css/layout.css", "text/css"},
+		{"/assets/mark.svg", "assets/mark.svg", "image/svg+xml"},
+	} {
+		rawWant, err := web.Assets.ReadFile(tc.fsPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", tc.fsPath, err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+tc.urlPath, nil)
+		req.Host = "127.0.0.1:8080"
+		req.Header.Set("Accept-Encoding", "gzip, deflate")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", tc.urlPath, rec.Code)
+		}
+		if ce := rec.Header().Get("Content-Encoding"); ce != "gzip" {
+			t.Errorf("GET %s Content-Encoding = %q, want gzip", tc.urlPath, ce)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != webAssetCacheControl {
+			t.Errorf("GET %s Cache-Control = %q, want %q", tc.urlPath, cc, webAssetCacheControl)
+		}
+		if !strings.Contains(rec.Header().Get("Content-Type"), tc.wantCT) {
+			t.Errorf("GET %s Content-Type = %q, want %q", tc.urlPath, rec.Header().Get("Content-Type"), tc.wantCT)
+		}
+		etag := rec.Header().Get("ETag")
+		if etag == "" {
+			t.Fatalf("GET %s missing ETag", tc.urlPath)
+		}
+		gzr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("gzip.NewReader(%s): %v", tc.urlPath, err)
+		}
+		unzipped, err := io.ReadAll(gzr)
+		_ = gzr.Close()
+		if err != nil {
+			t.Fatalf("gunzip(%s): %v", tc.urlPath, err)
+		}
+		if !bytes.Equal(unzipped, rawWant) {
+			t.Errorf("GET %s decompressed body mismatch (got %d bytes, want %d)", tc.urlPath, len(unzipped), len(rawWant))
+		}
+
+		// Conditional If-None-Match -> 304 Not Modified with empty body.
+		condReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+tc.urlPath, nil)
+		condReq.Host = "127.0.0.1:8080"
+		condReq.Header.Set("Accept-Encoding", "gzip")
+		condReq.Header.Set("If-None-Match", etag)
+		condRec := httptest.NewRecorder()
+		handler.ServeHTTP(condRec, condReq)
+		if condRec.Code != http.StatusNotModified {
+			t.Errorf("GET %s If-None-Match = %d, want 304", tc.urlPath, condRec.Code)
+		}
+		if condRec.Body.Len() != 0 {
+			t.Errorf("304 response for %s should have empty body, got %d bytes", tc.urlPath, condRec.Body.Len())
+		}
+	}
+
+	// 2. Without Accept-Encoding: gzip -> raw bytes served uncompressed.
+	plainReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/js/app.js", nil)
+	plainReq.Host = "127.0.0.1:8080"
+	plainRec := httptest.NewRecorder()
+	handler.ServeHTTP(plainRec, plainReq)
+	if plainRec.Code != http.StatusOK || plainRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("plain GET /js/app.js = %d encoding=%q", plainRec.Code, plainRec.Header().Get("Content-Encoding"))
+	}
+
+	// 3. Pre-compressed woff2 font is NOT re-gzipped, but still sets ETag & Cache-Control & supports 304.
+	fontReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/fonts/geist-latin.woff2", nil)
+	fontReq.Host = "127.0.0.1:8080"
+	fontReq.Header.Set("Accept-Encoding", "gzip")
+	fontRec := httptest.NewRecorder()
+	handler.ServeHTTP(fontRec, fontReq)
+	if fontRec.Code != http.StatusOK {
+		t.Fatalf("GET woff2 = %d, want 200", fontRec.Code)
+	}
+	if ce := fontRec.Header().Get("Content-Encoding"); ce != "" {
+		t.Errorf("woff2 should not be gzipped, got Content-Encoding=%q", ce)
+	}
+	if fontRec.Header().Get("ETag") == "" || fontRec.Header().Get("Cache-Control") != webAssetCacheControl {
+		t.Errorf("woff2 missing ETag/Cache-Control: etag=%q cc=%q", fontRec.Header().Get("ETag"), fontRec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestWebSecurityGuards_SameOriginHostAndPort(t *testing.T) {
+	cases := []struct {
+		name   string
+		host   string
+		origin string
+		sec    string
+		want   bool
+	}{
+		{"no_origin_cli", "127.0.0.1:8080", "", "", true},
+		{"exact_match_ipv4", "127.0.0.1:8080", "http://127.0.0.1:8080", "same-origin", true},
+		{"exact_match_localhost", "localhost:8080", "http://localhost:8080", "", true},
+		{"exact_match_ipv6", "[::1]:8080", "http://[::1]:8080", "", true},
+		{"default_port_match", "127.0.0.1", "http://127.0.0.1", "", true},
+		{"cross_port_localhost", "localhost:8080", "http://localhost:9999", "", false},
+		{"cross_port_ipv4", "127.0.0.1:8080", "http://127.0.0.1:3000", "", false},
+		{"missing_origin_port_mismatch", "127.0.0.1:8080", "http://127.0.0.1", "", false},
+		{"cross_host_loopback", "127.0.0.1:8080", "http://localhost:8080", "", false},
+		{"evil_origin", "127.0.0.1:8080", "https://evil.example.com", "", false},
+		{"null_origin", "127.0.0.1:8080", "null", "", false},
+		{"cross_site_fetch_hdr", "127.0.0.1:8080", "http://127.0.0.1:8080", "cross-site", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/runs", nil)
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.sec != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.sec)
+			}
+			if got := isSameOriginLocalRequest(req); got != tc.want {
+				t.Errorf("isSameOriginLocalRequest(host=%q origin=%q sec=%q) = %v, want %v", tc.host, tc.origin, tc.sec, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWebJSONError_RedactsSecrets(t *testing.T) {
+	secret := webTestRedactionFixtureToken()
+	dbURI := strings.Join([]string{"postgres://", "bob", ":", "topSecretDB9", "@db.local:5432/uta"}, "")
+	rec := httptest.NewRecorder()
+	writeJSONError(rec, http.StatusInternalServerError, "upstream failed: "+secret+" dsn="+dbURI)
+
+	body := rec.Body.String()
+	if strings.Contains(body, secret) || strings.Contains(body, "api03-") {
+		t.Errorf("writeJSONError leaked secret token: %s", body)
+	}
+	if strings.Contains(body, "topSecretDB9") {
+		t.Errorf("writeJSONError leaked db password: %s", body)
+	}
+	if !strings.Contains(body, "[REDACTED:") {
+		t.Errorf("writeJSONError missing redaction marker: %s", body)
+	}
+}
+
+func TestWebLedgerCache_LRUCap(t *testing.T) {
+	app, _ := newTestWebApp(t)
+	st := app.Store
+	rec := trajectory.NewRecorder(st)
+
+	sids := make([]string, 5)
+	for i := 0; i < 5; i++ {
+		sid := fmt.Sprintf("dddddddd-0000-0000-0000-%012d", i)
+		sids[i] = sid
+		if err := st.CreateSession(store.Session{
+			ID:        sid,
+			Goal:      fmt.Sprintf("lru-%d", i),
+			Worker:    "claude",
+			Status:    "completed",
+			CreatedAt: time.Now(),
+		}); err != nil {
+			t.Fatalf("create session %d: %v", i, err)
+		}
+		rec.PersistSync(trajectory.Event{
+			SessionID: sid,
+			Seq:       1,
+			Ts:        time.Now(),
+			Kind:      trajectory.GoalReceived,
+			Payload:   json.RawMessage(`{}`),
+		})
+	}
+
+	cache := newWebLedgerCacheWithLimit(3)
+	// Populate sids[0], sids[1], sids[2].
+	for i := 0; i < 3; i++ {
+		if _, err := cache.verify(st, sids[i]); err != nil {
+			t.Fatalf("verify %d: %v", i, err)
+		}
+	}
+	// Touch sids[0] so sids[1] becomes LRU.
+	if _, err := cache.verify(st, sids[0]); err != nil {
+		t.Fatalf("re-verify 0: %v", err)
+	}
+	// Insert sids[3] and sids[4] -> evicts sids[1] and sids[2], keeping {sids[0], sids[3], sids[4]}.
+	for i := 3; i < 5; i++ {
+		if _, err := cache.verify(st, sids[i]); err != nil {
+			t.Fatalf("verify %d: %v", i, err)
+		}
+	}
+	if got := cache.size(); got != 3 {
+		t.Fatalf("cache size = %d, want 3", got)
+	}
+	hitsBefore := cache.hits.Load()
+	if _, err := cache.verify(st, sids[0]); err != nil {
+		t.Fatalf("verify sids[0] after evictions: %v", err)
+	}
+	if cache.hits.Load() != hitsBefore+1 {
+		t.Errorf("expected sids[0] to remain hot in LRU cache")
+	}
+	missesBefore := cache.misses.Load()
+	if _, err := cache.verify(st, sids[1]); err != nil {
+		t.Fatalf("verify evicted sids[1]: %v", err)
+	}
+	if cache.misses.Load() != missesBefore+1 {
+		t.Errorf("expected evicted sids[1] to miss LRU cache")
+	}
+}
+
+func TestWebConcurrencyCaps_RunsAndSSE(t *testing.T) {
+	// 1. Concurrent web runs semaphore cap rejects excess POST /api/runs with 429.
+	app, _ := newTestWebApp(t)
+	reg := provider.NewRegistry()
+	_ = reg.Register(&stubForkProvider{name: "stub"}, false)
+	app.Registry = reg
+
+	activeRuns := newWebActiveRunRegistryWithLimit(1)
+	if !activeRuns.acquireSlot() {
+		t.Fatal("expected initial slot acquisition to succeed")
+	}
+	handler, _, _ := newWebServerHandlerWithP2(context.Background(), app, &bytes.Buffer{}, "", activeRuns, nil)
+
+	capRec := doWebReq(t, handler, http.MethodPost, "/api/runs", `{"goal":"blocked by cap","worker":"stub"}`, "")
+	if capRec.Code != http.StatusTooManyRequests {
+		t.Errorf("over-capacity POST /api/runs = %d, want 429 (%s)", capRec.Code, capRec.Body.String())
+	}
+
+	// Fork execute=true shares the same concurrency semaphore cap.
+	const parentID = "eeeeeeee-1111-2222-3333-444444444444"
+	_ = app.Store.CreateSession(store.Session{
+		ID:        parentID,
+		Goal:      "cap fork parent",
+		Worker:    "stub",
+		Status:    "completed",
+		CreatedAt: time.Now(),
+	})
+	forkCapRec := doWebReq(t, handler, http.MethodPost, "/api/sessions/fork",
+		`{"session_id":"eeeeeeee","worker":"stub","execute":true}`, "")
+	if forkCapRec.Code != http.StatusTooManyRequests {
+		t.Errorf("over-capacity POST /api/sessions/fork execute=true = %d, want 429 (%s)", forkCapRec.Code, forkCapRec.Body.String())
+	}
+	activeRuns.releaseSlot()
+
+	// 2. Concurrent SSE client cap rejects excess subscribers with 429.
+	hub := newWebNotifyHubWithLimit(2)
+	c1, ok1 := hub.trySubscribe()
+	c2, ok2 := hub.trySubscribe()
+	if !ok1 || !ok2 {
+		t.Fatalf("expected first 2 SSE subscriptions to succeed")
+	}
+	if _, ok3 := hub.trySubscribe(); ok3 {
+		t.Fatalf("expected 3rd SSE subscription to be rejected at cap=2")
+	}
+	ws := &webServer{
+		app:         app,
+		errOut:      &bytes.Buffer{},
+		hub:         hub,
+		activeRuns:  activeRuns,
+		ledgerCache: newWebLedgerCache(),
+		opts:        webServerOpts{ctx: context.Background()},
+	}
+	sseReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/events/stream", nil)
+	sseReq.Host = "127.0.0.1:8080"
+	sseRec := httptest.NewRecorder()
+	ws.handleEventsStream(sseRec, sseReq)
+	if sseRec.Code != http.StatusTooManyRequests {
+		t.Errorf("over-capacity /api/events/stream = %d, want 429", sseRec.Code)
+	}
+	aguiReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/ag-ui/stream", nil)
+	aguiReq.Host = "127.0.0.1:8080"
+	aguiRec := httptest.NewRecorder()
+	handleWebAGUIStream(context.Background(), aguiRec, aguiReq, app, hub)
+	if aguiRec.Code != http.StatusTooManyRequests {
+		t.Errorf("over-capacity /api/ag-ui/stream = %d, want 429", aguiRec.Code)
+	}
+	hub.unsubscribe(c1)
+	hub.unsubscribe(c2)
+}
+
+func TestWebServer_SingletonMCPServerReusedConcurrently(t *testing.T) {
+	app, _ := newTestWebApp(t)
+	ws := &webServer{
+		app:         app,
+		errOut:      &bytes.Buffer{},
+		hub:         newWebNotifyHub(),
+		activeRuns:  newWebActiveRunRegistry(),
+		ledgerCache: newWebLedgerCache(),
+		opts:        webServerOpts{ctx: context.Background()},
+	}
+
+	ptrs := make([]*mcp.Server, 12)
+	var wg sync.WaitGroup
+	for i := range ptrs {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ptrs[i] = ws.mcpServer()
+		}()
+	}
+	wg.Wait()
+	for i := 1; i < len(ptrs); i++ {
+		if ptrs[i] == nil || ptrs[i] != ptrs[0] {
+			t.Fatalf("mcpServer() returned distinct instance at %d: %p != %p", i, ptrs[i], ptrs[0])
+		}
+	}
+
+	// Hit schema, invoke, card, and A2A RPC concurrently on the shared handler under -race.
+	handler, _, _ := newWebServerHandler(context.Background(), app, &bytes.Buffer{}, "")
+	var reqWG sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		reqWG.Add(4)
+		go func() {
+			defer reqWG.Done()
+			if r := doWebReq(t, handler, http.MethodGet, "/api/mcp/schema", "", ""); r.Code != http.StatusOK {
+				t.Errorf("concurrent /api/mcp/schema = %d", r.Code)
+			}
+		}()
+		go func() {
+			defer reqWG.Done()
+			if r := doWebReq(t, handler, http.MethodPost, "/api/mcp/invoke", `{"tool":"uta_providers_list"}`, ""); r.Code != http.StatusOK {
+				t.Errorf("concurrent /api/mcp/invoke = %d", r.Code)
+			}
+		}()
+		go func() {
+			defer reqWG.Done()
+			if r := doWebReq(t, handler, http.MethodGet, "/api/a2a/card", "", ""); r.Code != http.StatusOK {
+				t.Errorf("concurrent /api/a2a/card = %d", r.Code)
+			}
+		}()
+		go func() {
+			defer reqWG.Done()
+			if r := doWebReq(t, handler, http.MethodPost, "/api/a2a/rpc", `{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"skill":"uta_providers_list"}}`, ""); r.Code != http.StatusOK {
+				t.Errorf("concurrent /api/a2a/rpc = %d", r.Code)
+			}
+		}()
+	}
+	reqWG.Wait()
 }

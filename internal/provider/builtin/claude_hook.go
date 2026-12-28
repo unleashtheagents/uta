@@ -54,11 +54,15 @@ type claudeCommandHook struct {
 // 0700 POSIX shell PreToolUse hook script and a 0600 Claude settings JSON file
 // in a private temporary directory, returning the bundle (or nil when inactive).
 func prepareClaudePreToolHook(opts provider.RunOptions) (*claudeHookBundle, error) {
-	hookToggle := strings.TrimSpace(lookupClaudeEnv(opts.Env, "UTA_CLAUDE_PRETOOL_HOOK"))
-	if hookToggle == "0" || strings.EqualFold(hookToggle, "false") || strings.EqualFold(hookToggle, "off") {
+	// Only the operator's own process environment may disable the PreToolUse
+	// hook; ignore UTA_CLAUDE_PRETOOL_HOOK=0/false/off from untrusted opts.Env.
+	procToggle := strings.TrimSpace(os.Getenv("UTA_CLAUDE_PRETOOL_HOOK"))
+	if procToggle == "0" || strings.EqualFold(procToggle, "false") || strings.EqualFold(procToggle, "off") {
 		return nil, nil
 	}
-	forceEnable := hookToggle == "1" || strings.EqualFold(hookToggle, "true") || strings.EqualFold(hookToggle, "on")
+	hookToggle := strings.TrimSpace(lookupClaudeEnv(opts.Env, "UTA_CLAUDE_PRETOOL_HOOK"))
+	forceEnable := procToggle == "1" || strings.EqualFold(procToggle, "true") || strings.EqualFold(procToggle, "on") ||
+		hookToggle == "1" || strings.EqualFold(hookToggle, "true") || strings.EqualFold(hookToggle, "on")
 
 	denyRules := collectClaudePolicyDenyRules(opts)
 	if len(denyRules) == 0 && !forceEnable {
@@ -226,34 +230,57 @@ type compiledClaudeDenyRule struct {
 	argGlob       string
 }
 
+func parseClaudeDenyPattern(s string) (toolName, argGlob string, ok bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", "", false
+	}
+	openIdx := strings.IndexByte(s, '(')
+	if openIdx < 0 {
+		if strings.ContainsRune(s, ')') {
+			return "", "", false
+		}
+		return s, "", true
+	}
+	if openIdx == 0 || !strings.HasSuffix(s, ")") || strings.ContainsRune(s[:openIdx], ')') {
+		return "", "", false
+	}
+	depth := 0
+	for idx := openIdx; idx < len(s); idx++ {
+		switch s[idx] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return "", "", false
+			}
+			if depth == 0 && idx != len(s)-1 {
+				return "", "", false
+			}
+		}
+	}
+	if depth != 0 {
+		return "", "", false
+	}
+	toolName = strings.TrimSpace(s[:openIdx])
+	if toolName == "" {
+		return "", "", false
+	}
+	argGlob = strings.TrimSpace(s[openIdx+1 : len(s)-1])
+	return toolName, argGlob, true
+}
+
 func compileClaudeDenyRules(patterns []string) []compiledClaudeDenyRule {
 	var out []compiledClaudeDenyRule
 	for _, s := range patterns {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			continue
-		}
-		hasOpen := strings.Contains(s, "(")
-		hasClose := strings.Contains(s, ")")
-		if hasOpen != hasClose || strings.Count(s, "(") > 1 || strings.Count(s, ")") > 1 {
-			continue
-		}
-		toolName := s
-		argGlob := ""
-		if hasOpen {
-			i := strings.Index(s, "(")
-			j := strings.Index(s, ")")
-			if i == 0 || j != len(s)-1 || j < i {
-				continue
-			}
-			toolName = strings.TrimSpace(s[:i])
-			argGlob = strings.TrimSpace(s[i+1 : j])
-		}
-		if toolName == "" {
+		raw := strings.TrimSpace(s)
+		toolName, argGlob, ok := parseClaudeDenyPattern(raw)
+		if !ok {
 			continue
 		}
 		out = append(out, compiledClaudeDenyRule{
-			raw:           s,
+			raw:           raw,
 			canonicalTool: canonicalClaudeHookTool(toolName),
 			hasArgGlob:    argGlob != "",
 			argGlob:       argGlob,
@@ -421,15 +448,48 @@ function basename_of(p,    i, last) {
   return substr(p, last + 1)
 }
 
-function matches_arg(pat, v, is_path, wdir,    has_slash, clean, rel, base) {
+function clean_path(p,    is_abs, n, segs, i, seg, stack, sp, out) {
+  is_abs = (substr(p, 1, 1) == "/")
+  n = split(p, segs, "/")
+  sp = 0
+  for (i = 1; i <= n; i++) {
+    seg = segs[i]
+    if (seg == "" || seg == ".") {
+      continue
+    }
+    if (seg == "..") {
+      if (sp > 0 && stack[sp] != "..") {
+        sp--
+      } else if (!is_abs) {
+        stack[++sp] = ".."
+      }
+      continue
+    }
+    stack[++sp] = seg
+  }
+  out = ""
+  for (i = 1; i <= sp; i++) {
+    out = (i == 1) ? stack[i] : (out "/" stack[i])
+  }
+  if (is_abs) {
+    return "/" out
+  }
+  if (out == "") return "."
+  return out
+}
+
+function matches_arg(pat, v, is_path, wdir,    has_slash, clean, cwdir, prefix, rel, base) {
   if (glob_match(pat, v)) return 1
   if (is_path) {
-    clean = v
-    if (substr(clean, 1, 2) == "./") clean = substr(clean, 3)
+    clean = clean_path(v)
     if (clean != v && glob_match(pat, clean)) return 1
-    if (wdir != "" && substr(v, 1, length(wdir) + 1) == wdir "/") {
-      rel = substr(v, length(wdir) + 2)
-      if (glob_match(pat, rel)) return 1
+    if (wdir != "") {
+      cwdir = clean_path(wdir)
+      prefix = (cwdir == "/") ? "/" : (cwdir "/")
+      if (substr(clean, 1, length(prefix)) == prefix) {
+        rel = substr(clean, length(prefix) + 1)
+        if (glob_match(pat, rel)) return 1
+      }
     }
     has_slash = (index(pat, "/") > 0)
     if (!has_slash) {
@@ -529,6 +589,7 @@ END {
       }
       depth++
       is_obj[depth] = 0
+      cur_key[depth] = ""
       pos++
       continue
     }
@@ -685,7 +746,11 @@ END {
     exit 3
   }
   if (n_rules == 0) exit 0
-  if (tool_name == "") exit 0
+  if (tool_name == "") {
+    printf("blocked by uta PreToolUse policy: missing tool_name in payload")
+    exit 2
+  }
+  raw_tool_lower = tolower(tool_name)
   ctool = canon_tool(tool_name)
   wdir = (payload_cwd != "") ? payload_cwd : DEFAULT_WORKDIR
   while (length(wdir) > 1 && substr(wdir, length(wdir), 1) == "/") {
@@ -694,7 +759,7 @@ END {
   is_fs_tool = (substr(ctool, 1, 3) == "fs.") ? 1 : 0
 
   for (r = 1; r <= n_rules; r++) {
-    if (rule_tool[r] != ctool) continue
+    if (!glob_match(rule_tool[r], ctool) && !glob_match(rule_tool[r], raw_tool_lower)) continue
     if (rule_has_arg[r] == "0") {
       printf("blocked by uta PreToolUse policy: %%s (tool=%%s)", rule_raw[r], tool_name)
       exit 2

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 )
@@ -120,6 +121,73 @@ func reapStaleHolds(dir string) {
 		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
 			_ = os.Remove(filepath.Join(dir, e.Name()))
 		}
+	}
+}
+
+var (
+	fileHoldMu sync.Mutex
+	fileHolds  = map[string]int{}
+)
+
+// holdFile makes sure file exists while a command runs so bubblewrap can
+// bind-mount it read-only (e.g., .git/config.worktree). A real existing file
+// is left untouched; a missing file gets an empty read-only placeholder that
+// is removed once the last command holding it finishes.
+func holdFile(file string) (release func(), err error) {
+	file = filepath.Clean(file)
+	fileHoldMu.Lock()
+	defer fileHoldMu.Unlock()
+
+	if fileHolds[file] > 0 {
+		if info, statErr := os.Lstat(file); statErr == nil && info.Mode().IsRegular() {
+			fileHolds[file]++
+			return releaseFileHold(file), nil
+		}
+		delete(fileHolds, file)
+	}
+	info, err := os.Lstat(file)
+	switch {
+	case err == nil && info.Mode()&os.ModeSymlink != 0:
+		return nil, fmt.Errorf("%s is a symbolic link; the sandbox cannot keep a command from replacing it", file)
+	case err == nil && info.IsDir():
+		return nil, fmt.Errorf("%s is a directory", file)
+	case err == nil:
+		return func() {}, nil // a real file: already there, stays untouched
+	case errors.Is(err, os.ErrNotExist):
+		f, openErr := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444)
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrExist) {
+				if st, stErr := os.Lstat(file); stErr == nil && st.Mode().IsRegular() {
+					return func() {}, nil
+				}
+			}
+			return nil, openErr
+		}
+		if closeErr := f.Close(); closeErr != nil {
+			_ = os.Remove(file)
+			return nil, closeErr
+		}
+		fileHolds[file] = 1
+		return releaseFileHold(file), nil
+	default:
+		return nil, err
+	}
+}
+
+func releaseFileHold(file string) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			fileHoldMu.Lock()
+			defer fileHoldMu.Unlock()
+			fileHolds[file]--
+			if fileHolds[file] <= 0 {
+				delete(fileHolds, file)
+				if info, err := os.Lstat(file); err == nil && info.Mode().IsRegular() && info.Size() == 0 {
+					_ = os.Remove(file)
+				}
+			}
+		})
 	}
 }
 

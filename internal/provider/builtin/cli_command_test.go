@@ -49,6 +49,7 @@ func TestCLICommandAsBefore(t *testing.T) {
 // With a section for the provider, its CLI is confined, and the record of
 // the run says by what.
 func TestCLICommandIsConfinedByItsSection(t *testing.T) {
+	t.Setenv("UTA_TRUST_REPO", "1")
 	work := realDir(t)
 	put(t, work, ".uta/sandbox.yaml", "providers:\n  mycli:\n    env: {keep: [MYCLI_API_KEY]}\n")
 	t.Setenv("MYCLI_API_KEY", "k")

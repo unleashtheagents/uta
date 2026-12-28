@@ -77,7 +77,7 @@ func buildCodexArgs(opts provider.RunOptions, resumeID string) []string {
 	} else {
 		args = []string{"exec", "--json"}
 	}
-	if len(opts.PreApproveTools) > 0 {
+	if codexGrantsFullAuto(opts) {
 		args = append(args, "--full-auto")
 	}
 	if opts.Workdir != "" && resumeID == "" {
@@ -86,6 +86,53 @@ func buildCodexArgs(opts provider.RunOptions, resumeID string) []string {
 	args = append(args, opts.ExtraArgs...)
 	args = append(args, "-") // read prompt from stdin to avoid argv E2BIG
 	return args
+}
+
+// codexGrantsFullAuto reports whether opts explicitly grants full shell +
+// file-write autonomy (or wildcard "*") without a narrower profile allow-list,
+// preventing read-only grants such as PreApproveTools: ["Read"] from
+// over-escalating Codex CLI to --full-auto.
+func codexGrantsFullAuto(opts provider.RunOptions) bool {
+	if !grantsFullAutonomy(opts.PreApproveTools) {
+		return false
+	}
+	if len(opts.AllowedTools) > 0 && !grantsFullAutonomy(opts.AllowedTools) {
+		return false
+	}
+	return true
+}
+
+func grantsFullAutonomy(tools []string) bool {
+	var hasShell, hasWrite bool
+	for _, raw := range tools {
+		t := strings.ToLower(strings.TrimSpace(raw))
+		if t == "" {
+			continue
+		}
+		if t == "*" || t == "all" {
+			return true
+		}
+		if idx := strings.IndexByte(t, '('); idx >= 0 {
+			if !strings.HasSuffix(t, ")") {
+				continue
+			}
+			arg := strings.TrimSpace(t[idx+1 : len(t)-1])
+			if arg != "*" && arg != "" {
+				continue
+			}
+			t = strings.TrimSpace(t[:idx])
+		}
+		switch t {
+		case "bash", "run_command", "shell":
+			hasShell = true
+		case "write", "write_file", "edit", "edit_file":
+			hasWrite = true
+		}
+		if hasShell && hasWrite {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Codex) RunHeadless(ctx context.Context, prompt string, opts provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
