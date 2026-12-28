@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +62,7 @@ func TestUndo_PreservesExecutablePermissionsAndWarnsOnNewerNoOpSession(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Mode().Perm()&0o111 == 0 {
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0o111 == 0 {
 		t.Errorf("undo stripped executable bit: mode=%o", st.Mode().Perm())
 	}
 }

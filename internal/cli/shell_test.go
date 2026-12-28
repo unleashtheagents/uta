@@ -21,19 +21,19 @@ type fakeShellBackend struct {
 	workerErr error       // returned from SetWorker
 	modelErr  error       // returned from SetModel
 
-	worker   string
-	session  string
-	mode     string
-	model    string
-	tools    []string
-	workdir  string
-	newCalls int
-	missions []string        // RunMissionFile calls as "run:path" / "check:path"
-	agents   map[string]bool // HasAgent answers; nil means every name is an agent
+	worker     string
+	session    string
+	mode       string
+	model      string
+	tools      []string
+	workdir    string
+	newCalls   int
+	missions   []string        // RunMissionFile calls as "run:path" / "check:path"
+	agents     map[string]bool // HasAgent answers; nil means every name is an agent
 	direct     bool
 	planStudio bool
 	fanouts    []string
-	images   []string // Vision calls as "path|prompt"
+	images     []string // Vision calls as "path|prompt"
 }
 
 func (f *fakeShellBackend) Direct() bool          { return f.direct }

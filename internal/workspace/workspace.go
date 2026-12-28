@@ -523,6 +523,7 @@ func (m *Manager) run(ctx context.Context, dir string, env []string, stdin io.Re
 		"-c", "core.hooksPath=" + m.noHooks,
 		"-c", "advice.detachedHead=false",
 		"-c", "gc.auto=0",
+		"-c", "core.autocrlf=false",
 	}
 	full = append(full, args...)
 	cmd := exec.CommandContext(ctx, m.git, full...)

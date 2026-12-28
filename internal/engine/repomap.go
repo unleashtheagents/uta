@@ -14,11 +14,11 @@ import (
 // packages, files, rules, and verification commands without burning tokens on
 // blind guesswork.
 type RepoMap struct {
-	Root          string
-	Tree          []string
-	VerifyCmd     string
-	Languages     []string
-	RulesSnippet  string
+	Root         string
+	Tree         []string
+	VerifyCmd    string
+	Languages    []string
+	RulesSnippet string
 }
 
 var ignoredRepoDirs = map[string]bool{

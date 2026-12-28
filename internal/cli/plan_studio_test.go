@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -122,15 +123,19 @@ func TestPlanStudio_EditorRoundTripPreservesMarkdownHeadings(t *testing.T) {
 		t.Fatalf("write fake editor: %v", err)
 	}
 
-	t.Setenv("VISUAL", scriptPath)
+	editorCmd := scriptPath
+	if runtime.GOOS == "windows" {
+		editorCmd = "sh " + filepath.ToSlash(scriptPath)
+	}
+	t.Setenv("VISUAL", editorCmd)
 	t.Setenv("EDITOR", "unused-editor")
-	if got := resolveStudioEditor(); got != scriptPath {
-		t.Fatalf("resolveStudioEditor() = %q, want VISUAL %q", got, scriptPath)
+	if got := resolveStudioEditor(); got != editorCmd {
+		t.Fatalf("resolveStudioEditor() = %q, want VISUAL %q", got, editorCmd)
 	}
 
 	orig := engine.SubtaskSpec{ID: "s1", Title: "Audit auth", Prompt: "Old prompt"}
 	var errw bytes.Buffer
-	updated, err := editSubtaskWithEditor(context.Background(), scriptPath, strings.NewReader(""), &errw, orig)
+	updated, err := editSubtaskWithEditor(context.Background(), editorCmd, strings.NewReader(""), &errw, orig)
 	if err != nil {
 		t.Fatalf("editSubtaskWithEditor: %v", err)
 	}

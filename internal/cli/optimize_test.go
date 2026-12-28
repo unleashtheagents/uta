@@ -107,11 +107,14 @@ func installFakeCLIProvider(t *testing.T, utaHome, name, scriptBody string) {
 	if err := os.MkdirAll(provsDir, 0o755); err != nil {
 		t.Fatalf("mkdir providers: %v", err)
 	}
+	scriptArg := strings.ReplaceAll(filepath.ToSlash(binPath), "'", "''")
 	desc := "name: " + name + "\n" +
 		"kind: cli\n" +
-		"binary: " + binPath + "\n" +
+		"binary: sh\n" +
+		"detect:\n" +
+		"  args: ['" + scriptArg + "', '--version']\n" +
 		"invocation:\n" +
-		"  argv: [\"--prompt\", \"{{prompt}}\"]\n" +
+		"  argv: ['" + scriptArg + "', '--prompt', '{{prompt}}']\n" +
 		"output:\n" +
 		"  format: text\n"
 	if err := os.WriteFile(filepath.Join(provsDir, name+".yaml"), []byte(desc), 0o644); err != nil {
