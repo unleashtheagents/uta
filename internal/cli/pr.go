@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -12,26 +13,142 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine"
+	"github.com/unleashtheagents/uta/internal/ghpr"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
+type prRunSetup struct {
+	cmd       *cobra.Command
+	app       *App
+	bus       *trajectory.Bus
+	recorder  *trajectory.Recorder
+	cancel    context.CancelFunc
+	wallClock time.Duration
+	stdin     io.Reader
+	errw      io.Writer
+}
+
+// configurePRRunRequest wires MissionProfile, MCP bridge, ToolGate, HITL, and
+// Sentinel onto req in strict security order:
+//  1. resolveActiveMode + engine.ApplyProfile (strips disallowed/denied tools
+//     from req.PreApproveTools and merges profile env/budgets/HITL triggers),
+//  2. engine.ApplyMCPBridge (appends probed MCP tool patterns and writes any
+//     temporary MCP config file),
+//  3. newToolGate using the post-profile req.PreApproveTools (never raw CLI
+//     preApprove, so mode-denied tools cannot remain pre-approved),
+//  4. hitl.Gate and sentinel.NewSentinel.
+//
+// Callers must invoke the returned cleanup function after any follow-up local
+// --verify repair loop finishes so temporary MCP config files are removed.
+func configurePRRunRequest(
+	ctx context.Context,
+	setup prRunSetup,
+	req *engine.RunRequest,
+) (*profile.MissionProfile, func(), error) {
+	errw := setup.errw
+	stdin := setup.stdin
+	if setup.cmd != nil {
+		if errw == nil {
+			errw = setup.cmd.ErrOrStderr()
+		}
+		if stdin == nil {
+			stdin = setup.cmd.InOrStdin()
+		}
+	}
+	if errw == nil {
+		errw = io.Discard
+	}
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+
+	var mode *profile.MissionProfile
+	if setup.cmd != nil && setup.app != nil {
+		var merr error
+		mode, merr = resolveActiveMode(setup.cmd, setup.app)
+		if merr != nil {
+			return nil, nil, merr
+		}
+	}
+
+	// Apply profile BEFORE building ToolGate so DeniedTools/AllowedTools strip
+	// disallowed entries from req.PreApproveTools first.
+	engine.ApplyProfile(req, mode)
+
+	cleanup := func() {}
+	if mode != nil && len(mode.MCPServers) > 0 {
+		probes := engine.ApplyMCPBridge(ctx, req, mode)
+		for _, p := range probes {
+			if diag := engine.FormatMCPProbeError(p); diag != "" {
+				fmt.Fprintln(errw, "warn:", diag)
+			}
+		}
+		if req.MCPConfigPath != "" {
+			mcpPath := req.MCPConfigPath
+			cleanup = func() { _ = os.Remove(mcpPath) }
+		}
+	}
+
+	if req.ToolGate == nil && setup.app != nil {
+		tg, terr := newToolGate(setup.app, req.Workdir, req.PreApproveTools, stdin, errw)
+		if terr != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("permissions: %w", terr)
+		}
+		req.ToolGate = tg
+	}
+
+	if req.HITL == nil && setup.app != nil {
+		req.HITL = &hitl.Gate{
+			StateDir: setup.app.StateDir,
+			Stdin:    stdin,
+			Stderr:   errw,
+		}
+	}
+
+	if setup.bus != nil {
+		sent := sentinel.NewSentinel(sentinel.Config{
+			BudgetWallClock: setup.wallClock,
+			PublishOnBus:    setup.bus,
+			Recorder:        setup.recorder,
+			Cancel:          setup.cancel,
+		})
+		go sent.Watch(ctx, setup.bus)
+	}
+
+	return mode, cleanup, nil
+}
+
 func newPRCmd() *cobra.Command {
+	return newPRCmdWithRunner(nil)
+}
+
+func newPRCmdWithRunner(ghRun ghpr.Runner) *cobra.Command {
 	var (
 		goal           string
+		workflowFile   string
+		stackMode      bool
 		workerName     string
 		branchName     string
+		baseBranch     string
 		prTitle        string
 		verifyCmd      string
 		verifyRetries  int
 		guardFlags     verifyGuardFlags
 		draft          bool
 		dryRun         bool
+		watchCI        bool
+		watchReviews   bool
+		replyReviews   bool
 		preApprove     []string
 		workdir        string
 		subtaskTimeout time.Duration
@@ -53,12 +170,88 @@ Examples:
   # Custom branch and draft PR
   uta pr -g "refactor error handling" --branch feat/errors --draft --verify 'go test ./...'
 
+  # Stacked PRs from a DAG workflow (one chained branch + PR per wave)
+  uta pr --stack -f dag.yaml --verify 'go test ./...'
+
   # Dry run: run the mission and branch, but print the proposed PR instead of calling gh
   uta pr -g "add unit tests for internal/paths" --dry-run
 
-  # Afterwards: wait for CI and repair while a check fails
-  uta pr watch --verify 'go test ./...'`,
+  # Afterwards: wait for CI or resolve review threads
+  uta pr watch --verify 'go test ./...'
+  uta pr sync --isolate --verify 'go test ./...' --reply`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if stackMode {
+				if strings.TrimSpace(workflowFile) == "" {
+					return errors.New("--stack requires a workflow file (-f <dag.yaml>)")
+				}
+				if strings.TrimSpace(goal) == "" && len(args) > 0 {
+					goal = strings.Join(args, " ")
+				}
+				return runPRStack(cmd, &prStackCreateOpts{
+					goal:           goal,
+					workflowFile:   workflowFile,
+					workerName:     workerName,
+					branchName:     branchName,
+					baseBranch:     baseBranch,
+					prTitle:        prTitle,
+					verifyCmd:      verifyCmd,
+					verifyRetries:  verifyRetries,
+					draft:          draft,
+					dryRun:         dryRun,
+					preApprove:     preApprove,
+					workdir:        workdir,
+					subtaskTimeout: subtaskTimeout,
+					runTimeout:     runTimeout,
+					guardFlags:     guardFlags,
+					isoFlags:       isoFlags,
+					ghRun:          ghRun,
+				})
+			}
+
+			var preSet []engine.SubtaskSpec
+			var wfIsolation *config.WorkflowIsolation
+			if strings.TrimSpace(workflowFile) != "" {
+				wf, err := config.LoadWorkflow(workflowFile)
+				if err != nil {
+					return err
+				}
+				wfIsolation = &wf.Defaults.Isolation
+				if strings.TrimSpace(goal) == "" {
+					goal = wf.Goal
+				}
+				if workerName == "" {
+					workerName = wf.Defaults.Worker
+				}
+				for i, st := range wf.Subtasks {
+					id := st.ID
+					if id == "" {
+						id = fmt.Sprintf("s%d", i+1)
+					}
+					title := st.Title
+					if title == "" {
+						title = id
+					}
+					spec := engine.SubtaskSpec{
+						ID:        id,
+						Title:     title,
+						Prompt:    st.Prompt,
+						Worker:    st.Worker,
+						Needs:     st.Needs,
+						Timeout:   st.Timeout,
+						Isolation: st.Isolation,
+					}
+					if st.Gate != nil {
+						spec.Gate = &engine.Gate{
+							Cmd:           st.Gate.Cmd,
+							Timeout:       st.Gate.Timeout,
+							RetryProducer: st.Gate.RetryProducer,
+							MaxRetries:    st.Gate.MaxRetries,
+						}
+					}
+					preSet = append(preSet, spec)
+				}
+			}
+
 			if strings.TrimSpace(goal) == "" && len(args) > 0 {
 				goal = strings.Join(args, " ")
 			}
@@ -132,11 +325,12 @@ Examples:
 
 			recorder := trajectory.NewRecorder(app.Store)
 			deps := engine.Deps{
-				Store:    app.Store,
-				Blobs:    app.Blobs,
-				Recorder: recorder,
-				Bus:      bus,
-				Registry: app.Registry, Usage: app.Usage,
+				Store:      app.Store,
+				Blobs:      app.Blobs,
+				Recorder:   recorder,
+				Bus:        bus,
+				Registry:   app.Registry,
+				Usage:      app.Usage,
 				Memory:     memory.NewFromEnv(app.Store.DB),
 				Whiteboard: whiteboard.New(app.Store.DB),
 			}
@@ -144,57 +338,42 @@ Examples:
 
 			subtaskEnv := app.ProjectSubtaskEnv()
 
-			toolGate, err := newToolGate(app, workdir, preApprove, cmd.InOrStdin(), cmd.ErrOrStderr())
-			if err != nil {
-				return fmt.Errorf("permissions: %w", err)
-			}
 			req := engine.RunRequest{
 				Goal:            goal,
 				WorkerName:      workerName,
 				SubtaskTimeout:  subtaskTimeout,
 				RunTimeout:      runTimeout,
-				PreApproveTools: preApprove,
+				PreApproveTools: append([]string(nil), preApprove...),
 				Workdir:         workdir,
+				WorkflowPath:    workflowFile,
+				PreSetSubtasks:  preSet,
 				Env:             subtaskEnv,
-				Isolation:       isoFlags.resolve(cmd, app, nil),
-				ToolGate:        toolGate,
-				HITL: &hitl.Gate{
-					StateDir: app.StateDir,
-					Stdin:    cmd.InOrStdin(),
-					Stderr:   cmd.ErrOrStderr(),
-				},
+				Isolation:       isoFlags.resolve(cmd, app, wfIsolation),
 			}
 
-			mode, merr := resolveActiveMode(cmd, app)
-			if merr != nil {
-				return merr
+			mode, cleanup, perr := configurePRRunRequest(ctx, prRunSetup{
+				cmd:       cmd,
+				app:       app,
+				bus:       bus,
+				recorder:  recorder,
+				cancel:    cancel,
+				wallClock: runTimeout,
+				stdin:     cmd.InOrStdin(),
+				errw:      cmd.ErrOrStderr(),
+			}, &req)
+			if perr != nil {
+				bus.Shutdown()
+				<-renderDone
+				return perr
 			}
-			engine.ApplyProfile(&req, mode)
-
-			if mode != nil && len(mode.MCPServers) > 0 {
-				probes := engine.ApplyMCPBridge(ctx, &req, mode)
-				for _, p := range probes {
-					if diag := engine.FormatMCPProbeError(p); diag != "" {
-						fmt.Fprintln(cmd.ErrOrStderr(), "warn:", diag)
-					}
-				}
-				if req.MCPConfigPath != "" {
-					defer os.Remove(req.MCPConfigPath)
-				}
-			}
-
-			sent := sentinel.NewSentinel(sentinel.Config{
-				BudgetWallClock: runTimeout,
-				PublishOnBus:    bus,
-				Recorder:        recorder,
-				Cancel:          cancel,
-			})
-			go sent.Watch(ctx, bus)
+			defer cleanup()
 
 			// Workflow gates get the same protection as --verify: a retry
 			// that weakens the checks is undone and does not pass the gate.
 			gateRules, gerr := guardFlags.rules(app, workdir)
 			if gerr != nil {
+				bus.Shutdown()
+				<-renderDone
 				return gerr
 			}
 			req.GateGuard = gateRules
@@ -202,6 +381,9 @@ Examples:
 			result, runErr := sup.Run(ctx, req)
 			if result.SessionID != "" {
 				_ = state.TouchActiveSession(app.StateDir, result.SessionID)
+			}
+			if result.SessionID != "" && mode != nil && mode.RetrospectiveEvery > 0 && app.InProject() {
+				maybeWriteRetrospective(ctx, cmd, app, recorder, bus, mode, req, result)
 			}
 
 			bus.Shutdown()
@@ -235,7 +417,7 @@ Examples:
 					deniedTools:   req.DeniedTools,
 					mcpConfigPath: req.MCPConfigPath,
 					modeName:      req.ModeName,
-					toolGate:      toolGate,
+					toolGate:      req.ToolGate,
 				})
 				if !ok {
 					return exitWith(6)
@@ -272,16 +454,50 @@ Examples:
 
 			fmt.Fprintln(cmd.ErrOrStderr(), "[uta pr] creating Pull Request via gh...")
 			ghArgs := []string{"pr", "create", "--title", prTitle, "--body", prBody, "--head", branchName}
+			if strings.TrimSpace(baseBranch) != "" {
+				ghArgs = append(ghArgs, "--base", strings.TrimSpace(baseBranch))
+			}
 			if draft {
 				ghArgs = append(ghArgs, "--draft")
 			}
 
-			ghCmd := exec.CommandContext(ctx, "gh", ghArgs...)
-			ghCmd.Dir = workdir
-			ghCmd.Stdout = cmd.OutOrStdout()
-			ghCmd.Stderr = cmd.ErrOrStderr()
-			if err := ghCmd.Run(); err != nil {
-				return fmt.Errorf("gh pr create failed: %w (is GitHub CLI installed and authenticated?)", err)
+			if ghRun != nil {
+				ghOut, gerr := ghRun(ctx, workdir, ghArgs...)
+				if gerr != nil {
+					return fmt.Errorf("gh pr create failed: %w", gerr)
+				}
+				if len(ghOut) > 0 {
+					_, _ = cmd.OutOrStdout().Write(ghOut)
+				}
+			} else {
+				ghCmd := exec.CommandContext(ctx, "gh", ghArgs...)
+				ghCmd.Dir = workdir
+				ghCmd.Stdout = cmd.OutOrStdout()
+				ghCmd.Stderr = cmd.ErrOrStderr()
+				if err := ghCmd.Run(); err != nil {
+					return fmt.Errorf("gh pr create failed: %w (is GitHub CLI installed and authenticated?)", err)
+				}
+			}
+
+			if watchCI {
+				watchCmd := newPRWatchCmdWithRunner(ghRun)
+				watchCmd.SetOut(cmd.OutOrStdout())
+				watchCmd.SetErr(cmd.ErrOrStderr())
+				watchCmd.SetIn(cmd.InOrStdin())
+				watchArgs := buildPRWatchArgs(cmd, workdir, workerName, verifyCmd, verifyRetries, guardFlags.off, req.PreApproveTools, runTimeout, subtaskTimeout)
+				if mode != nil && strings.TrimSpace(mode.Name) != "" {
+					watchArgs = append(watchArgs, "--mode", mode.Name)
+				} else if m, _ := cmd.Flags().GetString("mode"); strings.TrimSpace(m) != "" {
+					watchArgs = append(watchArgs, "--mode", strings.TrimSpace(m))
+				}
+				if watchReviews {
+					watchArgs = append(watchArgs, "--reviews")
+				}
+				if replyReviews {
+					watchArgs = append(watchArgs, "--reply-reviews")
+				}
+				watchCmd.SetArgs(watchArgs)
+				return watchCmd.ExecuteContext(ctx)
 			}
 
 			return nil
@@ -289,22 +505,57 @@ Examples:
 	}
 
 	cmd.Flags().StringVarP(&goal, "goal", "g", "", "the goal for the PR mission")
+	cmd.Flags().StringVarP(&workflowFile, "file", "f", "", "workflow YAML file (required with --stack, optional for single PR)")
+	cmd.Flags().BoolVar(&stackMode, "stack", false, "materialize each topological wave of -f <dag.yaml> as a chained branch and stacked PR")
 	cmd.Flags().StringVar(&workerName, "worker", "", "worker provider (claude|gemini|...)")
 	cmd.Flags().StringVar(&branchName, "branch", "", "git feature branch name (defaults to uta/<slug>)")
+	cmd.Flags().StringVar(&baseBranch, "base", "", "base branch for the Pull Request or first stack wave")
 	cmd.Flags().StringVar(&prTitle, "title", "", "Pull Request title (defaults to 'uta: <goal>')")
 	cmd.Flags().StringVar(&verifyCmd, "verify", "", "verification test/build command run before PR creation")
 	cmd.Flags().IntVar(&verifyRetries, "verify-retries", 2, "max repair attempts when --verify keeps failing")
 	guardFlags.register(cmd)
 	cmd.Flags().BoolVar(&draft, "draft", false, "create Pull Request as draft")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "run mission and commit, but print proposed PR instead of calling gh")
+	cmd.Flags().BoolVar(&watchCI, "watch-ci", false, "after creating the Pull Request, watch CI checks and repair failures")
+	cmd.Flags().BoolVar(&watchReviews, "reviews", false, "with --watch-ci, also intake unresolved PR review threads into repair turns")
+	cmd.Flags().BoolVar(&replyReviews, "reply-reviews", false, "with --watch-ci --reviews, post replies to addressed review threads")
 	cmd.Flags().StringSliceVar(&preApprove, "pre-approve", nil, "tools allowed without prompting")
 	cmd.Flags().StringVar(&workdir, "workdir", "", "working directory (defaults to project root)")
 	cmd.Flags().DurationVar(&subtaskTimeout, "subtask-timeout", 10*time.Minute, "per-subtask timeout")
 	cmd.Flags().DurationVar(&runTimeout, "timeout", 30*time.Minute, "overall run timeout")
 	isoFlags.register(cmd)
-	cmd.AddCommand(newPRWatchCmd())
+	cmd.AddCommand(newPRWatchCmdWithRunner(ghRun), newPRSyncCmdWithRunner(ghRun), newPRStackCmdWithRunner(ghRun))
 
 	return cmd
+}
+
+func buildPRWatchArgs(
+	cmd *cobra.Command,
+	workdir, workerName, verifyCmd string,
+	verifyRetries int,
+	guardOff bool,
+	preApprove []string,
+	runTimeout, subtaskTimeout time.Duration,
+) []string {
+	watchArgs := []string{"--workdir", workdir, "--worker", workerName}
+	if strings.TrimSpace(verifyCmd) != "" {
+		watchArgs = append(watchArgs, "--verify", verifyCmd, "--verify-retries", fmt.Sprint(verifyRetries))
+	}
+	if guardOff {
+		watchArgs = append(watchArgs, "--no-verify-guard")
+	}
+	for _, tool := range preApprove {
+		if strings.TrimSpace(tool) != "" {
+			watchArgs = append(watchArgs, "--pre-approve", tool)
+		}
+	}
+	if cmd != nil && cmd.Flags().Changed("timeout") && runTimeout > 0 {
+		watchArgs = append(watchArgs, "--timeout", runTimeout.String())
+	}
+	if cmd != nil && cmd.Flags().Changed("subtask-timeout") && subtaskTimeout > 0 {
+		watchArgs = append(watchArgs, "--subtask-timeout", subtaskTimeout.String())
+	}
+	return watchArgs
 }
 
 func execGit(ctx context.Context, dir string, args ...string) (string, error) {

@@ -41,6 +41,11 @@ var DefaultClientInfo = ClientInfo{Name: "uta", Version: "0.1.0"}
 type Client struct {
 	ClientInfo ClientInfo
 
+	// ElicitationHandler, when non-nil, advertises capabilities.elicitation
+	// during Initialize and answers server-initiated elicitation/create
+	// requests without blocking the read loop.
+	ElicitationHandler func(ctx context.Context, req ElicitRequest) (ElicitResult, error)
+
 	reader  io.ReadCloser
 	writer  io.WriteCloser
 	scanner *bufio.Scanner
@@ -153,6 +158,10 @@ func (c *Client) readLoop() {
 		if len(m.ID) == 0 || string(m.ID) == "null" {
 			continue
 		}
+		if m.Method != "" {
+			go c.handleServerRequest(m)
+			continue
+		}
 		// IDs we sent are always integers; tolerate JSON-encoded variants.
 		id, ok := parseID(m.ID)
 		if !ok {
@@ -174,6 +183,36 @@ func (c *Client) readLoop() {
 		c.mu.Unlock()
 	}
 	c.failPending(errors.New("mcp client: connection closed"))
+}
+
+func (c *Client) handleServerRequest(m Message) {
+	writeReply := func(resp *Message) {
+		c.writeMu.Lock()
+		defer c.writeMu.Unlock()
+		_ = c.enc.Encode(resp)
+	}
+	if m.Method != "elicitation/create" || c.ElicitationHandler == nil {
+		writeReply(errorResponse(m.ID, CodeMethodNotFound, "method not found: "+m.Method))
+		return
+	}
+	var req ElicitRequest
+	if err := json.Unmarshal(m.Params, &req); err != nil {
+		writeReply(errorResponse(m.ID, CodeInvalidParams, "elicitation/create: "+err.Error()))
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	res, err := c.ElicitationHandler(ctx, req)
+	if err != nil {
+		writeReply(errorResponse(m.ID, CodeInternalError, err.Error()))
+		return
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		writeReply(errorResponse(m.ID, CodeInternalError, err.Error()))
+		return
+	}
+	writeReply(&Message{JSONRPC: "2.0", ID: m.ID, Result: b})
 }
 
 func (c *Client) failPending(err error) {
@@ -294,9 +333,13 @@ func (c *Client) notify(method string, params any) error {
 // other request method. The returned error wraps the server's RPC error
 // when the handshake itself failed; transport errors propagate as-is.
 func (c *Client) Initialize(ctx context.Context) error {
+	caps := map[string]any{}
+	if c.ElicitationHandler != nil {
+		caps["elicitation"] = map[string]any{}
+	}
 	params := map[string]any{
 		"protocolVersion": ProtocolVersion,
-		"capabilities":    map[string]any{},
+		"capabilities":    caps,
 		"clientInfo":      c.ClientInfo,
 	}
 	resp, err := c.call(ctx, "initialize", params)
@@ -374,6 +417,94 @@ func (c *Client) CallTool(ctx context.Context, name string, args json.RawMessage
 		return ToolResult{}, fmt.Errorf("mcp tools/call result: %w", err)
 	}
 	return r, nil
+}
+
+// ListResources queries the server's resources/list endpoint.
+func (c *Client) ListResources(ctx context.Context) ([]Resource, error) {
+	resp, err := c.call(ctx, "resources/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Error != nil {
+		return nil, fmt.Errorf("mcp resources/list: %s (code=%d)", resp.Error.Message, resp.Error.Code)
+	}
+	var body struct {
+		Resources []Resource `json:"resources"`
+	}
+	if err := json.Unmarshal(resp.Result, &body); err != nil {
+		return nil, fmt.Errorf("mcp resources/list result: %w", err)
+	}
+	return body.Resources, nil
+}
+
+// ListResourceTemplates queries resources/templates/list.
+func (c *Client) ListResourceTemplates(ctx context.Context) ([]ResourceTemplate, error) {
+	resp, err := c.call(ctx, "resources/templates/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Error != nil {
+		return nil, fmt.Errorf("mcp resources/templates/list: %s (code=%d)", resp.Error.Message, resp.Error.Code)
+	}
+	var body struct {
+		ResourceTemplates []ResourceTemplate `json:"resourceTemplates"`
+	}
+	if err := json.Unmarshal(resp.Result, &body); err != nil {
+		return nil, fmt.Errorf("mcp resources/templates/list result: %w", err)
+	}
+	return body.ResourceTemplates, nil
+}
+
+// ReadResource fetches a concrete or templated resource URI via resources/read.
+func (c *Client) ReadResource(ctx context.Context, uri string) ([]ResourceContents, error) {
+	resp, err := c.call(ctx, "resources/read", map[string]any{"uri": uri})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Error != nil {
+		return nil, fmt.Errorf("mcp resources/read %s: %s (code=%d)", uri, resp.Error.Message, resp.Error.Code)
+	}
+	var body struct {
+		Contents []ResourceContents `json:"contents"`
+	}
+	if err := json.Unmarshal(resp.Result, &body); err != nil {
+		return nil, fmt.Errorf("mcp resources/read result: %w", err)
+	}
+	return body.Contents, nil
+}
+
+// ListPrompts queries prompts/list.
+func (c *Client) ListPrompts(ctx context.Context) ([]Prompt, error) {
+	resp, err := c.call(ctx, "prompts/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Error != nil {
+		return nil, fmt.Errorf("mcp prompts/list: %s (code=%d)", resp.Error.Message, resp.Error.Code)
+	}
+	var body struct {
+		Prompts []Prompt `json:"prompts"`
+	}
+	if err := json.Unmarshal(resp.Result, &body); err != nil {
+		return nil, fmt.Errorf("mcp prompts/list result: %w", err)
+	}
+	return body.Prompts, nil
+}
+
+// GetPrompt resolves a prompt template via prompts/get.
+func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]string) (PromptResult, error) {
+	resp, err := c.call(ctx, "prompts/get", map[string]any{"name": name, "arguments": args})
+	if err != nil {
+		return PromptResult{}, err
+	}
+	if resp.Error != nil {
+		return PromptResult{}, fmt.Errorf("mcp prompts/get %s: %s (code=%d)", name, resp.Error.Message, resp.Error.Code)
+	}
+	var out PromptResult
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		return PromptResult{}, fmt.Errorf("mcp prompts/get result: %w", err)
+	}
+	return out, nil
 }
 
 // Close terminates the connection. For subprocess-backed clients this

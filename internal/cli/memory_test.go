@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/memory"
@@ -22,6 +23,9 @@ func setupMemoryProject(t *testing.T) string {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("UTA_HOME", "")
+	t.Setenv("UTA_EMBEDDER", "off")
+	t.Setenv("UTA_SANDBOX", "off")
+	t.Setenv("UTA_DISABLED_PROVIDERS", "agy,claude,codex,gemini,nebius,openai,anthropic,openrouter,groq,ollama,lmstudio")
 
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -213,4 +217,214 @@ func itoa(n int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+func TestMemoryCLI_AddListSupersedeAndForgetLifecycle(t *testing.T) {
+	setupMemoryProject(t)
+
+	// 1. Add two facts (one with --json, one positional).
+	outAdd1, _, err := runMemory(t, "add",
+		"--kind", "lint_rule",
+		"--mode", "audit",
+		"--tag", "solidity,reentrancy",
+		"--confidence", "0.9",
+		"--body", "check external call ordering v1",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("memory add #1: %v", err)
+	}
+	var f1 memory.Fact
+	if err := json.Unmarshal([]byte(outAdd1), &f1); err != nil {
+		t.Fatalf("decode add #1: %v\nraw=%s", err, outAdd1)
+	}
+	if f1.ID <= 0 || f1.Confidence != 0.9 || f1.Kind != "lint_rule" {
+		t.Fatalf("unexpected added fact #1: %+v", f1)
+	}
+
+	if _, _, err := runMemory(t, "add", "temporary ops scratch note", "--mode", "ops"); err != nil {
+		t.Fatalf("memory add #2: %v", err)
+	}
+
+	// 2. Supersede fact #1 with v2.
+	outSup, _, err := runMemory(t, "supersede", itoa(int(f1.ID)), "check external call ordering v2 with guard", "--json")
+	if err != nil {
+		t.Fatalf("memory supersede: %v", err)
+	}
+	var supPayload struct {
+		SupersededID int64       `json:"superseded_id"`
+		NewFact      memory.Fact `json:"new_fact"`
+	}
+	if err := json.Unmarshal([]byte(outSup), &supPayload); err != nil {
+		t.Fatalf("decode supersede: %v\nraw=%s", err, outSup)
+	}
+	if supPayload.SupersededID != f1.ID || supPayload.NewFact.ID <= f1.ID {
+		t.Fatalf("unexpected supersede payload: %+v", supPayload)
+	}
+
+	// 3. Forget fact #2 (ID = f1.ID + 1).
+	forgetID := int(f1.ID) + 1
+	if outForget, _, err := runMemory(t, "forget", itoa(forgetID)); err != nil {
+		t.Fatalf("memory forget: %v", err)
+	} else if !strings.Contains(outForget, "forgot fact") {
+		t.Errorf("unexpected forget output: %q", outForget)
+	}
+
+	// 4. Active list should contain ONLY the superseding v2 fact.
+	outActive, _, err := runMemory(t, "list", "--json")
+	if err != nil {
+		t.Fatalf("memory list --json: %v", err)
+	}
+	var activeFacts []memory.Fact
+	if err := json.Unmarshal([]byte(outActive), &activeFacts); err != nil {
+		t.Fatalf("decode active list: %v\nraw=%s", err, outActive)
+	}
+	if len(activeFacts) != 1 || activeFacts[0].ID != supPayload.NewFact.ID {
+		t.Fatalf("active list = %+v, want only ID=%d", activeFacts, supPayload.NewFact.ID)
+	}
+
+	// 5. Historical list (--all) returns all 3 rows with audit provenance intact.
+	outAll, _, err := runMemory(t, "list", "--all")
+	if err != nil {
+		t.Fatalf("memory list --all: %v", err)
+	}
+	for _, want := range []string{"superseded->#", "forgotten", "active"} {
+		if !strings.Contains(outAll, want) {
+			t.Errorf("list --all missing state %q:\n%s", want, outAll)
+		}
+	}
+
+	// 6. Stats reflects active facts by default (1) and all facts with --all (3).
+	outStats, _, err := runMemory(t, "stats", "--json")
+	if err != nil {
+		t.Fatalf("stats --json: %v", err)
+	}
+	var stActive struct {
+		Total int `json:"total"`
+	}
+	_ = json.Unmarshal([]byte(outStats), &stActive)
+	if stActive.Total != 1 {
+		t.Errorf("active stats total = %d, want 1", stActive.Total)
+	}
+
+	outStatsAll, _, err := runMemory(t, "stats", "--all", "--json")
+	if err != nil {
+		t.Fatalf("stats --all --json: %v", err)
+	}
+	var stAll struct {
+		Total int `json:"total"`
+	}
+	_ = json.Unmarshal([]byte(outStatsAll), &stAll)
+	if stAll.Total != 3 {
+		t.Errorf("historical stats total = %d, want 3", stAll.Total)
+	}
+}
+
+func TestMemoryListCLI_AsOfSnapshot(t *testing.T) {
+	root := setupMemoryProject(t)
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	t1 := time.Date(2026, 6, 2, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 6, 3, 10, 0, 0, 0, time.UTC)
+
+	st, err := store.Open(paths.DB(paths.ProjectStateDir(root)))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	m := memory.New(st.DB)
+	id1, err := m.Write(memory.Fact{SourceMode: "dev", Kind: "note", Body: "as-of v1", CreatedAt: t0})
+	if err != nil {
+		st.Close()
+		t.Fatalf("Write: %v", err)
+	}
+	id2, err := m.Supersede(id1, memory.Fact{Body: "as-of v2", CreatedAt: t2})
+	if err != nil {
+		st.Close()
+		t.Fatalf("Supersede: %v", err)
+	}
+	st.Close()
+
+	outT1, _, err := runMemory(t, "list", "--as-of", t1.Format(time.RFC3339), "--json")
+	if err != nil {
+		t.Fatalf("list --as-of t1: %v", err)
+	}
+	var factsT1 []memory.Fact
+	if err := json.Unmarshal([]byte(outT1), &factsT1); err != nil {
+		t.Fatalf("decode as-of t1: %v\nraw=%s", err, outT1)
+	}
+	if len(factsT1) != 1 || factsT1[0].ID != id1 {
+		t.Fatalf("as-of t1 = %+v, want only id=%d", factsT1, id1)
+	}
+
+	outT2, _, err := runMemory(t, "list", "--as-of", "2026-06-03", "--json")
+	if err != nil {
+		t.Fatalf("list --as-of date: %v", err)
+	}
+	var factsT2 []memory.Fact
+	if err := json.Unmarshal([]byte(outT2), &factsT2); err != nil {
+		t.Fatalf("decode as-of date: %v\nraw=%s", err, outT2)
+	}
+	if len(factsT2) != 1 || factsT2[0].ID != id2 {
+		t.Fatalf("as-of 2026-06-03 = %+v, want only id=%d", factsT2, id2)
+	}
+
+	if _, _, err := runMemory(t, "list", "--as-of", "not-a-date"); err == nil {
+		t.Error("expected error for invalid --as-of timestamp")
+	}
+}
+
+func TestMemoryDreamCLI_DryRunAndOfflineConsolidation(t *testing.T) {
+	root := setupMemoryProject(t)
+	now := time.Now().UTC()
+
+	seedMemoryFacts(t, root,
+		memory.Fact{SourceMode: "dev", Kind: "lint_rule", Body: "always format go imports alphabetically", CreatedAt: now.Add(-time.Hour), Tags: []string{"go"}},
+		memory.Fact{SourceMode: "dev", Kind: "lint_rule", Body: "always format all go imports alphabetically", CreatedAt: now.Add(-30 * time.Minute), Tags: []string{"lint"}},
+	)
+
+	// Seed a gate_failed -> gate_passed session directly into the project DB.
+	st, err := store.Open(paths.DB(paths.ProjectStateDir(root)))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := st.CreateSession(store.Session{
+		ID:        "sess-dream-cli-01",
+		Goal:      "fix windows filepath separator handling",
+		Worker:    "nebius",
+		Status:    "completed",
+		ModeName:  "dev",
+		CreatedAt: now.Add(-15 * time.Minute),
+	}); err != nil {
+		st.Close()
+		t.Fatalf("CreateSession: %v", err)
+	}
+	_ = st.InsertEvent("sess-dream-cli-01", "", 1, now.Add(-14*time.Minute), "gate_failed", json.RawMessage(`{"cmd":"go test ./internal/paths/...","exit":1,"stderr_tail":"backslash mismatch"}`))
+	_ = st.InsertEvent("sess-dream-cli-01", "", 2, now.Add(-13*time.Minute), "gate_passed", json.RawMessage(`{"cmd":"go test ./internal/paths/...","exit":0}`))
+	st.Close()
+
+	// Dry-run JSON must preview merges and candidate skills without mutating active count.
+	dryOut, _, err := runMemory(t, "dream", "--since", "7d", "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("memory dream --dry-run: %v", err)
+	}
+	var dryRep memory.DreamReport
+	if err := json.Unmarshal([]byte(dryOut), &dryRep); err != nil {
+		t.Fatalf("decode dry dream report: %v\nraw=%s", err, dryOut)
+	}
+	if !dryRep.DryRun || len(dryRep.Merged) != 1 || len(dryRep.CandidateSkills) != 1 {
+		t.Fatalf("unexpected dry-run dream report: %+v", dryRep)
+	}
+
+	// Real offline dream pass commits the merge and adds the gate_recovery fact.
+	realOut, _, err := runMemory(t, "dream", "--since", "7d", "--worker", "off")
+	if err != nil {
+		t.Fatalf("memory dream --worker off: %v", err)
+	}
+	if !strings.Contains(realOut, "[merge]") || !strings.Contains(realOut, "candidate skills") {
+		t.Errorf("unexpected dream text output:\n%s", realOut)
+	}
+
+	// Unknown explicit --worker must surface an error.
+	if _, _, err := runMemory(t, "dream", "--worker", "nonexistent-provider"); err == nil {
+		t.Error("expected error for unknown --worker")
+	}
 }

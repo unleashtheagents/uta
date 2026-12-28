@@ -318,3 +318,111 @@ func TestHITLApprove_ShortSessionID(t *testing.T) {
 		t.Fatalf("approval marker = %q, %v", marker, err)
 	}
 }
+
+func TestHITLNotify_DryRunRedactsAndSignsFromEnv(t *testing.T) {
+	stateDir := setupHITLHome(t)
+	sessionID := "sess-notify-dry"
+	actionID := "act-notify-dry"
+	sessionDir := hitl.SessionDir(stateDir, sessionID)
+	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const fakeSecret = "ghp_999999999999999999999999999999999999"
+	const signingSecret = "cli-signing-secret-at-least-16-bytes"
+	t.Setenv(hitlWebhookSecretEnv, signingSecret)
+
+	body, _ := json.Marshal(hitl.Pending{
+		ActionID:    actionID,
+		SessionID:   sessionID,
+		Action:      "tool_call",
+		Severity:    "high",
+		Prompt:      "Approve command using " + fakeSecret + "?",
+		Detail:      json.RawMessage(`{"token":"` + fakeSecret + `"}`),
+		RequestedAt: "2026-12-23T10:00:00Z",
+	})
+	for _, path := range []string{hitl.PendingPath(sessionDir, actionID), filepath.Join(sessionDir, "pending.json")} {
+		if err := os.WriteFile(path, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	out, _, err := runHITL(t, "notify",
+		"--url", "https://hooks.example.com/uta",
+		"--format", "webhook",
+		"--callback-base", "https://uta.example.com/api/hitl/callback",
+		"--dry-run",
+	)
+	if err != nil {
+		t.Fatalf("hitl notify --dry-run: %v", err)
+	}
+	if strings.Contains(out, fakeSecret) || strings.Contains(out, signingSecret) {
+		t.Fatalf("dry-run output leaked secret: %s", out)
+	}
+	if !strings.Contains(out, "[REDACTED:") {
+		t.Errorf("expected redacted marker in dry-run output: %s", out)
+	}
+	if !strings.Contains(out, hitl.SignatureHeader) {
+		t.Errorf("expected %s header in dry-run output: %s", hitl.SignatureHeader, out)
+	}
+
+	var preview struct {
+		Format  string            `json:"format"`
+		Headers map[string]string `json:"headers"`
+		Body    struct {
+			Callbacks *hitl.WebhookCallbacks `json:"callbacks"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(out), &preview); err != nil {
+		t.Fatalf("unmarshal dry-run preview: %v\n%s", err, out)
+	}
+	if preview.Format != "webhook" {
+		t.Errorf("format = %q, want webhook", preview.Format)
+	}
+	if preview.Body.Callbacks == nil || preview.Body.Callbacks.ApproveURL == "" {
+		t.Fatalf("expected signed approve_url in preview: %+v", preview.Body.Callbacks)
+	}
+}
+
+func TestHITLNotify_RejectsInsecureURLAndFlagSecret(t *testing.T) {
+	setupHITLHome(t)
+	if _, _, err := runHITL(t, "notify", "--url", "http://example.com/hook", "--dry-run"); err == nil {
+		t.Fatal("expected error for plain http://example.com URL")
+	}
+	if _, _, err := runHITL(t, "notify", "--url", "https://example.com/hook", "--secret", "nope"); err == nil {
+		t.Fatal("expected --secret flag to be rejected")
+	}
+}
+
+func TestHITLVerifyCallback_AppliesValidToken(t *testing.T) {
+	stateDir := setupHITLHome(t)
+	sessionID := "sess-cb"
+	actionID := "act-cb"
+	sessionDir := hitl.SessionDir(stateDir, sessionID)
+	seedPending(t, sessionDir, actionID, sessionID)
+
+	const signingSecret = "verify-callback-secret-32-bytes!"
+	t.Setenv(hitlWebhookSecretEnv, signingSecret)
+
+	tok, err := hitl.SignAction(signingSecret, hitl.SignedAction{
+		SessionID: sessionID,
+		ActionID:  actionID,
+		Decision:  "approve",
+		ExpiresAt: time.Now().UTC().Add(5 * time.Minute).Unix(),
+		Nonce:     "nonce-cli-1",
+	})
+	if err != nil {
+		t.Fatalf("SignAction: %v", err)
+	}
+
+	out, _, err := runHITL(t, "verify-callback", "--token", tok, "--apply")
+	if err != nil {
+		t.Fatalf("verify-callback --apply: %v", err)
+	}
+	if !strings.Contains(out, "applied approve "+sessionID+"/"+actionID) {
+		t.Errorf("unexpected stdout: %q", out)
+	}
+	if _, err := os.Stat(hitl.ApprovedPath(sessionDir, actionID)); err != nil {
+		t.Errorf("approved marker not written: %v", err)
+	}
+}

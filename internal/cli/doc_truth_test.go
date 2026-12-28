@@ -88,7 +88,7 @@ func TestValidateUTAInvocation_RejectsUnknownSubcommandsAndFlags(t *testing.T) {
 	}{
 		{`uta nonexistent-cmd`, "unknown subcommand"},
 		{`uta memory nonexistent-sub`, "unknown subcommand"},
-		{`uta ledger pack`, "unknown subcommand"},
+		{`uta ledger nonexistent-sub`, "unknown subcommand"},
 		{`uta providers bogus`, "unknown command"},
 		{`uta eval bogus`, "unknown subcommand"},
 		{`uta run -g "hi" --no-such-flag`, "unknown flag --no-such-flag"},

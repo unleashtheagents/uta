@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"errors"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -15,7 +16,8 @@ import (
 // memory.Store. The schema lives in internal/store/migrations and is
 // invoked through store.Open — that's how production wires the database
 // up, so these tests exercise the same migration path (including 0006
-// which creates the institutional_facts table).
+// which creates the institutional_facts table and 0011 for bi-temporal
+// columns).
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 	s, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
@@ -467,5 +469,246 @@ func TestConcurrentWrites(t *testing.T) {
 	}
 	if len(seen) != totalRows {
 		t.Fatalf("expected %d unique ids, got %d", totalRows, len(seen))
+	}
+}
+
+func TestBitemporal_WriteDefaultsAndGet(t *testing.T) {
+	m := newTestStore(t)
+	when := time.Unix(1_710_000_000, 0).UTC()
+
+	id, err := m.Write(Fact{
+		SourceMode: "dev",
+		Kind:       "lint_rule",
+		Body:       "always close rows before running nested queries on MaxOpenConns(1)",
+		CreatedAt:  when,
+		Tags:       []string{"sqlite", "concurrency"},
+		GitCommit:  "abc1234",
+	})
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	got, err := m.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !got.ValidFrom.Equal(when) {
+		t.Errorf("ValidFrom = %v, want CreatedAt %v", got.ValidFrom, when)
+	}
+	if got.ValidUntil != nil || got.SupersededBy != nil || !got.Active() {
+		t.Errorf("new fact should be active, got %+v", got)
+	}
+	if got.Confidence != 1.0 {
+		t.Errorf("Confidence default = %v, want 1.0", got.Confidence)
+	}
+	if got.GitCommit != "abc1234" {
+		t.Errorf("GitCommit = %q, want abc1234", got.GitCommit)
+	}
+
+	if _, err := m.Get(99999); !errors.Is(err, ErrFactNotFound) {
+		t.Errorf("Get missing id: got %v, want ErrFactNotFound", err)
+	}
+	if _, err := m.Write(Fact{Kind: "note", Body: "bad conf", Confidence: 1.5}); err == nil {
+		t.Error("expected validation error for Confidence > 1.0")
+	}
+}
+
+func TestSupersedeAndForget_PreservesAuditHistoryAndFiltersActive(t *testing.T) {
+	m := newTestStore(t)
+	t0 := time.Unix(1_710_000_000, 0).UTC()
+	t1 := t0.Add(time.Hour)
+
+	id1, err := m.Write(Fact{
+		SourceMode: "audit",
+		Kind:       "lint_rule",
+		Body:       "v1 rule: max pool size 4",
+		CreatedAt:  t0,
+		Tags:       []string{"sqlite", "pool"},
+	})
+	if err != nil {
+		t.Fatalf("Write v1: %v", err)
+	}
+	idForget, err := m.Write(Fact{
+		SourceMode: "dev",
+		Kind:       "note",
+		Body:       "obsolete scratch note",
+		CreatedAt:  t0,
+		Tags:       []string{"scratch"},
+	})
+	if err != nil {
+		t.Fatalf("Write scratch: %v", err)
+	}
+
+	id2, err := m.Supersede(id1, Fact{
+		Body:       "v2 rule: MaxOpenConns(1) prevents SQLITE_BUSY on Windows",
+		CreatedAt:  t1,
+		Confidence: 0.95,
+		GitCommit:  "def5678",
+	})
+	if err != nil {
+		t.Fatalf("Supersede: %v", err)
+	}
+	if _, err := m.Supersede(id1, Fact{Body: "double supersede"}); err == nil {
+		t.Fatal("Supersede on already-superseded fact should fail")
+	}
+
+	if err := m.Forget(idForget); err != nil {
+		t.Fatalf("Forget: %v", err)
+	}
+	// Forget is idempotent on already-inactive facts, and errors on unknown IDs.
+	if err := m.Forget(idForget); err != nil {
+		t.Fatalf("second Forget: %v", err)
+	}
+	if err := m.Forget(424242); !errors.Is(err, ErrFactNotFound) {
+		t.Fatalf("Forget unknown id: got %v, want ErrFactNotFound", err)
+	}
+
+	oldFact, err := m.Get(id1)
+	if err != nil {
+		t.Fatalf("Get old: %v", err)
+	}
+	if oldFact.Active() || oldFact.ValidUntil == nil || !oldFact.ValidUntil.Equal(t1) {
+		t.Errorf("oldFact ValidUntil = %v, want %v", oldFact.ValidUntil, t1)
+	}
+	if oldFact.SupersededBy == nil || *oldFact.SupersededBy != id2 {
+		t.Errorf("oldFact SupersededBy = %v, want %d", oldFact.SupersededBy, id2)
+	}
+
+	newFact, err := m.Get(id2)
+	if err != nil {
+		t.Fatalf("Get new: %v", err)
+	}
+	if newFact.Kind != "lint_rule" || newFact.SourceMode != "audit" {
+		t.Errorf("inherited Kind/SourceMode = %q/%q, want lint_rule/audit", newFact.Kind, newFact.SourceMode)
+	}
+	if !reflect.DeepEqual(newFact.Tags, []string{"pool", "sqlite"}) {
+		t.Errorf("inherited Tags = %v, want [pool sqlite]", newFact.Tags)
+	}
+
+	// Active totals and CountsByMode exclude superseded and forgotten rows.
+	if n, err := m.Total(); err != nil || n != 1 {
+		t.Errorf("Total active = (%d, %v), want (1, nil)", n, err)
+	}
+	if nAll, err := m.TotalWithOptions(ListOptions{IncludeHistorical: true}); err != nil || nAll != 3 {
+		t.Errorf("Total historical = (%d, %v), want (3, nil)", nAll, err)
+	}
+	counts, err := m.CountsByMode()
+	if err != nil {
+		t.Fatalf("CountsByMode: %v", err)
+	}
+	if !reflect.DeepEqual(counts, map[string]int{"audit": 1}) {
+		t.Errorf("CountsByMode active = %v, want map[audit:1]", counts)
+	}
+
+	activeList, err := m.List(ListOptions{})
+	if err != nil || len(activeList) != 1 || activeList[0].ID != id2 {
+		t.Fatalf("List active = %+v, err=%v; want only id=%d", activeList, err, id2)
+	}
+	histList, err := m.List(ListOptions{IncludeHistorical: true})
+	if err != nil || len(histList) != 3 {
+		t.Fatalf("List historical len = %d, err=%v; want 3", len(histList), err)
+	}
+
+	// TopRelevant excludes inactive facts by default, includes them with IncludeHistorical.
+	hits, err := m.TopRelevant([]string{"sqlite"}, 5)
+	if err != nil || len(hits) != 1 || hits[0].ID != id2 {
+		t.Fatalf("TopRelevant active = %+v, err=%v; want only id=%d", hits, err, id2)
+	}
+	histHits, err := m.TopRelevantWithOptions([]string{"sqlite"}, 5, SearchOptions{IncludeHistorical: true})
+	if err != nil || len(histHits) != 2 || histHits[0].ID != id2 || histHits[1].ID != id1 {
+		t.Fatalf("TopRelevant historical = %+v, err=%v; want [%d, %d]", histHits, err, id2, id1)
+	}
+}
+
+func TestBitemporal_AsOfAndValidAt(t *testing.T) {
+	m := newTestStore(t)
+	t0 := time.Unix(1_710_000_000, 0).UTC()
+	t1 := t0.Add(30 * time.Minute)
+	t2 := t0.Add(time.Hour)
+	t3 := t0.Add(2 * time.Hour)
+
+	id1, err := m.Write(Fact{
+		SourceMode: "dev",
+		Kind:       "architecture",
+		Body:       "v1 storage engine",
+		CreatedAt:  t0,
+		Tags:       []string{"storage"},
+	})
+	if err != nil {
+		t.Fatalf("Write v1: %v", err)
+	}
+	id2, err := m.Supersede(id1, Fact{
+		Body:      "v2 storage engine",
+		CreatedAt: t2,
+	})
+	if err != nil {
+		t.Fatalf("Supersede: %v", err)
+	}
+
+	f1, _ := m.Get(id1)
+	f2, _ := m.Get(id2)
+	if f1.ValidAt(t0.Add(-time.Second)) || !f1.ValidAt(t0) || !f1.ValidAt(t1) || f1.ValidAt(t2) {
+		t.Errorf("f1.ValidAt boundaries unexpected: %+v", f1)
+	}
+	if f2.ValidAt(t1) || !f2.ValidAt(t2) || !f2.ValidAt(t3) {
+		t.Errorf("f2.ValidAt boundaries unexpected: %+v", f2)
+	}
+
+	// Before t0: nothing valid.
+	if list, err := m.List(ListOptions{AsOf: t0.Add(-time.Minute)}); err != nil || len(list) != 0 {
+		t.Fatalf("List AsOf before t0 = (%+v, %v), want empty", list, err)
+	}
+	// At t1 (between t0 and t2): only v1 is valid.
+	listT1, err := m.List(ListOptions{AsOf: t1})
+	if err != nil || len(listT1) != 1 || listT1[0].ID != id1 {
+		t.Fatalf("List AsOf t1 = (%+v, %v), want [%d]", listT1, err, id1)
+	}
+	if n, err := m.TotalWithOptions(ListOptions{AsOf: t1}); err != nil || n != 1 {
+		t.Errorf("TotalWithOptions AsOf t1 = (%d, %v), want 1", n, err)
+	}
+	if counts, err := m.CountsByModeWithOptions(ListOptions{AsOf: t1}); err != nil || counts["dev"] != 1 {
+		t.Errorf("CountsByModeWithOptions AsOf t1 = (%v, %v), want map[dev:1]", counts, err)
+	}
+	hitsT1, err := m.TopRelevantWithOptions([]string{"storage"}, 5, SearchOptions{AsOf: t1})
+	if err != nil || len(hitsT1) != 1 || hitsT1[0].ID != id1 {
+		t.Fatalf("TopRelevantWithOptions AsOf t1 = (%+v, %v), want [%d]", hitsT1, err, id1)
+	}
+
+	// At t2 and t3: only v2 is valid.
+	listT2, err := m.List(ListOptions{AsOf: t2})
+	if err != nil || len(listT2) != 1 || listT2[0].ID != id2 {
+		t.Fatalf("List AsOf t2 = (%+v, %v), want [%d]", listT2, err, id2)
+	}
+	hitsT3, err := m.TopRelevantWithOptions([]string{"storage"}, 5, SearchOptions{AsOf: t3})
+	if err != nil || len(hitsT3) != 1 || hitsT3[0].ID != id2 {
+		t.Fatalf("TopRelevantWithOptions AsOf t3 = (%+v, %v), want [%d]", hitsT3, err, id2)
+	}
+}
+
+func TestTopRelevant_ConfidenceWeighting(t *testing.T) {
+	m := newTestStore(t)
+	t0 := time.Unix(1_710_000_000, 0).UTC()
+
+	idLow, _ := m.Write(Fact{
+		Kind:       "note",
+		Body:       "tentative hypothesis",
+		CreatedAt:  t0.Add(time.Minute), // newer, but much lower confidence
+		Confidence: 0.35,
+		Tags:       []string{"router"},
+	})
+	idHigh, _ := m.Write(Fact{
+		Kind:       "note",
+		Body:       "verified routing invariant",
+		CreatedAt:  t0,
+		Confidence: 0.95,
+		Tags:       []string{"router"},
+	})
+
+	hits, err := m.TopRelevant([]string{"router"}, 5)
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("TopRelevant: hits=%+v err=%v", hits, err)
+	}
+	if hits[0].ID != idHigh || hits[1].ID != idLow {
+		t.Errorf("confidence order = [%d, %d], want [%d, %d]", hits[0].ID, hits[1].ID, idHigh, idLow)
 	}
 }

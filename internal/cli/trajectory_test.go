@@ -3,12 +3,17 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/unleashtheagents/uta/internal/otel"
 	"github.com/unleashtheagents/uta/internal/paths"
 	"github.com/unleashtheagents/uta/internal/store"
 )
@@ -197,6 +202,14 @@ func TestTrajectoryCmd_FlagDefaults(t *testing.T) {
 	}
 	if offsetFlag.DefValue != "0" {
 		t.Errorf("--offset default = %q; want 0", offsetFlag.DefValue)
+	}
+
+	presetFlag := flags.Lookup("otel-preset")
+	if presetFlag == nil {
+		t.Fatal("--otel-preset flag missing")
+	}
+	if presetFlag.DefValue != "" {
+		t.Errorf("--otel-preset default = %q; want empty", presetFlag.DefValue)
 	}
 }
 
@@ -416,4 +429,204 @@ func TestTrajectoryCmd_LimitAndOffset(t *testing.T) {
 	if len(rows) != 1 || rows[0].Kind != "k2" {
 		t.Errorf("offset=1 limit=1: expected [k2], got %+v", rows)
 	}
+}
+
+func TestTrajectoryCmd_OTelPreset_LangfusePushAndAuthHeaders(t *testing.T) {
+	stateDir := setupSessionsHome(t)
+	sessID := "sess-otel-langfuse"
+	ts := time.Unix(1_700_000_000, 0).UTC()
+	seedEvents(t, stateDir, store.Session{
+		ID:        sessID,
+		Goal:      "export trace to langfuse",
+		Worker:    "claude",
+		Status:    "completed",
+		CreatedAt: ts,
+	}, []store.EventRow{
+		{Ts: ts, Kind: "session.start", Payload: json.RawMessage(`{"goal":"export trace to langfuse"}`)},
+	})
+
+	var (
+		gotPath        string
+		gotAuth        string
+		gotContentType string
+		gotBody        []byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotContentType = r.Header.Get("Content-Type")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LANGFUSE_BASE_URL", srv.URL)
+	t.Setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+	t.Setenv("LANGFUSE_SECRET_KEY", "sk-lf-secret")
+
+	// --otel-preset implies --format otlp when --format is omitted.
+	_, errOut, err := runTrajectory(t, sessID, "--otel-preset", "langfuse")
+	if err != nil {
+		t.Fatalf("trajectory --otel-preset langfuse: %v", err)
+	}
+	if gotPath != "/api/public/otel/v1/traces" {
+		t.Errorf("POST path = %q, want /api/public/otel/v1/traces", gotPath)
+	}
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("pk-lf-test:sk-lf-secret"))
+	if gotAuth != wantAuth {
+		t.Errorf("Authorization = %q, want %q", gotAuth, wantAuth)
+	}
+	if gotContentType != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", gotContentType)
+	}
+	var trace otel.ExportTraceServiceRequest
+	if err := json.Unmarshal(gotBody, &trace); err != nil {
+		t.Fatalf("collector received invalid OTLP JSON: %v", err)
+	}
+	if len(trace.ResourceSpans) == 0 {
+		t.Errorf("expected non-empty ResourceSpans in pushed trace")
+	}
+	// Never leak credentials in stderr status output.
+	if strings.Contains(errOut, "sk-lf-secret") || strings.Contains(errOut, wantAuth) {
+		t.Errorf("stderr leaked credentials: %s", errOut)
+	}
+	if !strings.Contains(errOut, "pushed ") {
+		t.Errorf("expected push confirmation on stderr, got: %q", errOut)
+	}
+}
+
+func TestTrajectoryCmd_OTelPreset_BraintrustArizeAndOTLPHeaders(t *testing.T) {
+	stateDir := setupSessionsHome(t)
+	sessID := "sess-otel-presets"
+	ts := time.Unix(1_700_000_000, 0).UTC()
+	seedEvents(t, stateDir, store.Session{
+		ID:        sessID,
+		Goal:      "preset headers check",
+		Worker:    "claude",
+		Status:    "completed",
+		CreatedAt: ts,
+	}, []store.EventRow{
+		{Ts: ts, Kind: "session.start", Payload: json.RawMessage(`{"goal":"preset headers check"}`)},
+	})
+
+	var gotPath string
+	var gotHeaders http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotHeaders = r.Header.Clone()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	t.Run("braintrust", func(t *testing.T) {
+		t.Setenv("BRAINTRUST_API_URL", srv.URL)
+		t.Setenv("BRAINTRUST_API_KEY", "bt-key-123")
+		t.Setenv("BRAINTRUST_PARENT", "project_name:uta")
+		if _, _, err := runTrajectory(t, sessID, "--format", "otlp", "--otel-preset", "braintrust"); err != nil {
+			t.Fatalf("braintrust push: %v", err)
+		}
+		if gotPath != "/otel/v1/traces" {
+			t.Errorf("path = %q, want /otel/v1/traces", gotPath)
+		}
+		if gotHeaders.Get("Authorization") != "Bearer bt-key-123" {
+			t.Errorf("Authorization = %q", gotHeaders.Get("Authorization"))
+		}
+		if gotHeaders.Get("x-bt-parent") != "project_name:uta" {
+			t.Errorf("x-bt-parent = %q", gotHeaders.Get("x-bt-parent"))
+		}
+	})
+
+	t.Run("arize-ax", func(t *testing.T) {
+		t.Setenv("PHOENIX_API_KEY", "")
+		t.Setenv("ARIZE_API_KEY", "ax-key-9")
+		t.Setenv("ARIZE_SPACE_ID", "space-42")
+		t.Setenv("PHOENIX_COLLECTOR_ENDPOINT", srv.URL)
+		if _, _, err := runTrajectory(t, sessID, "--format", "otlp", "--otel-preset", "arize"); err != nil {
+			t.Fatalf("arize push: %v", err)
+		}
+		if gotPath != "/v1/traces" {
+			t.Errorf("path = %q, want /v1/traces", gotPath)
+		}
+		if gotHeaders.Get("api_key") != "ax-key-9" {
+			t.Errorf("api_key = %q", gotHeaders.Get("api_key"))
+		}
+		if gotHeaders.Get("arize-space-id") != "space-42" {
+			t.Errorf("arize-space-id = %q", gotHeaders.Get("arize-space-id"))
+		}
+	})
+
+	t.Run("otlp-exact-traces-endpoint", func(t *testing.T) {
+		t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", srv.URL+"/custom/ingest")
+		t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer tok, x-tenant=alpha")
+		if _, _, err := runTrajectory(t, sessID, "--format", "otlp", "--otel-preset", "otlp"); err != nil {
+			t.Fatalf("otlp push: %v", err)
+		}
+		if gotPath != "/custom/ingest" {
+			t.Errorf("path = %q, want verbatim /custom/ingest", gotPath)
+		}
+		if gotHeaders.Get("Authorization") != "Bearer tok" || gotHeaders.Get("x-tenant") != "alpha" {
+			t.Errorf("headers = %v", gotHeaders)
+		}
+	})
+
+	t.Run("endpoint-override-keeps-preset-headers", func(t *testing.T) {
+		t.Setenv("BRAINTRUST_API_KEY", "bt-override")
+		t.Setenv("BRAINTRUST_API_URL", "https://unused.invalid")
+		if _, _, err := runTrajectory(t, sessID, "--format", "otlp", "--otel-preset", "braintrust", "--otlp-endpoint", srv.URL); err != nil {
+			t.Fatalf("override push: %v", err)
+		}
+		if gotPath != "/v1/traces" {
+			t.Errorf("path = %q, want /v1/traces", gotPath)
+		}
+		if gotHeaders.Get("Authorization") != "Bearer bt-override" {
+			t.Errorf("Authorization = %q, want Bearer bt-override", gotHeaders.Get("Authorization"))
+		}
+	})
+}
+
+func TestTrajectoryCmd_OTelPreset_Errors(t *testing.T) {
+	stateDir := setupSessionsHome(t)
+	sessID := "sess-otel-errs"
+	ts := time.Unix(1_700_000_000, 0).UTC()
+	seedEvents(t, stateDir, store.Session{
+		ID:        sessID,
+		Goal:      "preset error handling",
+		Worker:    "claude",
+		Status:    "completed",
+		CreatedAt: ts,
+	}, nil)
+
+	t.Run("missing-langfuse-env", func(t *testing.T) {
+		t.Setenv("LANGFUSE_PUBLIC_KEY", "")
+		t.Setenv("LANGFUSE_SECRET_KEY", "")
+		_, _, err := runTrajectory(t, sessID, "--format", "otlp", "--otel-preset", "langfuse")
+		if err == nil {
+			t.Fatal("expected missing env error for langfuse preset")
+		}
+		if !strings.Contains(err.Error(), "LANGFUSE_PUBLIC_KEY") || !strings.Contains(err.Error(), "LANGFUSE_SECRET_KEY") {
+			t.Errorf("error should list missing langfuse env vars, got: %v", err)
+		}
+	})
+
+	t.Run("missing-braintrust-env", func(t *testing.T) {
+		t.Setenv("BRAINTRUST_API_KEY", "")
+		_, _, err := runTrajectory(t, sessID, "--otel-preset", "braintrust")
+		if err == nil || !strings.Contains(err.Error(), "BRAINTRUST_API_KEY") {
+			t.Errorf("expected missing BRAINTRUST_API_KEY error, got: %v", err)
+		}
+	})
+
+	t.Run("unknown-preset", func(t *testing.T) {
+		_, _, err := runTrajectory(t, sessID, "--format", "otlp", "--otel-preset", "datadog")
+		if err == nil || !strings.Contains(err.Error(), "unknown otel preset") {
+			t.Errorf("expected unknown preset error, got: %v", err)
+		}
+	})
+
+	t.Run("incompatible-explicit-format", func(t *testing.T) {
+		_, _, err := runTrajectory(t, sessID, "--format", "json", "--otel-preset", "otlp")
+		if err == nil || !strings.Contains(err.Error(), "--otel-preset requires --format otlp") {
+			t.Errorf("expected format conflict error, got: %v", err)
+		}
+	})
 }

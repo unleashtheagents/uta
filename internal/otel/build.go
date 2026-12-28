@@ -253,17 +253,42 @@ func LedgerAttributes(led store.LedgerSession) []KeyValue {
 		return nil
 	}
 	attrs := []KeyValue{
-		Str("uta.ledger.head", led.Head),
-		Int("uta.ledger.events", led.Count),
+		Str(AttrLedgerHead, led.Head),
+		Int(AttrLedgerEvents, led.Count),
 	}
-	if led.Surface != "" {
-		attrs = append(attrs, Str("uta.surface", led.Surface))
+	attrs = append(attrs, PrincipalAttributes(led.PrincipalID, led.PrincipalSource, led.Surface)...)
+	return attrs
+}
+
+// PrincipalAttributes builds OTLP attributes for a session's dispatching
+// principal and caller surface. To avoid leaking local workstation git/OS
+// addresses into remote telemetry, uta.principal.id is emitted only when
+// explicitly declared via UTA_PRINCIPAL (source == "env").
+func PrincipalAttributes(id, source, surface string) []KeyValue {
+	var attrs []KeyValue
+	if surface != "" {
+		attrs = append(attrs,
+			Str(AttrSurface, surface),
+			Str(AttrPrincipalSurface, surface),
+		)
 	}
-	if led.PrincipalSource != "" {
-		attrs = append(attrs, Str("uta.principal.source", led.PrincipalSource))
+	if source != "" {
+		attrs = append(attrs, Str(AttrPrincipalSource, source))
 	}
-	if led.PrincipalSource == "env" && led.PrincipalID != "" {
-		attrs = append(attrs, Str("uta.principal.id", led.PrincipalID))
+	if source == "env" && id != "" {
+		attrs = append(attrs, Str(AttrPrincipalID, id))
 	}
 	return attrs
+}
+
+// LedgerSignatureAttributes builds optional OTLP attributes recording that a
+// session's ledger head was attested by an Ed25519 signing key.
+func LedgerSignatureAttributes(keyID string) []KeyValue {
+	if keyID == "" {
+		return nil
+	}
+	return []KeyValue{
+		Bool(AttrLedgerSigned, true),
+		Str(AttrLedgerKeyID, keyID),
+	}
 }

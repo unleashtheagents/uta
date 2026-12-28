@@ -293,6 +293,106 @@ func TestLedger_NoPrincipalConfigured(t *testing.T) {
 	}
 }
 
+func TestLedger_SessionSurfaceOverridesStoreDefault(t *testing.T) {
+	s := newTestStore(t)
+	s.SetPrincipal(func() Principal { return Principal{ID: "dev@example.com", Source: "git", Surface: "cli"} })
+
+	// Per-session Surface overrides the resolver surface without mutating store state.
+	if err := s.CreateSession(Session{
+		ID:        "override-resolver",
+		Goal:      "g",
+		Worker:    "w",
+		Status:    "running",
+		CreatedAt: time.Unix(1_700_000_000, 1),
+		Surface:   "mcp",
+	}); err != nil {
+		t.Fatalf("CreateSession(override-resolver): %v", err)
+	}
+	ledgerSession(t, s, "fallback-resolver", 1)
+
+	// Per-session Surface also overrides SetSurface, while empty falls back to SetSurface.
+	s.SetSurface("web")
+	if err := s.CreateSession(Session{
+		ID:        "override-default",
+		Goal:      "g",
+		Worker:    "w",
+		Status:    "running",
+		CreatedAt: time.Unix(1_700_000_000, 2),
+		Surface:   "acp",
+	}); err != nil {
+		t.Fatalf("CreateSession(override-default): %v", err)
+	}
+	ledgerSession(t, s, "fallback-default", 1)
+
+	want := map[string]string{
+		"override-resolver": "mcp",
+		"fallback-resolver": "cli",
+		"override-default":  "acp",
+		"fallback-default":  "web",
+	}
+	for id, wantSurface := range want {
+		led, err := s.LedgerSession(id)
+		if err != nil {
+			t.Fatalf("LedgerSession(%s): %v", id, err)
+		}
+		if led.Surface != wantSurface {
+			t.Errorf("session %s surface = %q, want %q", id, led.Surface, wantSurface)
+		}
+		if led.PrincipalID != "dev@example.com" || led.PrincipalSource != "git" {
+			t.Errorf("session %s principal = %+v, want dev@example.com/git", id, led)
+		}
+		if rep := verifyStored(t, s, id); rep.Status != ledger.StatusVerified {
+			t.Errorf("session %s verify = %+v", id, rep)
+		}
+	}
+
+	t.Run("concurrent two-surface CreateSession", func(t *testing.T) {
+		const perSurface = 25
+		surfaces := []string{"web", "acp"}
+		var wg sync.WaitGroup
+		errs := make(chan error, len(surfaces)*perSurface)
+		for _, surf := range surfaces {
+			for i := 0; i < perSurface; i++ {
+				wg.Add(1)
+				go func(surface string, n int) {
+					defer wg.Done()
+					id := fmt.Sprintf("conc-%s-%d", surface, n)
+					if err := s.CreateSession(Session{
+						ID:        id,
+						Goal:      "g",
+						Worker:    "w",
+						Status:    "running",
+						CreatedAt: time.Unix(1_700_000_100, int64(n)),
+						Surface:   surface,
+					}); err != nil {
+						errs <- fmt.Errorf("CreateSession(%s): %w", id, err)
+					}
+				}(surf, i)
+			}
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		for _, surf := range surfaces {
+			for i := 0; i < perSurface; i++ {
+				id := fmt.Sprintf("conc-%s-%d", surf, i)
+				led, err := s.LedgerSession(id)
+				if err != nil {
+					t.Fatalf("LedgerSession(%s): %v", id, err)
+				}
+				if led.Surface != surf {
+					t.Errorf("session %s surface = %q, want %q", id, led.Surface, surf)
+				}
+				if rep := verifyStored(t, s, id); rep.Status != ledger.StatusVerified {
+					t.Errorf("session %s verify = %+v", id, rep)
+				}
+			}
+		}
+	})
+}
+
 // BenchmarkInsertEvent measures the cost of recording one event, which is on
 // the path of every streamed line of worker output.
 func BenchmarkInsertEvent(b *testing.B) {

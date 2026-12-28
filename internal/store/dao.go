@@ -27,6 +27,11 @@ type Session struct {
 	// was created. Empty when the run had no profile attached. Surfaced by
 	// `uta mode list` (last_used_at + totals) and `uta dash`.
 	ModeName string
+	// Surface overrides the store's default audit surface (cli, shell, mcp,
+	// web, ci, acp) when sealing this session's ledger genesis hash. When
+	// empty, CreateSession falls back to the store's principal/SetSurface
+	// default.
+	Surface string
 }
 
 // Subtask is one decomposed unit dispatched to a provider.
@@ -53,16 +58,18 @@ type Subtask struct {
 }
 
 // CreateSession persists a freshly-started run row. The row is sealed with
-// the process's principal and surface, and its chain starts at the seal's
-// genesis hash (see ledger.go).
+// the process's principal and surface (using sess.Surface when non-empty,
+// otherwise falling back to the store's default), and its chain starts at the
+// seal's genesis hash (see ledger.go).
 func (s *Store) CreateSession(sess Session) error {
 	who := s.principal()
+	surface := nonEmpty(sess.Surface, who.Surface)
 	genesis := ledger.Genesis(ledger.Seal{
 		SessionID:       sess.ID,
 		CreatedAtNano:   sess.CreatedAt.UnixNano(),
 		PrincipalID:     who.ID,
 		PrincipalSource: who.Source,
-		Surface:         who.Surface,
+		Surface:         surface,
 	})
 	_, err := s.DB.Exec(
 		`INSERT INTO sessions (id, goal, worker, planner, status, created_at, workflow_path, meta_json, mode_name,
@@ -71,7 +78,7 @@ func (s *Store) CreateSession(sess Session) error {
 		sess.ID, sess.Goal, sess.Worker, nullable(sess.Planner), sess.Status,
 		sess.CreatedAt.UnixNano(), nullable(sess.WorkflowPath), nonEmpty(sess.MetaJSON, "{}"),
 		nullable(sess.ModeName),
-		who.ID, who.Source, who.Surface, genesis,
+		who.ID, who.Source, surface, genesis,
 	)
 	return err
 }

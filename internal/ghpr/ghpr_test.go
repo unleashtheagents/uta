@@ -43,6 +43,12 @@ func TestView(t *testing.T) {
 	if got := strings.Join((*calls)[1], " "); !strings.HasPrefix(got, "pr view 142 --json ") {
 		t.Errorf("call = %s", got)
 	}
+	if _, err := c.View(context.Background(), "current"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join((*calls)[2], " "); !strings.HasPrefix(got, "pr view --json ") {
+		t.Errorf("with 'current' selector gh must pick the current branch's PR, got: %s", got)
+	}
 }
 
 func TestChecks_ExitCodesCarryTheOutcome(t *testing.T) {
@@ -165,5 +171,80 @@ func TestTailAndCleanLog(t *testing.T) {
 	got := Tail("line one\nline two\nline three\n", 14)
 	if !strings.HasPrefix(got, "...(earlier output cut)...\n") || !strings.HasSuffix(got, "line three\n") || strings.Contains(got, "one") {
 		t.Errorf("Tail = %q", got)
+	}
+}
+
+func TestThreadFingerprintAndFilterNewThreads(t *testing.T) {
+	t1 := ReviewThread{
+		ID:       "PRRT_1",
+		Path:     "internal/a.go",
+		Line:     12,
+		Reviewer: "alice",
+		Body:     "check nil error",
+		Comments: []ReviewComment{
+			{ID: "C1", CreatedAt: "2026-12-01T10:00:00Z", Author: "alice", Body: "check nil error"},
+		},
+	}
+	t1Reply := ReviewThread{
+		ID:       "PRRT_1",
+		Path:     "internal/a.go",
+		Line:     12,
+		Reviewer: "alice",
+		Body:     "check nil error",
+		Comments: []ReviewComment{
+			{ID: "C1", CreatedAt: "2026-12-01T10:00:00Z", Author: "alice", Body: "check nil error"},
+			{ID: "C2", CreatedAt: "2026-12-01T10:05:00Z", Author: "alice", Body: "also wrap it"},
+		},
+	}
+	t1Edited := ReviewThread{
+		ID:       "PRRT_1",
+		Path:     "internal/a.go",
+		Line:     12,
+		Reviewer: "alice",
+		Body:     "check nil error and wrap it",
+		Comments: []ReviewComment{
+			{ID: "C1", CreatedAt: "2026-12-01T10:00:00Z", Author: "alice", Body: "check nil error and wrap it"},
+		},
+	}
+	t2 := ReviewThread{
+		ID:       "PRRT_2",
+		Path:     "internal/b.go",
+		Line:     3,
+		Reviewer: "bob",
+		Body:     "rename variable",
+	}
+
+	fp1 := ThreadFingerprint(t1)
+	if fp1 == "" || fp1 != ThreadFingerprint(t1) {
+		t.Fatalf("fingerprint not stable: %q", fp1)
+	}
+	if fp1 == ThreadFingerprint(t1Reply) {
+		t.Error("new reply comment must change fingerprint")
+	}
+	if fp1 == ThreadFingerprint(t1Edited) {
+		t.Error("edited comment body must change fingerprint")
+	}
+	if fp1 == ThreadFingerprint(t2) {
+		t.Error("distinct threads must have distinct fingerprints")
+	}
+
+	seen := map[string]string{"PRRT_1": fp1}
+	if got := FilterNewThreads([]ReviewThread{t1}, seen); got != nil {
+		t.Fatalf("unchanged thread should be filtered out, got %+v", got)
+	}
+	got := FilterNewThreads([]ReviewThread{t1, t2}, seen)
+	if len(got) != 1 || got[0].ID != "PRRT_2" {
+		t.Fatalf("expected only PRRT_2, got %+v", got)
+	}
+	// Caller owns marking seen; FilterNewThreads must not mutate it.
+	if _, ok := seen["PRRT_2"]; ok {
+		t.Error("FilterNewThreads must not mutate seen map")
+	}
+	got = FilterNewThreads([]ReviewThread{t1Reply}, seen)
+	if len(got) != 1 || got[0].ID != "PRRT_1" {
+		t.Fatalf("thread with new reply should re-surface, got %+v", got)
+	}
+	if FilterNewThreads(nil, seen) != nil {
+		t.Error("empty input should return nil")
 	}
 }

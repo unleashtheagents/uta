@@ -60,6 +60,7 @@ const (
 	ProblemHead      = "head"      // the chain does not end where the session says
 	ProblemUnhashed  = "unhashed"  // events without a hash that the seal does not account for
 	ProblemExpect    = "expect"    // the head differs from the one given with --expect
+	ProblemSignature = "signature" // the detached Ed25519 signature is missing or invalid
 )
 
 // Problem is one finding.
@@ -86,8 +87,12 @@ type Report struct {
 	// with its hash because the payload was redacted.
 	Unchecked int `json:"unchecked"`
 	// Head is the hash the chain ends in.
-	Head     string    `json:"head"`
-	Problems []Problem `json:"problems,omitempty"`
+	Head string `json:"head"`
+	// SignatureVerified is true when a detached Ed25519 signature over this
+	// session's commitment was checked and matched.
+	SignatureVerified bool      `json:"signature_verified,omitempty"`
+	KeyID             string    `json:"key_id,omitempty"`
+	Problems          []Problem `json:"problems,omitempty"`
 }
 
 // Verify checks one session's events against its chain.

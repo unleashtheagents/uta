@@ -209,3 +209,67 @@ func TestBuildTrace_EmptyTrajectory(t *testing.T) {
 		t.Errorf("running session status = %d, want UNSET", spans[0].Status.Code)
 	}
 }
+
+func attrBool(s Span, key string) (bool, bool) {
+	for _, kv := range s.Attributes {
+		if kv.Key == key && kv.Value.BoolValue != nil {
+			return *kv.Value.BoolValue, true
+		}
+	}
+	return false, false
+}
+
+func TestBuildTrace_LedgerAndPrincipalAttributes(t *testing.T) {
+	sess, subtasks, events := sampleSession()
+	head := strings.Repeat("c", 64)
+	led := store.LedgerSession{
+		ID:              sess.ID,
+		Head:            head,
+		Count:           8,
+		PrincipalID:     "ci-bot",
+		PrincipalSource: "env",
+		Surface:         "ci",
+	}
+	extra := append(LedgerAttributes(led), LedgerSignatureAttributes("0123456789abcdef")...)
+	spans := allSpans(BuildTrace(sess, subtasks, events, extra...))
+	root := findSpan(t, spans, "invoke_agent uta")
+
+	if v, ok := attrString(root, AttrLedgerHead); !ok || v != head {
+		t.Errorf("%s = %q (ok=%v), want %q", AttrLedgerHead, v, ok, head)
+	}
+	if v, ok := attrInt(root, AttrLedgerEvents); !ok || v != "8" {
+		t.Errorf("%s = %q (ok=%v), want 8", AttrLedgerEvents, v, ok)
+	}
+	if v, ok := attrString(root, AttrPrincipalID); !ok || v != "ci-bot" {
+		t.Errorf("%s = %q (ok=%v), want ci-bot", AttrPrincipalID, v, ok)
+	}
+	if v, ok := attrString(root, AttrPrincipalSource); !ok || v != "env" {
+		t.Errorf("%s = %q (ok=%v), want env", AttrPrincipalSource, v, ok)
+	}
+	if v, ok := attrString(root, AttrPrincipalSurface); !ok || v != "ci" {
+		t.Errorf("%s = %q (ok=%v), want ci", AttrPrincipalSurface, v, ok)
+	}
+	if v, ok := attrString(root, AttrSurface); !ok || v != "ci" {
+		t.Errorf("%s = %q (ok=%v), want ci", AttrSurface, v, ok)
+	}
+	if v, ok := attrBool(root, AttrLedgerSigned); !ok || !v {
+		t.Errorf("%s = %v (ok=%v), want true", AttrLedgerSigned, v, ok)
+	}
+	if v, ok := attrString(root, AttrLedgerKeyID); !ok || v != "0123456789abcdef" {
+		t.Errorf("%s = %q (ok=%v)", AttrLedgerKeyID, v, ok)
+	}
+
+	// Non-env principal (git/os) omits uta.principal.id while preserving source and surface.
+	gitAttrs := PrincipalAttributes("dev@example.com", "git", "cli")
+	for _, kv := range gitAttrs {
+		if kv.Key == AttrPrincipalID {
+			t.Fatal("git-sourced principal id must not be emitted into OTLP attributes")
+		}
+	}
+	if LedgerAttributes(store.LedgerSession{ID: "legacy"}) != nil {
+		t.Fatal("unchained session must return nil LedgerAttributes")
+	}
+	if LedgerSignatureAttributes("") != nil {
+		t.Fatal("empty keyID must return nil LedgerSignatureAttributes")
+	}
+}

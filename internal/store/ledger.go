@@ -43,8 +43,12 @@ func (s *Store) SetPrincipal(resolve func() Principal) {
 	s.who.resolved = false
 }
 
-// SetSurface names the way sessions of this process are started. It
+// SetSurface names the default way sessions of this process are started. It
 // overrides the surface the resolver reports.
+//
+// Deprecated: for concurrent multi-surface callers, set Session.Surface on
+// CreateSession instead so concurrent surfaces cannot overwrite each other.
+// Retained as a backwards-compatibility default when Session.Surface is empty.
 func (s *Store) SetSurface(surface string) {
 	s.who.mu.Lock()
 	defer s.who.mu.Unlock()

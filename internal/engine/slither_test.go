@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -174,6 +176,78 @@ func TestParseSlither_PrependedBanner(t *testing.T) {
 	}
 	if len(got) == 0 {
 		t.Fatalf("expected findings extracted past the banner, got none")
+	}
+}
+
+func TestParseSlither_ReentrancyFixtureAndShortFilenameFallback(t *testing.T) {
+	fixturePath := filepath.Join("..", "..", "tests", "fixtures", "contracts", "reentrancy.sol")
+	srcBytes, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read reentrancy.sol fixture (%s): %v", fixturePath, err)
+	}
+	src := string(srcBytes)
+	if !strings.Contains(src, "contract ReentrancyVault") {
+		t.Fatalf("reentrancy.sol missing ReentrancyVault contract declaration")
+	}
+	callIdx := strings.Index(src, ".call{value: bal}")
+	zeroIdx := strings.Index(src, "balances[msg.sender] = 0")
+	if callIdx < 0 || zeroIdx < 0 || callIdx >= zeroIdx {
+		t.Fatalf("reentrancy.sol must perform external call before zeroing balance (callIdx=%d zeroIdx=%d)", callIdx, zeroIdx)
+	}
+
+	reentrancyReport := `{
+	  "success": true,
+	  "error": null,
+	  "results": {
+	    "detectors": [
+	      {
+	        "check": "reentrancy-eth",
+	        "impact": "High",
+	        "confidence": "Medium",
+	        "description": "Reentrancy in ReentrancyVault.withdrawAll() (tests/fixtures/contracts/reentrancy.sol#29-35)",
+	        "elements": [
+	          {
+	            "type": "function",
+	            "name": "withdrawAll",
+	            "source_mapping": {
+	              "filename_short": "tests/fixtures/contracts/reentrancy.sol",
+	              "lines": [29, 30, 31, 32, 33, 34, 35]
+	            }
+	          }
+	        ]
+	      },
+	      {
+	        "check": "arbitrary-send-eth",
+	        "impact": "High",
+	        "confidence": "",
+	        "description": "ReentrancyVault.sweep(address) sends eth to arbitrary user",
+	        "elements": [
+	          {
+	            "type": "function",
+	            "name": "sweep",
+	            "source_mapping": {
+	              "filename_relative": "tests/fixtures/contracts/reentrancy.sol",
+	              "lines": [38, 39, 40, 41]
+	            }
+	          }
+	        ]
+	      }
+	    ]
+	  }
+	}`
+
+	findings, err := parseSlither("slither", reentrancyReport, "")
+	if err != nil {
+		t.Fatalf("parseSlither(reentrancyReport): %v", err)
+	}
+	if len(findings) != 2 {
+		t.Fatalf("len(findings) = %d, want 2: %+v", len(findings), findings)
+	}
+	if findings[0].File != "tests/fixtures/contracts/reentrancy.sol" || findings[0].Line != 29 || findings[0].Severity != SevHigh {
+		t.Errorf("findings[0] = %+v, want file=tests/fixtures/contracts/reentrancy.sol line=29 severity=high", findings[0])
+	}
+	if findings[1].Title != "arbitrary-send-eth" {
+		t.Errorf("findings[1].Title = %q, want bare check name when confidence is empty", findings[1].Title)
 	}
 }
 

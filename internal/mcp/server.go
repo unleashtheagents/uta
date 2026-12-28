@@ -1,20 +1,13 @@
-// Package mcp implements a minimal MCP (Model Context Protocol) server over
-// stdio. The wire is JSON-RPC 2.0 with line-delimited messages on stdin/
-// stdout. Spec: https://spec.modelcontextprotocol.io.
+// Package mcp implements a Model Context Protocol (MCP) server and client
+// over stdio and Streamable HTTP. Spec: https://modelcontextprotocol.io.
 //
-// Scope of this package:
-//   - initialize          (handshake, capabilities)
-//   - notifications/initialized  (no-op ack)
-//   - tools/list          (advertise registered tools)
-//   - tools/call          (execute one)
-//   - ping                (keep-alive)
-//
-// Resources and prompts are out of scope for v0.7.0 — they can land later
-// without breaking the wire shape.
-//
-// The package is provider-agnostic: a Server is a registry of typed Tool
-// handlers. Whoever wires the server (cmd/uta/serve.go) decides which
-// uta-specific tools to expose.
+// Supported methods:
+//   - initialize / notifications/initialized
+//   - ping / shutdown / notifications/cancelled
+//   - tools/list, tools/call
+//   - resources/list, resources/templates/list, resources/read
+//   - prompts/list, prompts/get
+//   - elicitation/create (bidirectional server-to-client request)
 package mcp
 
 import (
@@ -24,22 +17,25 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
-// ProtocolVersion is what we advertise. MCP has bumped versions across the
-// year — 2024-11-05 and 2025-03-26 are widely supported by clients today.
-const ProtocolVersion = "2024-11-05"
+// Protocol versions advertised and accepted during initialize negotiation.
+const (
+	ProtocolVersion       = "2025-11-25"
+	ProtocolVersion202506 = "2025-06-18"
+	ProtocolVersion202503 = "2025-03-26"
+	ProtocolVersionLegacy = "2024-11-05"
+)
 
-// JSON-RPC 2.0 message envelope. Either id or method (or both) determines
-// shape — request has id+method, notification has only method, response has
-// id + (result|error).
+// Message is the JSON-RPC 2.0 envelope. Either id or method (or both)
+// determines shape: request has id+method, notification has only method,
+// response has id + (result|error).
 type Message struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"` // null|number|string per JSON-RPC 2.0
+	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method,omitempty"`
 	Params  json.RawMessage `json:"params,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
@@ -55,20 +51,20 @@ type RPCError struct {
 
 // Standard JSON-RPC 2.0 + MCP-specific codes.
 const (
-	CodeParseError     = -32700
-	CodeInvalidRequest = -32600
-	CodeMethodNotFound = -32601
-	CodeInvalidParams  = -32602
-	CodeInternalError  = -32603
-	// MCP-specific (advisory; clients tolerate plain JSON-RPC codes).
-	CodeToolError = -32000
+	CodeParseError       = -32700
+	CodeInvalidRequest   = -32600
+	CodeMethodNotFound   = -32601
+	CodeInvalidParams    = -32602
+	CodeInternalError    = -32603
+	CodeToolError        = -32000
+	CodeResourceNotFound = -32002
 )
 
 // Tool is one capability advertised to clients.
 type Tool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"inputSchema"` // JSON Schema draft-07; use json.RawMessage so the operator can paste it verbatim
+	InputSchema json.RawMessage `json:"inputSchema"`
 }
 
 // ToolResult is what a Handler returns. Content is the structured payload
@@ -79,8 +75,7 @@ type ToolResult struct {
 	IsError bool      `json:"isError,omitempty"`
 }
 
-// Content is one chunk inside a ToolResult. Only "text" type is implemented
-// for v0.7.0; "image" / "resource" can be added without breaking callers.
+// Content is one chunk inside a ToolResult or PromptMessage.
 type Content struct {
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
@@ -100,36 +95,53 @@ func ErrorResult(s string) ToolResult {
 // Handler is the function a registered Tool runs.
 type Handler func(ctx context.Context, args json.RawMessage) ToolResult
 
-// Server is a registry of tools served over a JSON-RPC stdio connection.
+// Server is a registry of tools, resources, and prompts served over stdio
+// or Streamable HTTP.
 type Server struct {
 	name    string
 	version string
 
-	mu          sync.RWMutex
-	tools       []Tool
-	handlers    map[string]Handler
-	initialized bool
+	mu                sync.RWMutex
+	tools             []Tool
+	handlers          map[string]Handler
+	resources         []Resource
+	resourceHandlers  map[string]ResourceHandler
+	resourceLister    ResourceListFunc
+	resourceTemplates []ResourceTemplate
+	templateHandlers  map[string]ResourceTemplateHandler
+	prompts           []Prompt
+	promptHandlers    map[string]PromptHandler
+	promptListFn      PromptListFunc
+	promptGetFn       PromptGetFunc
+	initialized       bool
 
-	// activeMu guards the in-flight request table used for cancellation.
-	// Keys are the canonical (whitespace-trimmed) JSON form of the request
-	// id, so a number id `7` and the cancellation params' `"requestId": 7`
-	// both normalize to `7` and find each other.
 	activeMu sync.Mutex
 	active   map[string]context.CancelFunc
 
-	// writeMu serializes encoder writes so concurrent tool-call goroutines
-	// and the main read loop don't interleave bytes on the wire.
 	writeMu sync.Mutex
+
+	clientReqMu     sync.Mutex
+	nextClientReqID atomic.Int64
+	pendingClient   map[string]chan *Message
+	defaultSession  *mcpSession
+
+	httpMu       sync.Mutex
+	httpSessions map[string]*httpSessionState
 }
 
 // NewServer constructs an empty server. The advertised name and version
 // appear in the initialize response.
 func NewServer(name, version string) *Server {
 	return &Server{
-		name:     name,
-		version:  version,
-		handlers: map[string]Handler{},
-		active:   map[string]context.CancelFunc{},
+		name:             name,
+		version:          version,
+		handlers:         map[string]Handler{},
+		resourceHandlers: map[string]ResourceHandler{},
+		templateHandlers: map[string]ResourceTemplateHandler{},
+		promptHandlers:   map[string]PromptHandler{},
+		active:           map[string]context.CancelFunc{},
+		pendingClient:    map[string]chan *Message{},
+		httpSessions:     map[string]*httpSessionState{},
 	}
 }
 
@@ -143,12 +155,10 @@ func (s *Server) RegisterTool(t Tool, h Handler) error {
 		return errors.New("tool handler is nil")
 	}
 	if len(t.InputSchema) == 0 {
-		// Provide a permissive default schema.
 		t.InputSchema = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":true}`)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Replace existing entry with the same name.
 	replaced := false
 	for i := range s.tools {
 		if s.tools[i].Name == t.Name {
@@ -174,49 +184,61 @@ func (s *Server) ToolCount() int {
 // Serve reads JSON-RPC messages from r (one per line), dispatches them, and
 // writes responses to w. Returns when r is closed, ctx is done, or an
 // unrecoverable error occurs.
-//
-// tools/call requests run in their own goroutine so the read loop stays
-// responsive — a `notifications/cancelled` arriving mid-call can be observed
-// and acted on immediately. Other methods are fast enough to dispatch inline.
-// Serve waits for any in-flight tool calls to finish before returning so the
-// caller doesn't leak goroutines.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1024*1024), 16*1024*1024)
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "")
-	// writeErr captures the first failure from enc.Encode. Once set, further
-	// writes are skipped (the client is unreachable) and the read loop exits
-	// rather than silently processing requests whose responses can't be
-	// delivered. Guarded by writeMu, which already serializes encoder access.
+
 	var writeErr error
-	write := func(msg *Message) {
+	writeMsg := func(msg *Message) error {
 		if msg == nil {
-			return
+			return nil
 		}
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
 		if writeErr != nil {
-			return
+			return writeErr
 		}
 		if err := enc.Encode(msg); err != nil {
 			writeErr = err
+			return err
 		}
+		return nil
+	}
+	write := func(msg *Message) {
+		_ = writeMsg(msg)
 	}
 	peekWriteErr := func() error {
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
 		return writeErr
 	}
+
+	stdioSess := &mcpSession{
+		id:      "stdio",
+		proto:   ProtocolVersion,
+		writeFn: writeMsg,
+	}
+	s.setDefaultSession(stdioSess)
+	defer func() {
+		s.clearDefaultSession(stdioSess)
+		s.failPendingClient(errors.New("mcp server: stdio closed"))
+	}()
+
 	var wg sync.WaitGroup
 	for sc.Scan() {
 		select {
 		case <-ctx.Done():
+			s.cancelAllActive()
+			s.failPendingClient(ctx.Err())
 			wg.Wait()
 			return ctx.Err()
 		default:
 		}
 		if err := peekWriteErr(); err != nil {
+			s.cancelAllActive()
+			s.failPendingClient(err)
 			wg.Wait()
 			return err
 		}
@@ -226,15 +248,16 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 		var msg Message
 		if err := json.Unmarshal(raw, &msg); err != nil {
-			// We can't reply with a real id; send a generic parse error.
 			write(errorResponse(json.RawMessage("null"), CodeParseError, "parse error: "+err.Error()))
 			continue
 		}
-		// Cancellable requests get their own goroutine. Registration must
-		// happen *before* dispatch so a cancellation notification arriving on
-		// the very next line still finds an entry to cancel.
+		// Client response to a server-initiated request (e.g. elicitation/create).
+		if msg.Method == "" && len(msg.ID) > 0 && string(msg.ID) != "null" {
+			s.deliverClientResponse(&msg)
+			continue
+		}
 		if msg.Method == "tools/call" && len(msg.ID) > 0 && string(msg.ID) != "null" {
-			callCtx, cancel := context.WithCancel(ctx)
+			callCtx, cancel := context.WithCancel(withSession(ctx, stdioSess))
 			s.registerActive(msg.ID, cancel)
 			wg.Add(1)
 			go func(m Message) {
@@ -244,8 +267,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			}(msg)
 			continue
 		}
-		write(s.handle(ctx, msg))
+		write(s.handleWithSession(ctx, stdioSess, msg))
 	}
+	s.failPendingClient(errors.New("mcp server: input stream closed"))
 	wg.Wait()
 	if err := sc.Err(); err != nil && !errors.Is(err, io.EOF) {
 		return err
@@ -253,24 +277,27 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	return peekWriteErr()
 }
 
-// handle dispatches one incoming message. Returns the response to write, or
-// nil for notifications.
+// handle dispatches one incoming message using the server's default session.
 func (s *Server) handle(ctx context.Context, msg Message) *Message {
+	return s.handleWithSession(ctx, s.getDefaultSession(), msg)
+}
+
+func (s *Server) handleWithSession(ctx context.Context, sess *mcpSession, msg Message) *Message {
+	if sess != nil {
+		ctx = withSession(ctx, sess)
+	}
 	isNotification := len(msg.ID) == 0 || string(msg.ID) == "null"
 	switch msg.Method {
 	case "initialize":
 		s.mu.Lock()
 		s.initialized = true
 		s.mu.Unlock()
-		return s.initializeResponse(msg.ID, msg.Params)
+		return s.initializeResponseForSession(sess, msg.ID, msg.Params)
 
 	case "notifications/initialized", "initialized":
-		// Notification — no response.
 		return nil
 
 	case "notifications/cancelled", "$/cancelRequest":
-		// Spec method is "notifications/cancelled"; "$/cancelRequest" is the
-		// LSP-style alias some older clients still send.
 		s.cancelByParams(msg.Params)
 		return nil
 
@@ -282,6 +309,21 @@ func (s *Server) handle(ctx context.Context, msg Message) *Message {
 
 	case "tools/call":
 		return s.toolsCallResponse(ctx, msg.ID, msg.Params)
+
+	case "resources/list":
+		return s.resourcesListResponse(ctx, msg.ID)
+
+	case "resources/templates/list":
+		return s.resourceTemplatesListResponse(msg.ID)
+
+	case "resources/read":
+		return s.resourcesReadResponse(ctx, msg.ID, msg.Params)
+
+	case "prompts/list":
+		return s.promptsListResponse(ctx, msg.ID)
+
+	case "prompts/get":
+		return s.promptsGetResponse(ctx, msg.ID, msg.Params)
 
 	case "shutdown":
 		return &Message{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage(`{}`)}
@@ -312,17 +354,84 @@ type initializeResult struct {
 	} `json:"serverInfo"`
 }
 
+func negotiateProtocolVersion(requested string) string {
+	switch strings.TrimSpace(requested) {
+	case ProtocolVersionLegacy:
+		return ProtocolVersionLegacy
+	case ProtocolVersion202503:
+		return ProtocolVersion202503
+	case ProtocolVersion202506:
+		return ProtocolVersion202506
+	case ProtocolVersion:
+		return ProtocolVersion
+	default:
+		return ProtocolVersion
+	}
+}
+
+func isSupportedProtocolVersion(v string) bool {
+	switch strings.TrimSpace(v) {
+	case ProtocolVersion, ProtocolVersion202506, ProtocolVersion202503, ProtocolVersionLegacy:
+		return true
+	default:
+		return false
+	}
+}
+
+func capEnabled(v any) bool {
+	if v == nil {
+		return false
+	}
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return true
+}
+
+func parseElicitationCapabilities(caps map[string]any) (form, urlMode bool) {
+	if caps == nil {
+		return false, false
+	}
+	raw, ok := caps["elicitation"]
+	if !ok || raw == nil {
+		return false, false
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return false, false
+	}
+	if len(m) == 0 {
+		// Per MCP spec, empty capabilities.elicitation ({}) implies form mode.
+		return true, false
+	}
+	return capEnabled(m["form"]), capEnabled(m["url"])
+}
+
 func (s *Server) initializeResponse(id, paramsRaw json.RawMessage) *Message {
-	// We don't strictly need the client params, but parsing them is good
-	// hygiene + lets us echo back a sensible protocolVersion negotiation.
+	return s.initializeResponseForSession(s.getDefaultSession(), id, paramsRaw)
+}
+
+func (s *Server) initializeResponseForSession(sess *mcpSession, id, paramsRaw json.RawMessage) *Message {
 	var p initializeParams
 	if len(paramsRaw) > 0 {
 		_ = json.Unmarshal(paramsRaw, &p)
 	}
+	negotiated := negotiateProtocolVersion(p.ProtocolVersion)
+	elicitForm, elicitURL := parseElicitationCapabilities(p.Capabilities)
+	if sess != nil {
+		sess.setNegotiated(negotiated, elicitForm, elicitURL)
+	}
 	result := initializeResult{
-		ProtocolVersion: ProtocolVersion,
+		ProtocolVersion: negotiated,
 		Capabilities: map[string]any{
 			"tools": map[string]any{
+				"listChanged": false,
+			},
+			"resources": map[string]any{
+				"subscribe":   false,
+				"listChanged": false,
+			},
+			"prompts": map[string]any{
 				"listChanged": false,
 			},
 		},
@@ -341,13 +450,14 @@ func (s *Server) toolsListResponse(id json.RawMessage) *Message {
 	tools := make([]Tool, len(s.tools))
 	copy(tools, s.tools)
 	s.mu.RUnlock()
+	if tools == nil {
+		tools = []Tool{}
+	}
 	type body struct {
 		Tools []Tool `json:"tools"`
 	}
 	b, err := json.Marshal(body{Tools: tools})
 	if err != nil {
-		// Most realistic trigger: a registered Tool's InputSchema RawMessage
-		// is not valid JSON, so its MarshalJSON rejects the bytes.
 		return errorResponse(id, CodeInternalError, "marshal tools list: "+err.Error())
 	}
 	return &Message{JSONRPC: "2.0", ID: id, Result: b}
@@ -369,11 +479,6 @@ func (s *Server) toolsCallResponse(ctx context.Context, id, paramsRaw json.RawMe
 	if !ok {
 		return errorResponse(id, CodeMethodNotFound, "unknown tool: "+p.Name)
 	}
-	// Tool-level failures are returned as ToolResult.IsError rather than
-	// JSON-RPC errors, per MCP convention. A panicking handler shouldn't
-	// kill the server — and must not silently return nil either, since
-	// handle's caller treats a nil response as a notification and writes
-	// nothing, leaving the client hanging forever on its request id.
 	defer func() {
 		if r := recover(); r != nil {
 			resp = errorResponse(id, CodeInternalError, fmt.Sprintf("tool panicked: %v", r))
@@ -391,8 +496,6 @@ func (s *Server) toolsCallResponse(ctx context.Context, id, paramsRaw json.RawMe
 	return &Message{JSONRPC: "2.0", ID: id, Result: b}
 }
 
-// registerActive records the cancel function for an in-flight request so a
-// later notifications/cancelled can interrupt it.
 func (s *Server) registerActive(id json.RawMessage, cancel context.CancelFunc) {
 	key := idKey(id)
 	if key == "" {
@@ -400,8 +503,6 @@ func (s *Server) registerActive(id json.RawMessage, cancel context.CancelFunc) {
 		return
 	}
 	s.activeMu.Lock()
-	// If a client reuses an id while the prior request is still running,
-	// cancel the stale one rather than silently leaking its cancel func.
 	if prev, ok := s.active[key]; ok {
 		prev()
 	}
@@ -409,8 +510,6 @@ func (s *Server) registerActive(id json.RawMessage, cancel context.CancelFunc) {
 	s.activeMu.Unlock()
 }
 
-// removeActive clears the entry for a request that has finished on its own.
-// Safe to call even if the entry is already gone (e.g. cancelByParams beat us).
 func (s *Server) removeActive(id json.RawMessage) {
 	key := idKey(id)
 	if key == "" {
@@ -421,14 +520,21 @@ func (s *Server) removeActive(id json.RawMessage) {
 	s.activeMu.Unlock()
 }
 
+func (s *Server) cancelAllActive() {
+	s.activeMu.Lock()
+	active := s.active
+	s.active = map[string]context.CancelFunc{}
+	s.activeMu.Unlock()
+	for _, cancel := range active {
+		cancel()
+	}
+}
+
 type cancelParams struct {
 	RequestID json.RawMessage `json:"requestId"`
 	Reason    string          `json:"reason,omitempty"`
 }
 
-// cancelByParams looks up the active request named in a notifications/cancelled
-// payload and invokes its context cancel. Unknown or already-finished ids are
-// silently ignored — the spec treats cancellation as advisory.
 func (s *Server) cancelByParams(raw json.RawMessage) {
 	if len(raw) == 0 {
 		return
@@ -452,9 +558,6 @@ func (s *Server) cancelByParams(raw json.RawMessage) {
 	}
 }
 
-// idKey normalizes a JSON-RPC id (number or quoted string) into a stable
-// map key so the cancel notification's `requestId` matches the originating
-// request's `id` regardless of encoding choices on either side.
 func idKey(raw json.RawMessage) string {
 	s := strings.TrimSpace(string(raw))
 	if s == "" || s == "null" {
@@ -477,119 +580,8 @@ func errorResponse(id json.RawMessage, code int, message string) *Message {
 	}
 }
 
-// ArgError helps tool handlers report "you sent garbage" without losing the
-// distinction from "uta couldn't reach claude."
+// ArgError helps tool handlers report invalid arguments without losing the
+// distinction from transport errors.
 func ArgError(format string, a ...any) ToolResult {
 	return ErrorResult(fmt.Sprintf("invalid arguments: "+format, a...))
-}
-
-// ServeHTTP implements MCP Streamable HTTP (2025-03-26 / 2025-06-18):
-//   - POST accepts a single JSON-RPC 2.0 message or a JSON array batch,
-//     returning 202 Accepted when all messages are notifications or 200 OK
-//     application/json with the response(s).
-//   - GET returns server metadata JSON (or 200 text/event-stream keepalive
-//     when Accept requests text/event-stream).
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil {
-			http.Error(w, "invalid origin", http.StatusForbidden)
-			return
-		}
-		host := u.Hostname()
-		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-			http.Error(w, "cross-origin MCP request denied", http.StatusForbidden)
-			return
-		}
-	}
-
-	switch r.Method {
-	case http.MethodGet:
-		if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, ": uta mcp stream ready\n\n")
-			if fl, ok := w.(http.Flusher); ok {
-				fl.Flush()
-			}
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"name":            s.name,
-			"version":         s.version,
-			"protocolVersion": ProtocolVersion,
-			"transport":       "streamable-http",
-			"tools":           s.ToolCount(),
-		})
-
-	case http.MethodDelete:
-		w.WriteHeader(http.StatusNoContent)
-
-	case http.MethodPost:
-		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		trimmed := strings.TrimSpace(string(body))
-		if trimmed == "" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(errorResponse(json.RawMessage("null"), CodeParseError, "empty request body"))
-			return
-		}
-
-		if strings.HasPrefix(trimmed, "[") {
-			var batch []Message
-			if err := json.Unmarshal([]byte(trimmed), &batch); err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(errorResponse(json.RawMessage("null"), CodeParseError, "parse batch: "+err.Error()))
-				return
-			}
-			var responses []*Message
-			for _, msg := range batch {
-				if resp := s.dispatchHTTPMessage(r.Context(), msg); resp != nil {
-					responses = append(responses, resp)
-				}
-			}
-			if len(responses) == 0 {
-				w.WriteHeader(http.StatusAccepted)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(responses)
-			return
-		}
-
-		var msg Message
-		if err := json.Unmarshal([]byte(trimmed), &msg); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(errorResponse(json.RawMessage("null"), CodeParseError, "parse error: "+err.Error()))
-			return
-		}
-		resp := s.dispatchHTTPMessage(r.Context(), msg)
-		if resp == nil {
-			w.WriteHeader(http.StatusAccepted)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
-
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
-func (s *Server) dispatchHTTPMessage(ctx context.Context, msg Message) *Message {
-	if msg.Method == "tools/call" && len(msg.ID) > 0 && string(msg.ID) != "null" {
-		callCtx, cancel := context.WithCancel(ctx)
-		s.registerActive(msg.ID, cancel)
-		defer s.removeActive(msg.ID)
-		return s.toolsCallResponse(callCtx, msg.ID, msg.Params)
-	}
-	return s.handle(ctx, msg)
 }

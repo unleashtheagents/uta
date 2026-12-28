@@ -1,18 +1,21 @@
-// Package ghpr reads the state of a pull request and its CI checks through
-// the GitHub CLI. It only asks questions; it never changes anything on
-// GitHub. Everything goes through `gh`, so authentication, enterprise hosts
-// and repository selection are whatever the user has already set up.
+// Package ghpr wraps the GitHub CLI (gh) for pull request inspection, CI check
+// logs, review thread synchronization, and stacked pull request workflows.
+// Everything goes through `gh`, so authentication, enterprise hosts and
+// repository selection are whatever the user has already set up.
 package ghpr
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -83,9 +86,20 @@ type PR struct {
 	IsCrossRepository bool `json:"isCrossRepository"`
 }
 
+// NormalizeSelector maps "" and "current" to "", which tells gh to operate on
+// the pull request of the checked-out branch.
+func NormalizeSelector(selector string) string {
+	s := strings.TrimSpace(selector)
+	if strings.EqualFold(s, "current") {
+		return ""
+	}
+	return s
+}
+
 // View returns the pull request selector names: a number, a URL or a branch.
-// An empty selector means the pull request of the current branch.
+// An empty selector (or "current") means the pull request of the current branch.
 func (c *Client) View(ctx context.Context, selector string) (*PR, error) {
+	selector = NormalizeSelector(selector)
 	args := []string{"pr", "view"}
 	if selector != "" {
 		args = append(args, selector)
@@ -241,4 +255,54 @@ func CleanLog(log string) string {
 		lines[i] = strings.TrimRight(logPrefix.ReplaceAllString(line, ""), "\r")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// ThreadFingerprint returns a stable digest of a review thread's current state
+// (ID, location, and every comment's ID, timestamp, author, and body). Poll
+// loops use it to skip unchanged threads they already handled while
+// re-surfacing threads that receive new replies or edited comments.
+func ThreadFingerprint(t ReviewThread) string {
+	h := sha256.New()
+	writeField := func(s string) {
+		_, _ = h.Write([]byte(strconv.Itoa(len(s))))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	writeField(t.ID)
+	writeField(t.Path)
+	writeField(strconv.Itoa(t.Line))
+	writeField(strconv.FormatBool(t.IsOutdated))
+	if len(t.Comments) > 0 {
+		for _, cm := range t.Comments {
+			writeField(cm.ID)
+			writeField(cm.CreatedAt)
+			writeField(cm.Author)
+			writeField(cm.Body)
+		}
+	} else {
+		writeField(t.Reviewer)
+		writeField(t.Body)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// FilterNewThreads returns unresolved review threads whose current fingerprint
+// differs from seen[thread.ID]. It does not mutate seen so callers mark threads
+// handled only after addressing them successfully.
+func FilterNewThreads(threads []ReviewThread, seen map[string]string) []ReviewThread {
+	if len(threads) == 0 {
+		return nil
+	}
+	out := make([]ReviewThread, 0, len(threads))
+	for _, t := range threads {
+		if seen != nil && seen[t.ID] == ThreadFingerprint(t) {
+			continue
+		}
+		out = append(out, t)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

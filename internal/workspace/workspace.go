@@ -86,6 +86,9 @@ type Workspace struct {
 	Dir string
 	// Base is the snapshot commit the checkout started from.
 	Base string
+	// Bootstrap summarizes what .worktreeinclude (and any opt-in setup command)
+	// did when the workspace was created.
+	Bootstrap BootstrapResult
 
 	metaPath string
 	// ignoredBaseline holds the ignored paths present when MarkBaseline
@@ -290,17 +293,29 @@ func (m *Manager) Shadow() bool { return m.gitDir != "" }
 
 // Create snapshots the main tree as it is right now — committed, modified
 // and untracked files alike — and checks the snapshot out into a new
-// workspace.
+// workspace. If .worktreeinclude exists at the repository root, matched
+// local/gitignored files are safely copied into the new worktree without
+// overwriting existing files. No setup commands are executed automatically.
 func (m *Manager) Create(ctx context.Context, name string) (*Workspace, error) {
+	ws, _, err := m.CreateWithOptions(ctx, name, WorktreeBootstrapOptions{})
+	return ws, err
+}
+
+// CreateWithOptions creates a workspace like Create, applies .worktreeinclude
+// unless opts.DisableInclude is set, and runs opts.SetupCmd when explicitly
+// provided by the caller. If bootstrap or setup fails after checkout, the
+// created workspace (with metadata recorded for cleanup) is returned alongside
+// the BootstrapResult and error.
+func (m *Manager) CreateWithOptions(ctx context.Context, name string, opts WorktreeBootstrapOptions) (*Workspace, BootstrapResult, error) {
 	base, wsName, dir, err := m.reserve(ctx, name)
 	if err != nil {
-		return nil, err
+		return nil, BootstrapResult{}, err
 	}
 	// The checkout runs outside the lock: it only reads the snapshot, so
 	// several workspaces can be populated at once.
 	if _, err := m.mainGit(ctx, m.top, nil, nil, "worktree", "add", "--detach", dir, base); err != nil {
 		_ = os.Remove(dir)
-		return nil, fmt.Errorf("workspace: create %s: %w", wsName, err)
+		return nil, BootstrapResult{}, fmt.Errorf("workspace: create %s: %w", wsName, err)
 	}
 	ws := &Workspace{
 		Name:     wsName,
@@ -314,7 +329,7 @@ func (m *Manager) Create(ctx context.Context, name string) (*Workspace, error) {
 		// The subdirectory holds no tracked file yet: it still has to exist
 		// for the worker to start in it.
 		if err := os.MkdirAll(ws.Dir, 0o755); err != nil {
-			return nil, fmt.Errorf("workspace: %w", err)
+			return nil, BootstrapResult{}, fmt.Errorf("workspace: %w", err)
 		}
 	}
 	info := Info{
@@ -324,7 +339,23 @@ func (m *Manager) Create(ctx context.Context, name string) (*Workspace, error) {
 	if data, jerr := json.MarshalIndent(info, "", "  "); jerr == nil {
 		_ = os.WriteFile(ws.metaPath, data, 0o644)
 	}
-	return ws, nil
+
+	bRes, bErr := ApplyWorktreeIncludeWithOptions(m.top, ws.Root, opts)
+	ws.Bootstrap = bRes
+	if bErr != nil {
+		return ws, bRes, bErr
+	}
+	if strings.TrimSpace(opts.SetupCmd) != "" {
+		setupOpts := opts
+		setupOpts.Env = append(append([]string(nil), "UTA_MAIN_WORKDIR="+m.root), opts.Env...)
+		sRes, sErr := RunSetupCommandWithOptions(ctx, ws.Dir, setupOpts)
+		bRes.Setup = &sRes
+		ws.Bootstrap = bRes
+		if sErr != nil {
+			return ws, bRes, sErr
+		}
+	}
+	return ws, bRes, nil
 }
 
 // reserve takes the snapshot and claims an empty directory for the

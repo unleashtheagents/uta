@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -319,7 +320,7 @@ func TestLedgerAttributesInTelemetry(t *testing.T) {
 	declared := base
 	declared.PrincipalID, declared.PrincipalSource = "release-bot", "env"
 	attrs := otel.LedgerAttributes(declared)
-	for _, key := range []string{"uta.ledger.head", "uta.ledger.events", "uta.surface", "uta.principal.source", "uta.principal.id"} {
+	for _, key := range []string{"uta.ledger.head", "uta.ledger.events", "uta.surface", "uta.principal.surface", "uta.principal.source", "uta.principal.id"} {
 		if !find(attrs, key) {
 			t.Errorf("declared principal: attribute %s missing", key)
 		}
@@ -337,5 +338,91 @@ func TestLedgerAttributesInTelemetry(t *testing.T) {
 
 	if got := otel.LedgerAttributes(store.LedgerSession{ID: "old"}); got != nil {
 		t.Errorf("an unchained session has no ledger attributes, got %v", got)
+	}
+}
+
+func TestLedgerKeygenSignAndVerify(t *testing.T) {
+	home := ledgerHome(t)
+	recordSession(t, "sign1111", 3, time.Unix(1_700_000_000, 0))
+	recordSession(t, "unsig222", 2, time.Unix(1_700_000_010, 0))
+
+	out, code, err := runLedger(t, "keygen", "--json")
+	if err != nil || code != 0 {
+		t.Fatalf("keygen: code=%d err=%v\n%s", code, err, out)
+	}
+	var keyMeta struct {
+		KeyID          string `json:"key_id"`
+		PrivateKeyPath string `json:"private_key_path"`
+		PublicKeyPath  string `json:"public_key_path"`
+		PublicKeyHex   string `json:"public_key_hex"`
+	}
+	if err := json.Unmarshal([]byte(out), &keyMeta); err != nil || len(keyMeta.KeyID) != 16 {
+		t.Fatalf("keygen json: %v\n%s", err, out)
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(keyMeta.PrivateKeyPath)
+		if err != nil {
+			t.Fatalf("stat signing.key: %v", err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Errorf("signing.key mode = %04o, want 0600", st.Mode().Perm())
+		}
+	}
+
+	// Refuses overwrite without --force; succeeds with --out to an alternate path.
+	if _, _, err := runLedger(t, "keygen"); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected overwrite error without --force, got %v", err)
+	}
+	altKey := filepath.Join(t.TempDir(), "other.key")
+	if _, _, err := runLedger(t, "keygen", "--out", altKey); err != nil {
+		t.Fatalf("keygen --out: %v", err)
+	}
+	altPub := strings.TrimSuffix(altKey, ".key") + ".pub"
+
+	// Unsigned session fails when --pub-key requires a signature.
+	out, code, err = runLedger(t, "verify", "unsig222", "--pub-key", keyMeta.PublicKeyPath)
+	if err != nil || code != 1 || !strings.Contains(out, "no detached signature") {
+		t.Fatalf("unsigned session under --pub-key: code=%d err=%v\n%s", code, err, out)
+	}
+
+	// Sign sign1111 and write an explicit signature copy too.
+	sigFile := filepath.Join(t.TempDir(), "sign1111.sig")
+	wantKeyLine := "key_id     " + keyMeta.KeyID
+	out, code, err = runLedger(t, "sign", "sign1111", "-o", sigFile)
+	if err != nil || code != 0 || !strings.Contains(out, wantKeyLine) {
+		t.Fatalf("sign: code=%d err=%v\n%s", code, err, out)
+	}
+
+	// Verify via stored sidecar (--pub-key) and via explicit --sig (with default pubkey).
+	wantSigned := "signed (key " + keyMeta.KeyID + ")"
+	out, code, err = runLedger(t, "verify", "sign1111", "--pub-key", keyMeta.PublicKeyPath)
+	if err != nil || code != 0 || !strings.Contains(out, wantSigned) {
+		t.Fatalf("verify --pub-key: code=%d err=%v\n%s", code, err, out)
+	}
+	out, code, err = runLedger(t, "verify", "sign1111", "--sig", sigFile)
+	if err != nil || code != 0 || !strings.Contains(out, wantSigned) {
+		t.Fatalf("verify --sig: code=%d err=%v\n%s", code, err, out)
+	}
+
+	// Wrong public key is rejected.
+	out, code, err = runLedger(t, "verify", "sign1111", "--pub-key", altPub)
+	if err != nil || code != 1 || !strings.Contains(out, "does not match this session's commitment") {
+		t.Fatalf("wrong --pub-key: code=%d err=%v\n%s", code, err, out)
+	}
+
+	// Export file verified offline with --sig + --pub-key.
+	dump := filepath.Join(t.TempDir(), "sign1111.json")
+	if _, stderr, err := runExportDB(t, "sign1111", "-o", dump); err != nil {
+		t.Fatalf("exportdb: %v\n%s", err, stderr)
+	}
+	out, code, err = runLedger(t, "verify", "--file", dump, "--sig", sigFile, "--pub-key", keyMeta.PublicKeyHex)
+	if err != nil || code != 0 || !strings.Contains(out, wantSigned) {
+		t.Fatalf("verify --file --sig --pub-key: code=%d err=%v\n%s", code, err, out)
+	}
+
+	// Tamper with principal and refuse signing a broken session.
+	tamper(t, home, `UPDATE sessions SET principal_id = 'forger@example.com' WHERE id = 'unsig222'`)
+	if _, _, err := runLedger(t, "sign", "unsig222"); err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatalf("expected refusal to sign broken session, got %v", err)
 	}
 }

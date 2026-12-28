@@ -139,7 +139,7 @@ func TestRegisterToolConcurrent(t *testing.T) {
 
 func TestHandleInitializeMarksInitializedAndAdvertisesVersion(t *testing.T) {
 	s := NewServer("uta", "1.2.3")
-	req := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"c","version":"v"}}}`
+	req := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"c","version":"v"}}}`
 	resp := runOne(t, s, req)
 	if !s.initialized {
 		t.Fatal("server should be flagged as initialized")
@@ -152,13 +152,63 @@ func TestHandleInitializeMarksInitializedAndAdvertisesVersion(t *testing.T) {
 		t.Fatalf("decode result: %v", err)
 	}
 	if r.ProtocolVersion != ProtocolVersion {
-		t.Fatalf("advertised protocol = %q", r.ProtocolVersion)
+		t.Fatalf("advertised protocol = %q, want %q", r.ProtocolVersion, ProtocolVersion)
+	}
+	if ProtocolVersion != "2025-11-25" {
+		t.Fatalf("ProtocolVersion = %q, want 2025-11-25", ProtocolVersion)
 	}
 	if r.ServerInfo.Name != "uta" || r.ServerInfo.Version != "1.2.3" {
 		t.Fatalf("serverInfo = %+v", r.ServerInfo)
 	}
-	if r.Capabilities["tools"] == nil {
-		t.Fatal("tools capability should be advertised")
+	if r.Capabilities["tools"] == nil || r.Capabilities["resources"] == nil || r.Capabilities["prompts"] == nil {
+		t.Fatalf("capabilities should advertise tools, resources, prompts: %+v", r.Capabilities)
+	}
+}
+
+func TestHandleInitializeVersionNegotiation(t *testing.T) {
+	cases := []struct {
+		requested string
+		want      string
+	}{
+		{"2025-11-25", ProtocolVersion},
+		{"2025-06-18", ProtocolVersion202506},
+		{"2025-03-26", ProtocolVersion202503},
+		{"2024-11-05", ProtocolVersionLegacy},
+		{"2099-01-01", ProtocolVersion},
+		{"", ProtocolVersion},
+	}
+	for _, tc := range cases {
+		t.Run("req_"+tc.requested, func(t *testing.T) {
+			s := NewServer("uta", "1.2.3")
+			req := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"` + tc.requested + `","capabilities":{},"clientInfo":{"name":"c","version":"v"}}}`
+			resp := runOne(t, s, req)
+			if resp.Error != nil {
+				t.Fatalf("unexpected error: %+v", resp.Error)
+			}
+			var r initializeResult
+			if err := json.Unmarshal(resp.Result, &r); err != nil {
+				t.Fatalf("decode result: %v", err)
+			}
+			if r.ProtocolVersion != tc.want {
+				t.Fatalf("requested %q negotiated %q, want %q", tc.requested, r.ProtocolVersion, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandleInitializeNegotiatesLegacyClient(t *testing.T) {
+	s := NewServer("uta", "1.2.3")
+	req := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"legacy","version":"0.1"}}}`
+	resp := runOne(t, s, req)
+	if resp.Error != nil {
+		t.Fatalf("unexpected error: %+v", resp.Error)
+	}
+	var r initializeResult
+	if err := json.Unmarshal(resp.Result, &r); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	if r.ProtocolVersion != ProtocolVersionLegacy {
+		t.Fatalf("legacy client negotiated protocol = %q, want %q", r.ProtocolVersion, ProtocolVersionLegacy)
 	}
 }
 
@@ -363,17 +413,10 @@ func TestServeContextCancelStopsLoop(t *testing.T) {
 	s := NewServer("uta", "v")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // already done before Serve starts reading
-	// Provide many lines; the loop should exit on the first ctx check after
-	// the first Scan. We tolerate either 0 or 1 responses depending on
-	// scheduling — but the loop must return promptly with ctx.Err().
 	input := strings.Repeat(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n", 100)
 	var out bytes.Buffer
 	err := s.Serve(ctx, strings.NewReader(input), &out)
 	if err == nil {
-		// If the entire input was consumed before the cancellation check ran,
-		// Serve returns nil. That's acceptable — but with 100 lines and a
-		// pre-cancelled ctx, we expect ctx.Err().
-		// Don't fail; this is a best-effort check.
 		return
 	}
 	if err != context.Canceled {
@@ -545,6 +588,342 @@ func TestTextResultAndErrorResult(t *testing.T) {
 	}
 }
 
+func TestResourcesAndTemplatesRoundtrip(t *testing.T) {
+	c, cleanup := pipedServer(t, func(s *Server) {
+		_ = s.RegisterResource(Resource{
+			URI:      "uta://sessions",
+			Name:     "sessions",
+			MIMEType: "application/json",
+		}, func(_ context.Context, uri string) ([]ResourceContents, error) {
+			return []ResourceContents{{URI: uri, MIMEType: "application/json", Text: `[{"id":"s1"}]`}}, nil
+		})
+		_ = s.RegisterResourceTemplate(ResourceTemplate{
+			URITemplate: "uta://sessions/{id}/trajectory",
+			Name:        "trajectory",
+			MIMEType:    "application/json",
+		}, func(_ context.Context, uri string, params map[string]string) ([]ResourceContents, error) {
+			if params["id"] == "missing" {
+				return nil, ErrResourceNotFound
+			}
+			return []ResourceContents{{URI: uri, MIMEType: "application/json", Text: `{"sid":"` + params["id"] + `"}`}}, nil
+		})
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	resources, err := c.ListResources(ctx)
+	if err != nil {
+		t.Fatalf("ListResources: %v", err)
+	}
+	if len(resources) != 1 || resources[0].URI != "uta://sessions" {
+		t.Fatalf("resources = %+v", resources)
+	}
+
+	templates, err := c.ListResourceTemplates(ctx)
+	if err != nil {
+		t.Fatalf("ListResourceTemplates: %v", err)
+	}
+	if len(templates) != 1 || templates[0].URITemplate != "uta://sessions/{id}/trajectory" {
+		t.Fatalf("templates = %+v", templates)
+	}
+
+	contents, err := c.ReadResource(ctx, "uta://sessions")
+	if err != nil {
+		t.Fatalf("ReadResource static: %v", err)
+	}
+	if len(contents) != 1 || contents[0].Text != `[{"id":"s1"}]` {
+		t.Fatalf("contents = %+v", contents)
+	}
+
+	tplContents, err := c.ReadResource(ctx, "uta://sessions/abc-123/trajectory")
+	if err != nil {
+		t.Fatalf("ReadResource template: %v", err)
+	}
+	if len(tplContents) != 1 || tplContents[0].Text != `{"sid":"abc-123"}` {
+		t.Fatalf("tplContents = %+v", tplContents)
+	}
+
+	if _, err := c.ReadResource(ctx, "uta://sessions/missing/trajectory"); err == nil {
+		t.Fatal("expected error for missing resource")
+	}
+}
+
+func TestPromptsRoundtrip(t *testing.T) {
+	c, cleanup := pipedServer(t, func(s *Server) {
+		_ = s.RegisterPrompt(Prompt{
+			Name:        "mode:audit",
+			Description: "Run audit mode",
+			Arguments:   []PromptArgument{{Name: "goal", Required: true}},
+		}, func(_ context.Context, args map[string]string) (PromptResult, error) {
+			return PromptResult{
+				Description: "audit prompt",
+				Messages: []PromptMessage{{
+					Role:    "user",
+					Content: Content{Type: "text", Text: "audit: " + args["goal"]},
+				}},
+			}, nil
+		})
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	prompts, err := c.ListPrompts(ctx)
+	if err != nil {
+		t.Fatalf("ListPrompts: %v", err)
+	}
+	if len(prompts) != 1 || prompts[0].Name != "mode:audit" {
+		t.Fatalf("prompts = %+v", prompts)
+	}
+
+	res, err := c.GetPrompt(ctx, "mode:audit", map[string]string{"goal": "auth"})
+	if err != nil {
+		t.Fatalf("GetPrompt: %v", err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Content.Text != "audit: auth" {
+		t.Fatalf("prompt result = %+v", res)
+	}
+}
+
+func TestElicitationCreateRoundtrip(t *testing.T) {
+	var srvRef *Server
+	c, cleanup := pipedServer(t, func(s *Server) {
+		srvRef = s
+		_ = s.RegisterTool(Tool{Name: "deploy"}, func(ctx context.Context, _ json.RawMessage) ToolResult {
+			if !srvRef.CanElicit(ctx) {
+				return ErrorResult("elicitation unavailable")
+			}
+			el, err := srvRef.Elicit(ctx, ElicitRequest{
+				Message:         "Deploy to production?",
+				RequestedSchema: json.RawMessage(`{"type":"object","properties":{"option":{"type":"string","enum":["canary","abort"]}},"required":["option"]}`),
+			})
+			if err != nil {
+				return ErrorResult(err.Error())
+			}
+			if el.Action != ElicitAccept {
+				return ErrorResult("declined")
+			}
+			opt, _ := el.Content["option"].(string)
+			return TextResult("chosen:" + opt)
+		})
+	})
+	defer cleanup()
+
+	c.ElicitationHandler = func(_ context.Context, req ElicitRequest) (ElicitResult, error) {
+		if req.Message != "Deploy to production?" {
+			return ElicitResult{Action: ElicitDecline}, nil
+		}
+		return ElicitResult{
+			Action:  ElicitAccept,
+			Content: map[string]any{"option": "canary"},
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	res, err := c.CallTool(ctx, "deploy", nil)
+	if err != nil {
+		t.Fatalf("CallTool: %v", err)
+	}
+	if res.IsError || res.Content[0].Text != "chosen:canary" {
+		t.Fatalf("unexpected tool result: %+v", res)
+	}
+}
+
+func TestElicitationCapabilitiesParsing(t *testing.T) {
+	cases := []struct {
+		name     string
+		capsJSON string
+		wantForm bool
+		wantURL  bool
+	}{
+		{"missing", `{}`, false, false},
+		{"null", `{"elicitation":null}`, false, false},
+		{"empty_object_form_compat", `{"elicitation":{}}`, true, false},
+		{"explicit_form", `{"elicitation":{"form":{}}}`, true, false},
+		{"explicit_url", `{"elicitation":{"url":{}}}`, false, true},
+		{"both", `{"elicitation":{"form":{},"url":{}}}`, true, true},
+		{"null_form_with_url", `{"elicitation":{"form":null,"url":{}}}`, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var caps map[string]any
+			if err := json.Unmarshal([]byte(tc.capsJSON), &caps); err != nil {
+				t.Fatalf("unmarshal caps: %v", err)
+			}
+			gotForm, gotURL := parseElicitationCapabilities(caps)
+			if gotForm != tc.wantForm || gotURL != tc.wantURL {
+				t.Fatalf("caps %s: got (form=%v, url=%v), want (%v, %v)",
+					tc.capsJSON, gotForm, gotURL, tc.wantForm, tc.wantURL)
+			}
+		})
+	}
+}
+
+func TestElicitationURLModeRoundtripAndGuards(t *testing.T) {
+	s := NewServer("uta", "1.0.0")
+	_ = s.RegisterTool(Tool{Name: "oauth_step"}, func(ctx context.Context, args json.RawMessage) ToolResult {
+		var p struct {
+			URL string `json:"url"`
+			ID  string `json:"id"`
+		}
+		_ = json.Unmarshal(args, &p)
+		if s.CanElicit(ctx) {
+			return ErrorResult("expected CanElicit=false for url-only client")
+		}
+		if !s.CanElicitURL(ctx) {
+			return ErrorResult("expected CanElicitURL=true")
+		}
+		el, err := s.ElicitURL(ctx, "Authorize in browser", p.URL, p.ID)
+		if err != nil {
+			return ErrorResult(err.Error())
+		}
+		return TextResult(string(el.Action))
+	})
+
+	// Scheme & empty input guards fail immediately even without a URL-capable session.
+	badCases := []struct {
+		name   string
+		rawURL string
+		id     string
+	}{
+		{"empty_url", "", "id-1"},
+		{"blank_id", "https://example.com/auth", "   "},
+		{"javascript_scheme", "javascript:alert(1)", "id-2"},
+		{"file_scheme", "file:///etc/passwd", "id-3"},
+		{"data_scheme", "data:text/html,hi", "id-4"},
+		{"https_no_host", "https://", "id-5"},
+		{"http_no_host", "http:///path", "id-6"},
+	}
+	for _, bc := range badCases {
+		t.Run("reject_"+bc.name, func(t *testing.T) {
+			if _, err := s.ElicitURL(context.Background(), "msg", bc.rawURL, bc.id); err == nil {
+				t.Fatalf("expected error for url=%q id=%q", bc.rawURL, bc.id)
+			}
+		})
+	}
+
+	// End-to-end piped roundtrip with a URL-only client (capabilities.elicitation.url).
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Serve(context.Background(), c2sR, s2cW)
+		_ = s2cW.Close()
+	}()
+	defer func() {
+		_ = c2sW.Close()
+		_ = s2cR.Close()
+		<-done
+	}()
+
+	dec := json.NewDecoder(s2cR)
+	send := func(line string) {
+		t.Helper()
+		if _, err := io.WriteString(c2sW, line+"\n"); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+
+	// 1. Initialize advertising only url-mode elicitation.
+	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{"url":{}}},"clientInfo":{"name":"url-client","version":"1.0"}}}`)
+	var initResp Message
+	if err := dec.Decode(&initResp); err != nil {
+		t.Fatalf("decode init: %v", err)
+	}
+	if initResp.Error != nil {
+		t.Fatalf("init error: %+v", initResp.Error)
+	}
+
+	// 2. Call oauth_step with https URL.
+	send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"oauth_step","arguments":{"url":"https://example.com/oauth?state=abc","id":"elicit-42"}}}`)
+	var srvReq Message
+	if err := dec.Decode(&srvReq); err != nil {
+		t.Fatalf("decode elicit req: %v", err)
+	}
+	if srvReq.Method != "elicitation/create" {
+		t.Fatalf("expected elicitation/create, got %q", srvReq.Method)
+	}
+	var gotReq map[string]any
+	if err := json.Unmarshal(srvReq.Params, &gotReq); err != nil {
+		t.Fatalf("decode elicit params: %v", err)
+	}
+	if gotReq["mode"] != ElicitModeURL || gotReq["url"] != "https://example.com/oauth?state=abc" || gotReq["elicitationId"] != "elicit-42" {
+		t.Fatalf("unexpected url-mode elicit params: %+v", gotReq)
+	}
+	if _, hasSchema := gotReq["requestedSchema"]; hasSchema {
+		t.Fatalf("url-mode elicit request must omit requestedSchema: %+v", gotReq)
+	}
+
+	reply, _ := json.Marshal(Message{
+		JSONRPC: "2.0",
+		ID:      srvReq.ID,
+		Result:  json.RawMessage(`{"action":"accept"}`),
+	})
+	send(string(reply))
+
+	var toolResp Message
+	if err := dec.Decode(&toolResp); err != nil {
+		t.Fatalf("decode tool resp: %v", err)
+	}
+	var tr ToolResult
+	if err := json.Unmarshal(toolResp.Result, &tr); err != nil {
+		t.Fatalf("decode ToolResult: %v", err)
+	}
+	if tr.IsError || len(tr.Content) == 0 || tr.Content[0].Text != "accept" {
+		t.Fatalf("unexpected tool result: %+v", tr)
+	}
+}
+
+func TestElicitationFormModeRejectsURLElicit(t *testing.T) {
+	var srvRef *Server
+	c, cleanup := pipedServer(t, func(s *Server) {
+		srvRef = s
+		_ = s.RegisterTool(Tool{Name: "check"}, func(ctx context.Context, _ json.RawMessage) ToolResult {
+			if !srvRef.CanElicit(ctx) {
+				return ErrorResult("expected CanElicit=true for empty {} elicitation cap")
+			}
+			if srvRef.CanElicitURL(ctx) {
+				return ErrorResult("expected CanElicitURL=false for empty {} elicitation cap")
+			}
+			if _, err := srvRef.ElicitURL(ctx, "auth", "http://127.0.0.1:9999/cb", "id-1"); err == nil {
+				return ErrorResult("expected ElicitURL to fail for form-only client")
+			}
+			return TextResult("ok")
+		})
+	})
+	defer cleanup()
+
+	c.ElicitationHandler = func(_ context.Context, _ ElicitRequest) (ElicitResult, error) {
+		return ElicitResult{Action: ElicitAccept}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	res, err := c.CallTool(ctx, "check", nil)
+	if err != nil {
+		t.Fatalf("CallTool: %v", err)
+	}
+	if res.IsError || res.Content[0].Text != "ok" {
+		t.Fatalf("unexpected tool result: %+v", res)
+	}
+}
+
 func TestServeHTTP_StreamableHTTPProtocol(t *testing.T) {
 	s := NewServer("uta", "0.14.0")
 	_ = s.RegisterTool(Tool{Name: "echo"}, func(_ context.Context, args json.RawMessage) ToolResult {
@@ -590,7 +969,21 @@ func TestServeHTTP_StreamableHTTPProtocol(t *testing.T) {
 		t.Fatalf("unexpected response: %+v %s", msg, string(msg.Result))
 	}
 
-	// 4. Cross-origin CSRF blocked
+	// 4. Batch request returns 200 OK JSON array
+	resBatch, err := http.Post(ts.URL, "application/json", strings.NewReader(`[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"}]`))
+	if err != nil {
+		t.Fatalf("POST batch: %v", err)
+	}
+	defer resBatch.Body.Close()
+	if resBatch.StatusCode != http.StatusOK {
+		t.Fatalf("batch status = %d, want 200", resBatch.StatusCode)
+	}
+	var batchOut []Message
+	if err := json.NewDecoder(resBatch.Body).Decode(&batchOut); err != nil || len(batchOut) != 1 || string(batchOut[0].ID) != "1" {
+		t.Fatalf("batch response = %+v, err=%v", batchOut, err)
+	}
+
+	// 5. Cross-origin CSRF blocked
 	reqCSRF, _ := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 	reqCSRF.Header.Set("Origin", "https://evil.example.com")
 	resCSRF, err := http.DefaultClient.Do(reqCSRF)
@@ -600,5 +993,17 @@ func TestServeHTTP_StreamableHTTPProtocol(t *testing.T) {
 	_ = resCSRF.Body.Close()
 	if resCSRF.StatusCode != http.StatusForbidden {
 		t.Fatalf("csrf status = %d, want 403", resCSRF.StatusCode)
+	}
+
+	// 6. Evil Host DNS-rebinding blocked
+	reqHost, _ := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	reqHost.Host = "evil.example.com"
+	resHost, err := http.DefaultClient.Do(reqHost)
+	if err != nil {
+		t.Fatalf("POST evil host: %v", err)
+	}
+	_ = resHost.Body.Close()
+	if resHost.StatusCode != http.StatusForbidden {
+		t.Fatalf("evil host status = %d, want 403", resHost.StatusCode)
 	}
 }

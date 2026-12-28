@@ -76,6 +76,18 @@ const (
 	SpanKindInternal = 1
 )
 
+// Attribute keys for dispatch-principal attribution and ledger provenance.
+const (
+	AttrPrincipalID      = "uta.principal.id"
+	AttrPrincipalSource  = "uta.principal.source"
+	AttrPrincipalSurface = "uta.principal.surface"
+	AttrSurface          = "uta.surface"
+	AttrLedgerHead       = "uta.ledger.head"
+	AttrLedgerEvents     = "uta.ledger.events"
+	AttrLedgerSigned     = "uta.ledger.signed"
+	AttrLedgerKeyID      = "uta.ledger.key_id"
+)
+
 // KeyValue is the OTLP attribute pair.
 type KeyValue struct {
 	Key   string   `json:"key"`
@@ -98,6 +110,11 @@ func Str(key, val string) KeyValue {
 func Int(key string, val int64) KeyValue {
 	s := itoa64(val)
 	return KeyValue{Key: key, Value: AnyValue{IntValue: &s}}
+}
+
+// Bool builds a boolean attribute.
+func Bool(key string, val bool) KeyValue {
+	return KeyValue{Key: key, Value: AnyValue{BoolValue: &val}}
 }
 
 // TraceIDFromSession derives a deterministic 16-byte (32 hex char)

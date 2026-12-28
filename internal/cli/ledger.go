@@ -1,18 +1,21 @@
 package cli
 
 import (
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/export"
 	"github.com/unleashtheagents/uta/internal/ledger"
+	"github.com/unleashtheagents/uta/internal/paths"
 	"github.com/unleashtheagents/uta/internal/store"
 )
 
@@ -22,29 +25,41 @@ func newLedgerCmd() *cobra.Command {
 		Short: "check that a session's recorded events were not changed",
 		Long: `Every event uta records carries the hash of the event before it, and the
 first event of a session is chained to who started the session and how. The
-ledger commands check that chain.
+ledger commands check, sign, and package that chain.
 
   uta ledger verify latest          # one session
   uta ledger verify --all           # every session in this database
   uta ledger verify --file run.json # an export file, without a database
   uta ledger head latest            # the hash a session's chain ends in
+  uta ledger keygen                 # generate an Ed25519 signing key pair
+  uta ledger sign latest            # sign a session's head commitment
+  uta ledger pack latest --framework eu-ai-act -o pack.zip --sign
 
 A chain kept on the same disk as the data it protects shows edits made by
 someone who did not rebuild it. To also catch a rebuilt chain, store the
-head hash somewhere else when a run ends and check it later with
-'uta ledger verify <session> --expect <hash>'. See docs/ledger.md.`,
+head hash somewhere else ('--expect <hash>') or sign it with 'uta ledger sign'
+and verify against your public key ('--pub-key'). See docs/ledger.md.`,
 	}
-	cmd.AddCommand(newLedgerVerifyCmd(), newLedgerHeadCmd())
+	cmd.AddCommand(
+		newLedgerVerifyCmd(),
+		newLedgerHeadCmd(),
+		newLedgerKeygenCmd(),
+		newLedgerSignCmd(),
+		newLedgerPackCmd(),
+		newLedgerVerifyPackCmd(),
+	)
 	return cmd
 }
 
 func newLedgerVerifyCmd() *cobra.Command {
 	var (
-		all      bool
-		file     string
-		expect   string
-		asJSON   bool
-		maxShown int
+		all       bool
+		file      string
+		expect    string
+		pubKeyArg string
+		sigArg    string
+		asJSON    bool
+		maxShown  int
 	)
 	cmd := &cobra.Command{
 		Use:   "verify [session-id...]",
@@ -52,6 +67,9 @@ func newLedgerVerifyCmd() *cobra.Command {
 		Long: `Recompute the hash chain of one or more sessions and report every place
 where it does not hold: an event whose content was changed, events that are
 missing, events that were inserted or reordered, and a changed principal.
+
+When --pub-key or --sig is given, also verifies the Ed25519 detached signature
+over the session's head commitment.
 
 A session recorded before the ledger existed is reported as "unchained":
 nothing can be said about it. Events whose payload was scrubbed by a
@@ -70,6 +88,10 @@ Exit status is 1 when any session is broken.`,
 				return errors.New("name a session (or 'latest'), or pass --all or --file <export>")
 			case expect != "" && (all || len(args) > 1):
 				return errors.New("--expect applies to exactly one session")
+			case sigArg != "" && (all || len(args) > 1):
+				return errors.New("--sig applies to exactly one session")
+			case file != "" && pubKeyArg != "" && sigArg == "":
+				return errors.New("--file with --pub-key requires --sig <signature>")
 			}
 			expect = strings.ToLower(strings.TrimSpace(expect))
 
@@ -82,9 +104,24 @@ Exit status is 1 when any session is broken.`,
 				if expect != "" && len(exp.Sessions) != 1 {
 					return fmt.Errorf("--expect applies to exactly one session; the file holds %d", len(exp.Sessions))
 				}
+				if sigArg != "" && len(exp.Sessions) != 1 {
+					return fmt.Errorf("--sig applies to exactly one session; the file holds %d", len(exp.Sessions))
+				}
 				reports = export.VerifyLedger(exp)
 				if expect != "" {
 					reports[0] = withExpectedHead(reports[0], expect)
+				}
+				if sigArg != "" {
+					pub, err := resolveVerifyPublicKey(pubKeyArg, "")
+					if err != nil {
+						return err
+					}
+					sigBytes, _, err := ledger.LoadSignature(sigArg)
+					if err != nil {
+						return fmt.Errorf("load signature: %w", err)
+					}
+					seal := sealFromExportSession(exp.Sessions[0])
+					reports[0] = ledger.VerifyReportSignature(reports[0], seal, pub, sigBytes)
 				}
 			} else {
 				app, err := newApp(cmd.Context())
@@ -92,14 +129,62 @@ Exit status is 1 when any session is broken.`,
 					return err
 				}
 				defer app.Close()
+
+				var pub ed25519.PublicKey
+				if pubKeyArg != "" || sigArg != "" {
+					pub, err = resolveVerifyPublicKey(pubKeyArg, app.GlobalHome)
+					if err != nil {
+						return err
+					}
+				}
+				var explicitSig []byte
+				if sigArg != "" {
+					explicitSig, _, err = ledger.LoadSignature(sigArg)
+					if err != nil {
+						return fmt.Errorf("load signature: %w", err)
+					}
+				}
+
 				ids, err := ledgerSessionIDs(app.Store, args, all)
 				if err != nil {
 					return err
 				}
 				for _, id := range ids {
-					rep, err := verifyStoredSession(app.Store, id, expect)
+					if pubKeyArg == "" && sigArg == "" {
+						rep, err := verifyStoredSession(app.Store, id, expect)
+						if err != nil {
+							return err
+						}
+						reports = append(reports, rep)
+						continue
+					}
+					rep, seal, err := verifyStoredSessionWithSeal(app.Store, id, expect)
 					if err != nil {
 						return err
+					}
+					switch {
+					case sigArg != "":
+						rep = ledger.VerifyReportSignature(rep, seal, pub, explicitSig)
+					case pubKeyArg != "":
+						sidecar := sessionSignaturePath(app.StateDir, id)
+						sigBytes, _, serr := ledger.LoadSignature(sidecar)
+						if serr != nil {
+							if os.IsNotExist(serr) {
+								rep.Problems = append(rep.Problems, ledger.Problem{
+									Code:   ledger.ProblemSignature,
+									Detail: "no detached signature found for this session (run 'uta ledger sign')",
+								})
+								rep.Status = ledger.StatusBroken
+							} else {
+								rep.Problems = append(rep.Problems, ledger.Problem{
+									Code:   ledger.ProblemSignature,
+									Detail: fmt.Sprintf("invalid detached signature file: %v", serr),
+								})
+								rep.Status = ledger.StatusBroken
+							}
+						} else {
+							rep = ledger.VerifyReportSignature(rep, seal, pub, sigBytes)
+						}
 					}
 					reports = append(reports, rep)
 				}
@@ -126,6 +211,8 @@ Exit status is 1 when any session is broken.`,
 	cmd.Flags().BoolVar(&all, "all", false, "verify every session in this database")
 	cmd.Flags().StringVar(&file, "file", "", "verify an export file written by 'uta exportdb' ('-' for stdin)")
 	cmd.Flags().StringVar(&expect, "expect", "", "head hash recorded elsewhere; the chain must end in exactly this hash")
+	cmd.Flags().StringVar(&pubKeyArg, "pub-key", "", "Ed25519 public key file (or hex) to verify detached signature(s)")
+	cmd.Flags().StringVar(&sigArg, "sig", "", "detached Ed25519 signature file (or hex) to verify against one session")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the reports as JSON")
 	cmd.Flags().IntVar(&maxShown, "max-problems", 10, "problems to print per session (0 = all)")
 	return cmd
@@ -211,16 +298,21 @@ func ledgerSessionIDs(st *store.Store, args []string, all bool) ([]string, error
 
 // verifyStoredSession checks one session in the database.
 func verifyStoredSession(st *store.Store, id, expect string) (ledger.Report, error) {
+	rep, _, err := verifyStoredSessionWithSeal(st, id, expect)
+	return rep, err
+}
+
+func verifyStoredSessionWithSeal(st *store.Store, id, expect string) (ledger.Report, ledger.Seal, error) {
 	led, err := st.LedgerSession(id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return ledger.Report{}, fmt.Errorf("session not found: %s", id)
+			return ledger.Report{}, ledger.Seal{}, fmt.Errorf("session not found: %s", id)
 		}
-		return ledger.Report{}, err
+		return ledger.Report{}, ledger.Seal{}, err
 	}
 	rows, err := st.LedgerEvents(id)
 	if err != nil {
-		return ledger.Report{}, err
+		return ledger.Report{}, ledger.Seal{}, err
 	}
 	events := make([]ledger.Event, 0, len(rows))
 	for _, r := range rows {
@@ -238,11 +330,39 @@ func verifyStoredSession(st *store.Store, id, expect string) (ledger.Report, err
 			Hash:     r.Hash,
 		})
 	}
-	return ledger.Verify(
-		ledger.Session{Seal: led.Seal(), Head: led.Head, Count: led.Count},
+	seal := led.Seal()
+	rep := ledger.Verify(
+		ledger.Session{Seal: seal, Head: led.Head, Count: led.Count},
 		events,
 		ledger.Options{ContentUnknown: led.Origin == "import-redacted", ExpectHead: expect},
-	), nil
+	)
+	return rep, seal, nil
+}
+
+func resolveVerifyPublicKey(pubKeyArg, globalHome string) (ed25519.PublicKey, error) {
+	if pubKeyArg != "" {
+		pub, err := ledger.LoadPublicKey(pubKeyArg)
+		if err != nil {
+			return nil, fmt.Errorf("load public key: %w", err)
+		}
+		return pub, nil
+	}
+	if globalHome == "" {
+		var err error
+		globalHome, err = paths.Home()
+		if err != nil {
+			return nil, fmt.Errorf("resolve global home: %w", err)
+		}
+	}
+	defaultPub := filepath.Join(globalHome, ledger.DefaultPublicKeyName)
+	pub, err := ledger.LoadPublicKey(defaultPub)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("public key not found at %s; pass --pub-key <path> or run 'uta ledger keygen'", defaultPub)
+		}
+		return nil, fmt.Errorf("load public key: %w", err)
+	}
+	return pub, nil
 }
 
 // withExpectedHead adds the --expect check to a report built without it.
@@ -290,6 +410,9 @@ func printLedgerReports(out io.Writer, reports []ledger.Report, maxShown int) {
 			}
 			if r.Unchecked > 0 {
 				line += fmt.Sprintf(", content of %d not checked (redacted)", r.Unchecked)
+			}
+			if r.SignatureVerified {
+				line += fmt.Sprintf(", signed (key %s)", r.KeyID)
 			}
 			fmt.Fprintln(out, line)
 		case ledger.StatusUnchained:

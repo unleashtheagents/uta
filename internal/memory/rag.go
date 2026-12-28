@@ -8,9 +8,9 @@
 //     first embedding. rag_vec_meta pins (embedder, dim) so switching
 //     models forces a rebuild instead of mixing vector spaces.
 //
-// Search fuses both lists with reciprocal rank fusion (RRF, k=60). With
-// no embedder the vector list is empty and RRF degrades to pure BM25
-// order — no special-casing needed.
+// Search fuses both lists with reciprocal rank fusion (RRF, k=60) and
+// weights results by fact confidence and recency while filtering out
+// superseded / forgotten facts unless historical or AsOf queries are requested.
 package memory
 
 import (
@@ -18,7 +18,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,8 +39,10 @@ type Document struct {
 // (higher = better) and which indexes contributed.
 type SearchResult struct {
 	Document
-	Score   float64
-	Matched []string // "fts", "vec"
+	Score      float64
+	Matched    []string // "fts", "vec", "history"
+	Confidence float64  `json:"confidence,omitempty"`
+	Superseded bool     `json:"superseded,omitempty"`
 }
 
 // rrfK is the standard reciprocal-rank-fusion constant. 60 is the value
@@ -87,6 +91,55 @@ func (s *Store) IndexDocument(ctx context.Context, d Document) (int64, error) {
 		return id, fmt.Errorf("memory: embed (doc %d still fts-indexed): %w", id, err)
 	}
 	return id, nil
+}
+
+// removeFactFromRAG deletes any active RAG index rows referencing fact:<id>.
+// Because rag_fts is an external-content FTS5 table backed by rag_documents,
+// the FTS5 'delete' command must run with the old body before deleting the
+// rag_documents row.
+func (s *Store) removeFactFromRAG(ctx context.Context, factID int64) error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	ref := fmt.Sprintf("fact:%d", factID)
+	rows, err := s.DB.QueryContext(ctx, `SELECT id, body FROM rag_documents WHERE ref = ?`, ref)
+	if err != nil {
+		return err
+	}
+	type docRow struct {
+		id   int64
+		body string
+	}
+	var docs []docRow
+	for rows.Next() {
+		var r docRow
+		if err := rows.Scan(&r.id, &r.body); err != nil {
+			rows.Close()
+			return err
+		}
+		docs = append(docs, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(docs) == 0 {
+		return nil
+	}
+
+	hasVec := s.vecTableReady(ctx)
+	for _, d := range docs {
+		_, _ = s.DB.ExecContext(ctx,
+			`INSERT INTO rag_fts(rag_fts, rowid, body) VALUES('delete', ?, ?)`, d.id, d.body)
+		if hasVec {
+			_, _ = s.DB.ExecContext(ctx, `DELETE FROM rag_vec WHERE rowid = ?`, d.id)
+		}
+		if _, err := s.DB.ExecContext(ctx, `DELETE FROM rag_documents WHERE id = ?`, d.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // embedDocument computes the vector for one document and stores it in
@@ -138,10 +191,17 @@ func (s *Store) ensureVecTable(ctx context.Context, dim int) error {
 	return nil
 }
 
-// SearchHybrid runs BM25 + vector KNN and fuses with RRF. Degrades
-// gracefully: no embedder (or embed failure) → BM25-only; no FTS match
-// → vector-only. Returns at most k results, best first.
+// SearchHybrid runs BM25 + vector KNN over active memory and fuses with RRF.
+// Degrades gracefully: no embedder (or embed failure) -> BM25-only; no FTS
+// match -> vector-only. Returns at most k results, best first.
 func (s *Store) SearchHybrid(ctx context.Context, query string, k int) ([]SearchResult, error) {
+	return s.SearchHybridWithOptions(ctx, query, k, SearchOptions{})
+}
+
+// SearchHybridWithOptions runs hybrid BM25 + vector retrieval with optional
+// historical fact inclusion, point-in-time AsOf snapshot, mode filtering, and
+// confidence/recency weighting.
+func (s *Store) SearchHybridWithOptions(ctx context.Context, query string, k int, opts SearchOptions) ([]SearchResult, error) {
 	if s == nil || s.DB == nil {
 		return nil, errors.New("memory: store not initialised")
 	}
@@ -162,11 +222,7 @@ func (s *Store) SearchHybrid(ctx context.Context, query string, k int) ([]Search
 			vecIDs = ids
 		}
 	}
-	if len(ftsIDs) == 0 && len(vecIDs) == 0 {
-		return nil, nil
-	}
 
-	// Reciprocal rank fusion across the two ranked lists.
 	type fused struct {
 		score   float64
 		matched []string
@@ -186,29 +242,290 @@ func (s *Store) SearchHybrid(ctx context.Context, query string, k int) ([]Search
 	addList(ftsIDs, "fts")
 	addList(vecIDs, "vec")
 
-	ids := make([]int64, 0, len(scores))
+	candIDs := make([]int64, 0, len(scores))
 	for id := range scores {
-		ids = append(ids, id)
+		candIDs = append(candIDs, id)
 	}
-	sort.Slice(ids, func(i, j int) bool { return scores[ids[i]].score > scores[ids[j]].score })
-	if len(ids) > k {
-		ids = ids[:k]
-	}
-
-	docs, err := s.documentsByID(ctx, ids)
+	docs, err := s.documentsByID(ctx, candIDs)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]SearchResult, 0, len(ids))
-	for _, id := range ids {
+
+	var factIDs []int64
+	for _, d := range docs {
+		if fid, ok := parseFactRef(d.Ref); ok {
+			factIDs = append(factIDs, fid)
+		}
+	}
+	factMeta, err := s.factMetaByIDs(ctx, factIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	hasAsOf := !opts.AsOf.IsZero()
+	evalNow := time.Now()
+	if hasAsOf {
+		evalNow = opts.AsOf
+	}
+
+	seenFacts := map[int64]bool{}
+	var out []SearchResult
+	for _, id := range candIDs {
 		d, ok := docs[id]
 		if !ok {
 			continue
 		}
+		if opts.SourceMode != "" && d.ModeName != opts.SourceMode {
+			continue
+		}
+		conf := 1.0
+		superseded := false
+		if fid, isFact := parseFactRef(d.Ref); isFact {
+			meta, exists := factMeta[fid]
+			if !exists {
+				continue
+			}
+			if hasAsOf {
+				if meta.validFrom.After(opts.AsOf) {
+					continue
+				}
+				if meta.validUntil != nil && !meta.validUntil.After(opts.AsOf) {
+					continue
+				}
+			} else if meta.inactive && !opts.IncludeHistorical {
+				continue
+			}
+			superseded = meta.inactive
+			if meta.confidence > 0 {
+				conf = meta.confidence
+			}
+			seenFacts[fid] = true
+		} else if hasAsOf && d.CreatedAt.After(opts.AsOf) {
+			continue
+		}
+		if opts.MinConfidence > 0 && conf < opts.MinConfidence {
+			continue
+		}
+		penalizeInactive := !hasAsOf && superseded
+		score := applyConfidenceAndRecency(scores[id].score, conf, d.CreatedAt, evalNow, penalizeInactive)
 		out = append(out, SearchResult{
-			Document: d,
-			Score:    scores[id].score,
-			Matched:  scores[id].matched,
+			Document:   d,
+			Score:      score,
+			Matched:    scores[id].matched,
+			Confidence: conf,
+			Superseded: superseded,
+		})
+	}
+
+	if opts.IncludeHistorical || hasAsOf {
+		hist, herr := s.historicalFactHits(ctx, query, opts, seenFacts, evalNow)
+		if herr != nil {
+			return nil, herr
+		}
+		out = append(out, hist...)
+	}
+
+	if len(out) == 0 {
+		return nil, nil
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if math.Abs(out[i].Score-out[j].Score) > 1e-12 {
+			return out[i].Score > out[j].Score
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > k {
+		out = out[:k]
+	}
+	return out, nil
+}
+
+type factMetaRow struct {
+	confidence float64
+	inactive   bool
+	validFrom  time.Time
+	validUntil *time.Time
+}
+
+func parseFactRef(ref string) (int64, bool) {
+	if !strings.HasPrefix(ref, "fact:") {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(ref, "fact:"), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+func (s *Store) factMetaByIDs(ctx context.Context, ids []int64) (map[int64]factMetaRow, error) {
+	out := map[int64]factMetaRow{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT id, confidence, created_at, valid_from, valid_until FROM institutional_facts WHERE id IN (`+placeholders+`)`,
+		args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var conf float64
+		var createdNs, validFromNs int64
+		var vu sql.NullInt64
+		if err := rows.Scan(&id, &conf, &createdNs, &validFromNs, &vu); err != nil {
+			return nil, err
+		}
+		vf := time.Unix(0, createdNs)
+		if validFromNs != 0 {
+			vf = time.Unix(0, validFromNs)
+		}
+		var vuPtr *time.Time
+		if vu.Valid {
+			t := time.Unix(0, vu.Int64)
+			vuPtr = &t
+		}
+		out[id] = factMetaRow{
+			confidence: conf,
+			inactive:   vu.Valid,
+			validFrom:  vf,
+			validUntil: vuPtr,
+		}
+	}
+	return out, rows.Err()
+}
+
+// applyConfidenceAndRecency scales an RRF score by fact confidence and a
+// gentle recency bonus (+1% max, < 62/61 RRF single-rank gap so BM25/vector
+// rank order is preserved at equal confidence while RRF ties prefer fresher
+// facts). Inactive historical facts receive a 0.5x discount so active
+// replacements rank ahead of superseded history.
+func applyConfidenceAndRecency(rrfScore, confidence float64, createdAt, now time.Time, inactive bool) float64 {
+	if confidence <= 0 {
+		confidence = 1.0
+	}
+	ageDays := 0.0
+	if !createdAt.IsZero() && now.After(createdAt) {
+		ageDays = now.Sub(createdAt).Hours() / 24.0
+	}
+	recencyFactor := 1.0 + 0.01/(1.0+ageDays)
+	score := rrfScore * confidence * recencyFactor
+	if inactive {
+		score *= 0.5
+	}
+	return score
+}
+
+// historicalFactHits scans inactive facts (valid_until IS NOT NULL) whose
+// active RAG entries were removed on Supersede or Forget, allowing
+// SearchHybridWithOptions(..., SearchOptions{IncludeHistorical: true}) and
+// point-in-time AsOf queries to surface full audit provenance.
+func (s *Store) historicalFactHits(ctx context.Context, query string, opts SearchOptions, seen map[int64]bool, now time.Time) ([]SearchResult, error) {
+	qTokens := tokenize(query)
+	if len(qTokens) == 0 {
+		return nil, nil
+	}
+	qSet := make(map[string]struct{}, len(qTokens))
+	for _, t := range qTokens {
+		qSet[t] = struct{}{}
+	}
+
+	clauses := []string{`valid_until IS NOT NULL`}
+	var args []any
+	if !opts.AsOf.IsZero() {
+		asOfNs := opts.AsOf.UnixNano()
+		clauses = append(clauses, `valid_from <= ? AND valid_until > ?`)
+		args = append(args, asOfNs, asOfNs)
+	}
+	if opts.SourceMode != "" {
+		clauses = append(clauses, `COALESCE(source_mode, '') = ?`)
+		args = append(args, opts.SourceMode)
+	}
+	if opts.MinConfidence > 0 {
+		clauses = append(clauses, `confidence >= ?`)
+		args = append(args, opts.MinConfidence)
+	}
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT id, COALESCE(source_mode, ''), kind, body, created_at, tags, confidence
+		   FROM institutional_facts WHERE `+strings.Join(clauses, ` AND `),
+		args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type hit struct {
+		fact    Fact
+		overlap int
+	}
+	var matches []hit
+	for rows.Next() {
+		var f Fact
+		var createdNs int64
+		var tagsStr string
+		if err := rows.Scan(&f.ID, &f.SourceMode, &f.Kind, &f.Body, &createdNs, &tagsStr, &f.Confidence); err != nil {
+			return nil, err
+		}
+		if seen[f.ID] {
+			continue
+		}
+		f.CreatedAt = time.Unix(0, createdNs)
+		docTokens := NormalizeTags([]string{f.Body, tagsStr})
+		overlap := 0
+		for _, tok := range docTokens {
+			if _, ok := qSet[tok]; ok {
+				overlap++
+			}
+		}
+		if overlap == 0 {
+			continue
+		}
+		matches = append(matches, hit{fact: f, overlap: overlap})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].overlap != matches[j].overlap {
+			return matches[i].overlap > matches[j].overlap
+		}
+		return matches[i].fact.CreatedAt.After(matches[j].fact.CreatedAt)
+	})
+
+	penalizeInactive := opts.AsOf.IsZero()
+	out := make([]SearchResult, 0, len(matches))
+	for rank, m := range matches {
+		conf := m.fact.Confidence
+		if conf <= 0 {
+			conf = 1.0
+		}
+		rrf := 1.0 / float64(rrfK+rank+1)
+		score := applyConfidenceAndRecency(rrf, conf, m.fact.CreatedAt, now, penalizeInactive)
+		out = append(out, SearchResult{
+			Document: Document{
+				ID:        -m.fact.ID,
+				Kind:      m.fact.Kind,
+				Ref:       fmt.Sprintf("fact:%d", m.fact.ID),
+				ModeName:  m.fact.SourceMode,
+				Body:      m.fact.Body,
+				CreatedAt: m.fact.CreatedAt,
+			},
+			Score:      score,
+			Matched:    []string{"history"},
+			Confidence: conf,
+			Superseded: true,
 		})
 	}
 	return out, nil
@@ -313,16 +630,16 @@ func (s *Store) documentsByID(ctx context.Context, ids []int64) (map[int64]Docum
 }
 
 // Reindex rebuilds rag_documents (and vectors, when an embedder is
-// configured) from the institutional_facts table. Returns (indexed,
-// embedded) counts. Existing rag rows are dropped first — reindexing is
-// idempotent and safe to run after switching embedders.
+// configured) from active rows in the institutional_facts table. Returns
+// (indexed, embedded) counts. Existing rag rows are dropped first —
+// reindexing is idempotent and safe to run after switching embedders.
 func (s *Store) Reindex(ctx context.Context) (indexed, embedded int, err error) {
 	if s == nil || s.DB == nil {
 		return 0, 0, errors.New("memory: store not initialised")
 	}
 	for _, stmt := range []string{
+		`INSERT INTO rag_fts(rag_fts) VALUES('delete-all')`,
 		`DELETE FROM rag_documents`,
-		`DELETE FROM rag_fts`,
 		`DROP TABLE IF EXISTS rag_vec`,
 		`DELETE FROM rag_vec_meta`,
 	} {
@@ -332,7 +649,9 @@ func (s *Store) Reindex(ctx context.Context) (indexed, embedded int, err error) 
 	}
 	rows, err := s.DB.QueryContext(ctx,
 		`SELECT id, COALESCE(source_mode, ''), COALESCE(source_session_id, ''), kind, body, created_at
-		   FROM institutional_facts ORDER BY id`)
+		   FROM institutional_facts
+		  WHERE valid_until IS NULL
+		  ORDER BY id`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("memory: read facts: %w", err)
 	}
