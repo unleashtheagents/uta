@@ -287,6 +287,9 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 					select {
 					case sem <- struct{}{}:
 					case <-ctx.Done():
+						if suspendedFromErrOrContext(nil, ctx) != nil {
+							return
+						}
 						// Context cancelled before we could acquire a slot —
 						// mark the subtask as failed so the outer wave loop
 						// makes progress instead of spinning on the same wave.
@@ -324,13 +327,16 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 				if outcome.Failed {
 					failed[plan.Subtasks[i].ID] = true
 					anyFailed = true
-				} else {
+				} else if suspendedFromErrOrContext(nil, ctx) == nil {
 					completed[plan.Subtasks[i].ID] = true
 				}
 				mu.Unlock()
 			}()
 		}
 		wg.Wait()
+		if susp := suspendedFromErrOrContext(nil, ctx); susp != nil {
+			return outcomes, anyFailed, false, susp
+		}
 		wavesCompleted++
 
 		// Mid-wave dynamic DAG replanning: inspect completed subtasks in this
@@ -564,6 +570,24 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 		"spec_id": spec.ID, "title": spec.Title, "worker": workerName, "needs": spec.Needs,
 	})
 
+	var cacheKey string
+	if req.NodeCacheTTL > 0 {
+		cacheKey = ComputeNodeCacheKey(ctx, req.Workdir, upstreamSummary+spec.Prompt, workerName, spec.Gate)
+		if cachedText, blobRef, hit := s.lookupNodeCache(cacheKey); hit {
+			completedAt := time.Now()
+			s.emit(sessionID, subtaskID, trajectory.SubtaskCompleted, map[string]any{
+				"spec_id": spec.ID, "chars": len(cachedText), "result_ref": blobRef,
+				"cache_hit": true, "cache_key": cacheKey,
+			})
+			s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+				ID: subtaskID, Status: "completed", StartedAt: &startedAt, CompletedAt: &completedAt,
+				ResultText: Truncate(cachedText, 8000),
+				MetaJSON:   subtaskFullMeta(spec, 0, 0, 0, 0, blobRef),
+			}))
+			return SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: workerName, Result: cachedText}
+		}
+	}
+
 	maxRetries := 0
 	if spec.Gate != nil && spec.Gate.RetryProducer {
 		maxRetries = spec.Gate.MaxRetries
@@ -572,8 +596,9 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 		}
 	}
 
-	lastResult, lastErr := s.runInWorkspace(ctx, sessionID, subtaskID, spec, req, func(wreq RunRequest, note string) (provider.RunResult, error) {
-		return s.runGatedAttempts(ctx, sessionID, subtaskID, spec, prov, wreq, upstreamSummary, note, maxRetries)
+	subtaskCtx := withSubtaskSpecID(ctx, spec.ID)
+	lastResult, lastErr := s.runInWorkspace(subtaskCtx, sessionID, subtaskID, spec, req, func(wreq RunRequest, note string) (provider.RunResult, error) {
+		return s.runGatedAttempts(subtaskCtx, sessionID, subtaskID, spec, prov, wreq, upstreamSummary, note, maxRetries)
 	})
 
 	completedAt := time.Now()
@@ -585,6 +610,18 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 	}
 
 	if lastErr != nil {
+		if susp := suspendedFromErrOrContext(lastErr, ctx); susp != nil {
+			s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+				ID: subtaskID, ProviderSessionID: lastResult.SessionID, Status: "awaiting_signature",
+				StartedAt: &startedAt, CompletedAt: &completedAt,
+				ResultText: Truncate(lastResult.FinalText, 8000), RawOutputRef: rawRef,
+				Error: susp.Error(), ErrorKind: "suspended",
+			}))
+			return SubtaskOutcome{
+				ID: spec.ID, Title: spec.Title, Worker: workerName,
+				Result: susp.Error(),
+			}
+		}
 		kind := classifyError(lastErr, ctx)
 		s.emit(sessionID, subtaskID, trajectory.SubtaskFailed, map[string]any{
 			"spec_id": spec.ID, "error": lastErr.Error(), "kind": kind,
@@ -602,10 +639,13 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 	}
 
 	resultRef := ""
-	if lastResult.FinalText != "" && s.deps.Blobs != nil {
+	if s.deps.Blobs != nil && (lastResult.FinalText != "" || req.NodeCacheTTL > 0) {
 		if ref, perr := s.deps.Blobs.Put([]byte(lastResult.FinalText), "txt"); perr == nil {
 			resultRef = ref
 		}
+	}
+	if req.NodeCacheTTL > 0 && cacheKey != "" && resultRef != "" {
+		s.storeNodeCache(cacheKey, resultRef, workerName, "", req.NodeCacheTTL)
 	}
 	s.emit(sessionID, subtaskID, trajectory.SubtaskCompleted, map[string]any{
 		"spec_id": spec.ID, "chars": len(lastResult.FinalText), "provider_session_id": lastResult.SessionID,

@@ -3,6 +3,19 @@ package builtin
 import (
 	"os"
 	"strconv"
+
+	"github.com/unleashtheagents/uta/internal/provider"
+)
+
+const (
+	// DefaultCacheReadMultiplier applies a 90% discount (0.10x regular input
+	// price) to cached prompt read tokens when no explicit cache-read price is
+	// configured on the model.
+	DefaultCacheReadMultiplier = 0.10
+	// DefaultCacheWriteMultiplier applies a 1.25x input-price multiplier to
+	// prompt-cache creation tokens when no explicit cache-write price is
+	// configured on the model.
+	DefaultCacheWriteMultiplier = 1.25
 )
 
 // geminiPriceFromEnv reads the operator-configured per-1k-token cent rates
@@ -91,15 +104,82 @@ func NebiusEstimateUSD(env []string, model string, tokensIn, tokensOut int64) (u
 	return nebiusProfile.estimateUSD(env, model, tokensIn, tokensOut)
 }
 
+// NebiusEstimateUSDWithUsage is like NebiusEstimateUSD but applies prompt-cache
+// read/write discounts when u.CacheReadTokens or u.CacheWriteTokens is set.
+func NebiusEstimateUSDWithUsage(env []string, model string, u provider.Usage) (usd float64, ok bool) {
+	return nebiusProfile.estimateUSDWithUsage(env, model, u)
+}
+
+// EstimateUsageUSD computes the exact U.S. dollar cost for a normalized
+// provider.Usage against price, applying CacheReadUSDPerMtok (or 90% off
+// InputUSDPerMtok) to CacheReadTokens and CacheWriteUSDPerMtok (or 1.25x
+// InputUSDPerMtok) to CacheWriteTokens. When both cache counts are zero, the
+// result equals standard (TokensIn*Input + TokensOut*Output) / 1e6.
+func EstimateUsageUSD(u provider.Usage, price ModelPrice) float64 {
+	return calculateUsageUSD(u, price.InputUSDPerMtok, price.OutputUSDPerMtok, price.CacheReadUSDPerMtok, price.CacheWriteUSDPerMtok)
+}
+
+func calculateUsageUSD(u provider.Usage, inUSDPerMtok, outUSDPerMtok, cacheReadUSDPerMtok, cacheWriteUSDPerMtok float64) float64 {
+	tokensIn := u.TokensIn
+	tokensOut := u.TokensOut
+	cacheRead := u.CacheReadTokens
+	cacheWrite := u.CacheWriteTokens
+	if tokensIn < 0 {
+		tokensIn = 0
+	}
+	if tokensOut < 0 {
+		tokensOut = 0
+	}
+	if cacheRead < 0 {
+		cacheRead = 0
+	}
+	if cacheWrite < 0 {
+		cacheWrite = 0
+	}
+	if cacheRead > tokensIn {
+		cacheRead = tokensIn
+	}
+	rem := tokensIn - cacheRead
+	if cacheWrite > rem {
+		cacheWrite = rem
+	}
+	uncachedIn := rem - cacheWrite
+
+	if cacheRead == 0 && cacheWrite == 0 {
+		return (float64(tokensIn)*inUSDPerMtok + float64(tokensOut)*outUSDPerMtok) / 1e6
+	}
+
+	readRate := cacheReadUSDPerMtok
+	if readRate <= 0 && inUSDPerMtok > 0 {
+		readRate = inUSDPerMtok * DefaultCacheReadMultiplier
+	}
+	writeRate := cacheWriteUSDPerMtok
+	if writeRate <= 0 && inUSDPerMtok > 0 {
+		writeRate = inUSDPerMtok * DefaultCacheWriteMultiplier
+	}
+	return (float64(uncachedIn)*inUSDPerMtok +
+		float64(cacheRead)*readRate +
+		float64(cacheWrite)*writeRate +
+		float64(tokensOut)*outUSDPerMtok) / 1e6
+}
+
 // estimateUSD is the precise (unrounded) U.S. dollar cost of one call on
 // this provider: the operator's env rates when set, the profile's list
 // price for the model otherwise. ok is false when no price applies.
 func (p *chatProfile) estimateUSD(env []string, model string, tokensIn, tokensOut int64) (usd float64, ok bool) {
+	return p.estimateUSDWithUsage(env, model, provider.Usage{TokensIn: tokensIn, TokensOut: tokensOut})
+}
+
+// estimateUSDWithUsage computes the unrounded U.S. dollar cost of one call
+// taking prompt-cache read/write tokens into account. When cache tokens are 0,
+// costs are identical to estimateUSD and never inflated.
+func (p *chatProfile) estimateUSDWithUsage(env []string, model string, u provider.Usage) (usd float64, ok bool) {
 	if p.pricingDisabled(env) {
 		return 0, false
 	}
 	if inK, outK := p.priceFromEnv(); inK > 0 || outK > 0 {
-		return (float64(tokensIn)*float64(inK) + float64(tokensOut)*float64(outK)) / 1000 / 100, true
+		// inK/outK are cents per 1,000 tokens -> USD per 1M tokens = rate * 10.
+		return calculateUsageUSD(u, float64(inK)*10, float64(outK)*10, 0, 0), true
 	}
 	if p.price == nil {
 		return 0, false
@@ -108,7 +188,11 @@ func (p *chatProfile) estimateUSD(env []string, model string, tokensIn, tokensOu
 	if !ok {
 		return 0, false
 	}
-	return (float64(tokensIn)*inCents + float64(tokensOut)*outCents) / 1e6 / 100, true
+	var readCents, writeCents float64
+	if p.cachePrice != nil {
+		readCents, writeCents, _ = p.cachePrice(model)
+	}
+	return calculateUsageUSD(u, inCents/100, outCents/100, readCents/100, writeCents/100), true
 }
 
 // nebiusEstimateUSDCents is estimateUSDCents for the Nebius preset.
@@ -121,7 +205,11 @@ func nebiusEstimateUSDCents(env []string, model string, tokensIn, tokensOut int6
 // pessimistic upper bound but tiny calls are not each charged a full cent per
 // dimension.
 func (p *chatProfile) estimateUSDCents(env []string, model string, tokensIn, tokensOut int64) int64 {
-	usd, ok := p.estimateUSD(env, model, tokensIn, tokensOut)
+	return p.estimateUSDCentsWithUsage(env, model, provider.Usage{TokensIn: tokensIn, TokensOut: tokensOut})
+}
+
+func (p *chatProfile) estimateUSDCentsWithUsage(env []string, model string, u provider.Usage) int64 {
+	usd, ok := p.estimateUSDWithUsage(env, model, u)
 	if !ok || usd <= 0 {
 		return 0
 	}

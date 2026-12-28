@@ -26,11 +26,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/ghpr"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/improve"
 	"github.com/unleashtheagents/uta/internal/mcp"
+	"github.com/unleashtheagents/uta/internal/otel"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/redact"
@@ -99,11 +101,12 @@ type Deps struct {
 	// Defaults to context.Background() when nil.
 	Context context.Context
 
-	Store       *store.Store
-	Blobs       *store.Blobs
-	Registry    *provider.Registry
-	Usage       engine.UsageHook
-	StateDir    string
+	Store          *store.Store
+	Blobs          *store.Blobs
+	Registry       *provider.Registry
+	Usage          engine.UsageHook
+	FallbackRouter *provider.FallbackRouter
+	StateDir       string
 	ProjectRoot string
 	GlobalHome  string
 	ProjectName string
@@ -135,6 +138,7 @@ type Deps struct {
 	NebiusStatus     func() any
 	ACPConfig        func(client string) (string, bool)
 	ConfigureRun     func(ctx context.Context, req *engine.RunRequest, opts RunConfigOptions) (func(), error)
+	ResumeSuspended  func(ctx context.Context, run store.SuspendedRun) error
 	DefaultWorker    func(avail []string) string
 	ResolveProvider  func(name string) (provider.AgentProvider, bool)
 }
@@ -163,6 +167,10 @@ type Server struct {
 
 	mcpOnce    sync.Once
 	mcpHandler http.Handler
+
+	resumeMu sync.Mutex
+	resuming map[string]struct{}
+	resumeWG sync.WaitGroup
 
 	handler http.Handler
 }
@@ -194,6 +202,10 @@ func NewServer(deps Deps) *Server {
 		ledgerCache: ledgerCache,
 		hitlNonces:  hitl.NewNonceCache(hitl.DefaultMaxNonces),
 		a2aTasks:    newA2ATaskRegistry(defaultMaxA2ATasks),
+		resuming:    make(map[string]struct{}),
+	}
+	if deps.Store != nil {
+		s.SetA2ATaskStore(NewSQLiteA2ATaskStore(deps.Store))
 	}
 
 	mux := http.NewServeMux()
@@ -227,6 +239,29 @@ func (s *Server) LedgerCache() *LedgerCache { return s.ledgerCache }
 
 // ActiveRuns returns the server's active run registry.
 func (s *Server) ActiveRuns() *ActiveRunRegistry { return s.activeRuns }
+
+// WaitForResumes waits until all asynchronously launched suspended-run resumes
+// complete or ctx expires.
+func (s *Server) WaitForResumes(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		s.resumeWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // MCPServer returns the lazily initialized singleton MCP server.
 func (s *Server) MCPServer() *mcp.Server {
@@ -325,7 +360,21 @@ func (s *Server) configureRun(ctx context.Context, req *engine.RunRequest, opts 
 	if opts.Mode != nil {
 		engine.ApplyProfile(req, opts.Mode)
 	}
-	return func() {}, nil
+	var otelExp *otel.StreamExporter
+	if opts.Bus != nil {
+		var oerr error
+		otelExp, oerr = otel.StartStreamExporterFromEnv(opts.Bus)
+		if oerr != nil {
+			fmt.Fprintln(s.errOut(), "warn: otel stream exporter:", oerr)
+		}
+	}
+	return func() {
+		if otelExp != nil {
+			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = otelExp.Close(flushCtx)
+			cancel()
+		}
+	}, nil
 }
 
 func (s *Server) newRootHandler(mux *http.ServeMux) http.Handler {
@@ -522,14 +571,14 @@ func writeJSONRedacted(w http.ResponseWriter, status int, v any) {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	clean, _ := redact.String(msg)
+	clean, _ := redact.RedactAll(msg, config.RedactPIIEnabled(false, nil))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": clean})
 }
 
 func redactedJSONDump(v any) string {
-	clean, _ := redact.String(jsonDump(v))
+	clean, _ := redact.RedactAll(jsonDump(v), config.RedactPIIEnabled(false, nil))
 	return clean
 }
 

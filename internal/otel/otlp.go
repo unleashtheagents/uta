@@ -74,9 +74,11 @@ const (
 	StatusError = 2
 
 	SpanKindInternal = 1
+	SpanKindClient   = 3
 )
 
-// Attribute keys for dispatch-principal attribution and ledger provenance.
+// Attribute keys for dispatch-principal attribution, ledger provenance,
+// OTel GenAI semantic conventions, and OpenInference semantic conventions.
 const (
 	AttrPrincipalID      = "uta.principal.id"
 	AttrPrincipalSource  = "uta.principal.source"
@@ -86,6 +88,32 @@ const (
 	AttrLedgerEvents     = "uta.ledger.events"
 	AttrLedgerSigned     = "uta.ledger.signed"
 	AttrLedgerKeyID      = "uta.ledger.key_id"
+
+	AttrOpenInferenceSpanKind   = "openinference.span.kind"
+	OpenInferenceSpanKindAgent  = "AGENT"
+	OpenInferenceSpanKindLLM    = "LLM"
+	OpenInferenceSpanKindTool   = "TOOL"
+	AttrLLMModelName            = "llm.model_name"
+	AttrLLMTokenCountPrompt     = "llm.token_count.prompt"
+	AttrLLMTokenCountCompletion = "llm.token_count.completion"
+	AttrLLMTokenCountTotal      = "llm.token_count.total"
+	AttrLLMCostTotal            = "llm.cost.total"
+
+	AttrGenAIOperationName = "gen_ai.operation.name"
+	AttrGenAIAgentName     = "gen_ai.agent.name"
+	AttrGenAIRequestModel  = "gen_ai.request.model"
+	AttrGenAIResponseModel = "gen_ai.response.model"
+	AttrGenAIInputTokens   = "gen_ai.usage.input_tokens"
+	AttrGenAIOutputTokens  = "gen_ai.usage.output_tokens"
+	AttrGenAIToolName      = "gen_ai.tool.name"
+	AttrGenAIToolCallID    = "gen_ai.tool.call.id"
+
+	AttrToolName       = "tool.name"
+	AttrToolParameters = "tool.parameters"
+	AttrOutputValue    = "output.value"
+	AttrUTACostUSD     = "uta.usage.cost_usd"
+	AttrUTAToolOutcome = "uta.tool.outcome"
+	AttrUTAToolError   = "uta.tool.error"
 )
 
 // KeyValue is the OTLP attribute pair.
@@ -96,9 +124,10 @@ type KeyValue struct {
 
 // AnyValue holds exactly one of the value fields.
 type AnyValue struct {
-	StringValue *string `json:"stringValue,omitempty"`
-	IntValue    *string `json:"intValue,omitempty"` // OTLP/JSON: int64 as string
-	BoolValue   *bool   `json:"boolValue,omitempty"`
+	StringValue *string  `json:"stringValue,omitempty"`
+	IntValue    *string  `json:"intValue,omitempty"` // OTLP/JSON: int64 as string
+	DoubleValue *float64 `json:"doubleValue,omitempty"`
+	BoolValue   *bool    `json:"boolValue,omitempty"`
 }
 
 // Str builds a string attribute.
@@ -110,6 +139,11 @@ func Str(key, val string) KeyValue {
 func Int(key string, val int64) KeyValue {
 	s := itoa64(val)
 	return KeyValue{Key: key, Value: AnyValue{IntValue: &s}}
+}
+
+// Float builds a double attribute.
+func Float(key string, val float64) KeyValue {
+	return KeyValue{Key: key, Value: AnyValue{DoubleValue: &val}}
 }
 
 // Bool builds a boolean attribute.

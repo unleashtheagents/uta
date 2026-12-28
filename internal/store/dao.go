@@ -92,6 +92,16 @@ func (s *Store) MarkSession(id, status, finalAnswerRef string) error {
 	return err
 }
 
+// UpdateSessionMeta updates sessions.meta_json for an existing session row
+// (used by durable checkpoints such as Reflector iteration state).
+func (s *Store) UpdateSessionMeta(id, metaJSON string) error {
+	_, err := s.DB.Exec(
+		`UPDATE sessions SET meta_json = ? WHERE id = ?`,
+		nonEmpty(metaJSON, "{}"), id,
+	)
+	return err
+}
+
 // CreateSubtask inserts a pending subtask row.
 func (s *Store) CreateSubtask(t Subtask) error {
 	_, err := s.DB.Exec(
@@ -788,4 +798,351 @@ func (s *Store) LatestCheckpointSession() (string, error) {
 		return "", nil
 	}
 	return id, err
+}
+
+// sortableUTCLayout formats UTC timestamps as fixed-width RFC3339Nano strings
+// so SQLite lexicographical ordering and comparisons (<=, >, ORDER BY) match
+// chronological nanosecond order without precision loss.
+const sortableUTCLayout = "2006-01-02T15:04:05.000000000Z"
+
+func formatSortableUTC(t time.Time) string {
+	return t.UTC().Format(sortableUTCLayout)
+}
+
+func parseStoreTime(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}
+
+// SuspendedRun is one durable checkpoint row in suspended_runs for zero-process
+// HITL suspension across DAG and Reflector runs.
+type SuspendedRun struct {
+	SessionID  string
+	Kind       string // "dag" | "reflector"
+	ActionID   string
+	StateJSON  string
+	DeadlineAt *time.Time
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// SaveSuspendedRun upserts a suspended run checkpoint keyed by SessionID.
+func (s *Store) SaveSuspendedRun(run SuspendedRun) error {
+	if strings.TrimSpace(run.SessionID) == "" {
+		return errors.New("store: suspended run session_id is required")
+	}
+	if run.Kind != "dag" && run.Kind != "reflector" {
+		return fmt.Errorf("store: invalid suspended run kind %q (want dag or reflector)", run.Kind)
+	}
+	if strings.TrimSpace(run.ActionID) == "" {
+		return errors.New("store: suspended run action_id is required")
+	}
+	now := time.Now().UTC()
+	if run.CreatedAt.IsZero() {
+		run.CreatedAt = now
+	}
+	if run.UpdatedAt.IsZero() {
+		run.UpdatedAt = now
+	}
+	var deadline any
+	if run.DeadlineAt != nil && !run.DeadlineAt.IsZero() {
+		deadline = formatSortableUTC(*run.DeadlineAt)
+	}
+	_, err := s.DB.Exec(
+		`INSERT INTO suspended_runs (session_id, kind, action_id, state_json, deadline_at, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id) DO UPDATE SET
+		   kind        = excluded.kind,
+		   action_id   = excluded.action_id,
+		   state_json  = excluded.state_json,
+		   deadline_at = excluded.deadline_at,
+		   updated_at  = excluded.updated_at`,
+		run.SessionID, run.Kind, run.ActionID, nonEmpty(run.StateJSON, "{}"),
+		deadline, formatSortableUTC(run.CreatedAt), formatSortableUTC(run.UpdatedAt),
+	)
+	return err
+}
+
+func scanSuspendedRun(scan func(dest ...any) error) (SuspendedRun, error) {
+	var (
+		run        SuspendedRun
+		deadline   sql.NullString
+		createdStr string
+		updatedStr string
+	)
+	if err := scan(&run.SessionID, &run.Kind, &run.ActionID, &run.StateJSON, &deadline, &createdStr, &updatedStr); err != nil {
+		return SuspendedRun{}, err
+	}
+	if deadline.Valid && strings.TrimSpace(deadline.String) != "" {
+		if t, err := parseStoreTime(deadline.String); err == nil {
+			run.DeadlineAt = &t
+		}
+	}
+	if t, err := parseStoreTime(createdStr); err == nil {
+		run.CreatedAt = t
+	}
+	if t, err := parseStoreTime(updatedStr); err == nil {
+		run.UpdatedAt = t
+	}
+	return run, nil
+}
+
+// GetSuspendedRun returns the suspended run checkpoint for sessionID, or sql.ErrNoRows.
+func (s *Store) GetSuspendedRun(sessionID string) (SuspendedRun, error) {
+	row := s.ReadDB().QueryRow(
+		`SELECT session_id, kind, action_id, state_json, deadline_at, created_at, updated_at
+		   FROM suspended_runs WHERE session_id = ?`, sessionID,
+	)
+	return scanSuspendedRun(row.Scan)
+}
+
+// GetSuspendedRunByAction returns the suspended run checkpoint waiting on actionID,
+// or sql.ErrNoRows.
+func (s *Store) GetSuspendedRunByAction(actionID string) (SuspendedRun, error) {
+	row := s.ReadDB().QueryRow(
+		`SELECT session_id, kind, action_id, state_json, deadline_at, created_at, updated_at
+		   FROM suspended_runs WHERE action_id = ? ORDER BY updated_at DESC LIMIT 1`, actionID,
+	)
+	return scanSuspendedRun(row.Scan)
+}
+
+// ListSuspendedRuns lists suspended runs newest-first. Pass kind="" for all
+// kinds, or "dag"/"reflector" to filter.
+func (s *Store) ListSuspendedRuns(kind string, limit, offset int) ([]SuspendedRun, error) {
+	q := `SELECT session_id, kind, action_id, state_json, deadline_at, created_at, updated_at FROM suspended_runs`
+	var args []any
+	if strings.TrimSpace(kind) != "" {
+		q += ` WHERE kind = ?`
+		args = append(args, kind)
+	}
+	q += ` ORDER BY updated_at DESC, session_id ASC`
+	pageSQL, pageArgs := paginationSQL(limit, offset)
+	q += pageSQL
+	args = append(args, pageArgs...)
+
+	rows, err := s.ReadDB().Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SuspendedRun
+	for rows.Next() {
+		run, err := scanSuspendedRun(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, run)
+	}
+	return out, rows.Err()
+}
+
+// DeleteSuspendedRun removes a suspended run checkpoint by sessionID (idempotent).
+func (s *Store) DeleteSuspendedRun(sessionID string) error {
+	_, err := s.DB.Exec(`DELETE FROM suspended_runs WHERE session_id = ?`, sessionID)
+	return err
+}
+
+// NodeCacheEntry is one row in node_cache referencing a content-addressed
+// subtask output blob.
+type NodeCacheEntry struct {
+	CacheKey     string
+	OutputBlobID string
+	Provider     string
+	Model        string
+	ExpiresAt    time.Time
+	CreatedAt    time.Time
+}
+
+// PutNodeCache upserts a cached node result entry.
+func (s *Store) PutNodeCache(entry NodeCacheEntry) error {
+	if strings.TrimSpace(entry.CacheKey) == "" {
+		return errors.New("store: node_cache cache_key is required")
+	}
+	if strings.TrimSpace(entry.OutputBlobID) == "" {
+		return errors.New("store: node_cache output_blob_id is required")
+	}
+	if entry.ExpiresAt.IsZero() {
+		return errors.New("store: node_cache expires_at is required")
+	}
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.DB.Exec(
+		`INSERT INTO node_cache (cache_key, output_blob_id, provider, model, expires_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(cache_key) DO UPDATE SET
+		   output_blob_id = excluded.output_blob_id,
+		   provider       = excluded.provider,
+		   model          = excluded.model,
+		   expires_at     = excluded.expires_at,
+		   created_at     = excluded.created_at`,
+		entry.CacheKey, entry.OutputBlobID, nullable(entry.Provider), nullable(entry.Model),
+		formatSortableUTC(entry.ExpiresAt), formatSortableUTC(entry.CreatedAt),
+	)
+	return err
+}
+
+// GetNodeCache looks up an unexpired node_cache entry for cacheKey relative to
+// now (defaults to time.Now().UTC() when zero). Returns (entry, true, nil) on
+// hit, (zero, false, nil) on miss or expiry.
+func (s *Store) GetNodeCache(cacheKey string, now time.Time) (NodeCacheEntry, bool, error) {
+	if strings.TrimSpace(cacheKey) == "" {
+		return NodeCacheEntry{}, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var (
+		e          NodeCacheEntry
+		expiresStr string
+		createdStr string
+	)
+	err := s.ReadDB().QueryRow(
+		`SELECT cache_key, output_blob_id, COALESCE(provider, ''), COALESCE(model, ''), expires_at, created_at
+		   FROM node_cache WHERE cache_key = ?`, cacheKey,
+	).Scan(&e.CacheKey, &e.OutputBlobID, &e.Provider, &e.Model, &expiresStr, &createdStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return NodeCacheEntry{}, false, nil
+	}
+	if err != nil {
+		return NodeCacheEntry{}, false, err
+	}
+	exp, err := parseStoreTime(expiresStr)
+	if err != nil {
+		return NodeCacheEntry{}, false, nil
+	}
+	e.ExpiresAt = exp
+	if cr, cerr := parseStoreTime(createdStr); cerr == nil {
+		e.CreatedAt = cr
+	}
+	if !e.ExpiresAt.After(now.UTC()) {
+		return NodeCacheEntry{}, false, nil
+	}
+	return e, true, nil
+}
+
+// PruneNodeCache deletes all node_cache entries expired at or before now
+// (defaults to time.Now().UTC() when zero) and returns the number removed.
+func (s *Store) PruneNodeCache(now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	res, err := s.DB.Exec(`DELETE FROM node_cache WHERE expires_at <= ?`, formatSortableUTC(now))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// A2ATaskRow is one persisted A2A task record in a2a_tasks.
+type A2ATaskRow struct {
+	TaskID      string
+	ContextID   string
+	State       string
+	PayloadJSON string
+	UpdatedAt   time.Time
+}
+
+// SaveA2ATask upserts an A2A task record keyed by TaskID.
+func (s *Store) SaveA2ATask(task A2ATaskRow) error {
+	if strings.TrimSpace(task.TaskID) == "" {
+		return errors.New("store: a2a task_id is required")
+	}
+	if strings.TrimSpace(task.State) == "" {
+		return errors.New("store: a2a state is required")
+	}
+	if task.UpdatedAt.IsZero() {
+		task.UpdatedAt = time.Now().UTC()
+	}
+	_, err := s.DB.Exec(
+		`INSERT INTO a2a_tasks (task_id, context_id, state, payload_json, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(task_id) DO UPDATE SET
+		   context_id   = excluded.context_id,
+		   state        = excluded.state,
+		   payload_json = excluded.payload_json,
+		   updated_at   = excluded.updated_at`,
+		task.TaskID, task.ContextID, task.State, nonEmpty(task.PayloadJSON, "{}"), formatSortableUTC(task.UpdatedAt),
+	)
+	return err
+}
+
+// GetA2ATask returns one persisted A2A task by taskID, or sql.ErrNoRows.
+func (s *Store) GetA2ATask(taskID string) (A2ATaskRow, error) {
+	var (
+		row        A2ATaskRow
+		updatedStr string
+	)
+	err := s.ReadDB().QueryRow(
+		`SELECT task_id, context_id, state, payload_json, updated_at FROM a2a_tasks WHERE task_id = ?`, taskID,
+	).Scan(&row.TaskID, &row.ContextID, &row.State, &row.PayloadJSON, &updatedStr)
+	if err != nil {
+		return A2ATaskRow{}, err
+	}
+	if t, terr := parseStoreTime(updatedStr); terr == nil {
+		row.UpdatedAt = t
+	}
+	return row, nil
+}
+
+// ListA2ATasks returns persisted A2A tasks newest-first, optionally filtered
+// by contextID and/or state.
+func (s *Store) ListA2ATasks(contextID, state string, limit, offset int) ([]A2ATaskRow, error) {
+	q := `SELECT task_id, context_id, state, payload_json, updated_at FROM a2a_tasks`
+	var (
+		clauses []string
+		args    []any
+	)
+	if strings.TrimSpace(contextID) != "" {
+		clauses = append(clauses, `context_id = ?`)
+		args = append(args, contextID)
+	}
+	if strings.TrimSpace(state) != "" {
+		clauses = append(clauses, `state = ?`)
+		args = append(args, state)
+	}
+	if len(clauses) > 0 {
+		q += ` WHERE ` + strings.Join(clauses, ` AND `)
+	}
+	q += ` ORDER BY updated_at DESC, task_id ASC`
+	pageSQL, pageArgs := paginationSQL(limit, offset)
+	q += pageSQL
+	args = append(args, pageArgs...)
+
+	rows, err := s.ReadDB().Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []A2ATaskRow
+	for rows.Next() {
+		var (
+			row        A2ATaskRow
+			updatedStr string
+		)
+		if err := rows.Scan(&row.TaskID, &row.ContextID, &row.State, &row.PayloadJSON, &updatedStr); err != nil {
+			return nil, err
+		}
+		if t, terr := parseStoreTime(updatedStr); terr == nil {
+			row.UpdatedAt = t
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// DeleteA2ATask removes a persisted A2A task by taskID (idempotent).
+func (s *Store) DeleteA2ATask(taskID string) error {
+	_, err := s.DB.Exec(`DELETE FROM a2a_tasks WHERE task_id = ?`, taskID)
+	return err
 }

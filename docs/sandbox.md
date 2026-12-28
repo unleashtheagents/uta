@@ -11,10 +11,10 @@ system. It covers what uta executes itself:
 | | What happens |
 |---|---|
 | A model's command (`run_command`) | runs inside an OS sandbox: Seatbelt on macOS, bubblewrap on Linux |
-| A verify command (`--verify`), a workflow `gate:` | the same. The operator wrote the command, but it executes what the model wrote |
+| A verify command (`--verify`), a workflow `gate:`, or an eval `gate:` | the same. The operator wrote the command, but it executes or inspects what the model wrote |
 | The file tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `glob`) | follow the same path rules, after resolving symbolic links |
 | The environment of every such command | is filtered: variables whose names look like secrets are not passed on |
-| A provider that is a CLI of its own (`claude`, `agy`) | the whole CLI runs in the OS sandbox, with its own login given back: see [Providers that are a CLI of their own](#providers-that-are-a-cli-of-their-own) |
+| A provider that is a CLI of its own (`claude`, `agy`, `codex`, `gemini`) | the whole CLI runs in the OS sandbox on macOS and Linux, with its own login and runtime state given back: see [Providers that are a CLI of their own](#providers-that-are-a-cli-of-their-own) |
 
 It is on by default. `uta sandbox show` says what applies in the current
 directory, and tests it:
@@ -142,51 +142,83 @@ else.
 
 ## Providers that are a CLI of their own
 
-`claude` and `agy` do not hand their tool calls to uta. The CLI runs its own
-shell and its own file tools: what its model does, the CLI does. So uta runs
-the whole CLI in the sandbox, and every command the CLI starts inherits it.
-The rules are the ones for commands, plus what the provider's section in the
-rules gives back, because the CLI cannot work without it:
+`claude`, `agy`, `codex`, and `gemini` do not hand their tool calls to uta.
+Each CLI runs its own shell and its own file tools: what its model does, the
+CLI does. So uta runs the whole CLI in the OS sandbox (Seatbelt on macOS,
+`bubblewrap` on Linux), and every command the CLI starts inherits it. The
+rules are the ones for commands, plus what the provider's section in
+`internal/sandbox/default.yaml` gives back so the CLI can authenticate and
+save session history:
 
-| | Claude Code (`claude`) | Antigravity (`agy`) |
-|---|---|---|
-| may read | `~/.claude`, `~/.claude.json`, the login Keychain | `~/.gemini`, `~/.antigravity`, the login Keychain |
-| may write | conversations and state under `~/.claude` (`projects`, `todos`, `shell-snapshots`, …), the login Keychain | conversations and state under `~/.gemini/antigravity-cli`, the login Keychain |
-| network | open | open |
+| | Claude Code (`claude`) | Antigravity (`agy`) | OpenAI Codex (`codex`) | Gemini CLI (`gemini`) |
+|---|---|---|---|---|
+| `systems` | `darwin`, `linux` | `darwin`, `linux` | `darwin`, `linux` | `darwin`, `linux` |
+| may read | `~/.claude`, `~/.claude.json`, `~/.config/claude`, plus XDG/Node/Homebrew/system read-only paths | `~/.gemini`, `~/.antigravity`, `~/.config/antigravity`, plus XDG/Homebrew/system read-only paths | `~/.codex`, `~/.config/codex`, plus XDG/Node/Rust/Homebrew/system read-only paths | `~/.gemini`, `~/.config/gemini`, plus XDG/Node/Homebrew/system read-only paths (`~/.gemini/antigravity-cli` stays hidden via `deny_read`) |
+| may write | session & runtime state under `~/.claude` (`projects`, `sessions`, `todos`, `shell-snapshots`, `.credentials.json`, …) and `~/.cache/claude*` / `~/.local/state/claude` | runtime state under `~/.gemini/antigravity-cli` (`conversations`, `cache`, `brain`, `oauth_creds.json`, …) and `~/.cache/antigravity*` / `~/.local/state/antigravity*` | runtime state under `~/.codex` (`sessions`, `log`, `tmp`, `cache`, `state`, `sqlite`, `auth.json`, …) and `~/.cache/codex` / `~/.local/state/codex` | runtime state under `~/.gemini` (`tmp`, `history`, `logs`, `cache`, `state`, `telemetry`, `oauth_creds.json`, …) and `~/.cache/gemini*` / `~/.local/state/gemini*` |
+| macOS Keychain | `keychain_unless_env`: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` | `~/Library/Keychains` RW (interactive macOS OAuth) | `keychain_unless_env`: `OPENAI_API_KEY`, `CODEX_API_KEY` | `keychain_unless_env`: `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+| network | `full` | `full` | `full` | `full` |
 
 Everything else holds as for a command: the project is writable, `.uta/`
-and the git hooks are not, your keys and uta's home are hidden.
+and the git hooks/config are not, your credentials (`~/.ssh`, `~/.aws`,
+`~/.config/gh`, `~/.config/gcloud`, `~/.local/share/keyrings`, `~/.npmrc`,
+`~/.cargo/credentials*`) and uta's home remain hidden, and other CLI
+providers' login/config directories (`~/.claude`, `~/.config/claude`,
+`~/.codex`, `~/.config/codex`, `~/.gemini`, `~/.config/gemini`,
+`~/.antigravity`, `~/.config/antigravity`) stay hidden from one another
+(including `gemini` isolating `~/.gemini/antigravity-cli`).
 
 ```
 uta sandbox show --provider claude                      what applies to the CLI
+uta sandbox show --provider codex                       inspect codex confinement (macOS or Linux)
+uta sandbox show --provider gemini                      inspect gemini confinement (macOS or Linux)
 uta sandbox exec --provider claude -- claude -p hi      run it the way uta runs it
 uta sandbox why  --provider claude ~/.claude/settings.json
 ```
 
-**Settings are not writable.** What a CLI may write is a list of names, and
-its settings are not on it. A model that could write
-`~/.claude/settings.json` could add a hook there, and the next time you
-start Claude Code yourself the hook would run with no sandbox around it. The
-same goes for `~/.claude.json`, which names MCP servers, and for plugins and
-skills. Claude Code notices that it cannot save its configuration and
-carries on; the conversation is saved, so `--resume` works.
+**Settings are not writable.** What a CLI may write is an explicit allowlist
+of runtime state paths, and configuration files are excluded:
+`~/.claude/settings.json` and `~/.claude.json` for `claude`,
+`~/.codex/config.toml` / `AGENTS.md` / skills for `codex`, and
+`~/.gemini/settings.json` / `~/.config/gemini/settings.json` / `GEMINI.md` /
+extensions for `gemini`. A model that could edit those settings could install
+a hook or MCP server that runs unconfined the next time you invoke the CLI
+yourself. Conversations and session state stay writable, so `--resume` /
+`codex exec resume` / `gemini -r` keep working.
 
 Things to know:
 
-- **macOS only, for now.** The two sections carry `systems: [darwin]`: that
-  is where they were run with a real login. On Linux both CLIs run as they
-  did before the sandbox, and `uta sandbox show --provider claude` says so.
-- **The Keychain.** Both CLIs keep their login in the macOS login Keychain,
-  so their sections open `~/Library/Keychains`, for writing too: a login that
-  was renewed has to be stored. A command the CLI starts can therefore ask
-  the Keychain for other items (macOS asks you before it hands out an item
-  another program stored) and can damage the file. If you give Claude Code a
-  token in the environment instead (`claude setup-token`, then
-  `CLAUDE_CODE_OAUTH_TOKEN`), close it:
+- **macOS (`Seatbelt`) and Linux (`bubblewrap`) parity.** All four built-in
+  CLI sections (`claude`, `agy`, `codex`, `gemini`) carry
+  `systems: [darwin, linux]`. Each includes Linux/XDG/toolchain read-only
+  paths (`/usr`, `/lib`, `/lib64`, `/etc`, `/home/linuxbrew`, `~/.config`,
+  `~/.cache`, `~/.local`, Node/nvm/volta/fnm, and Rust/cargo for `codex`)
+  while deeper `deny_read` rules keep secrets and other providers hidden. On
+  Windows (or any OS not listed in `systems`), CLIs run unconfined unless
+  `mode: require` refuses them.
+- **Conditional Keychain tightening (`keychain_unless_env`).** Interactive
+  macOS OAuth logins store and refresh tokens in `~/Library/Keychains`, but
+  exposing the user's Keychain is unnecessary when explicit API-key or
+  OAuth-token environment variables are provided. `claude`, `codex`, and
+  `gemini` use declarative `keychain_unless_env` rules in
+  `internal/sandbox/default.yaml`:
+  - `claude`: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`
+  - `codex`: `OPENAI_API_KEY`, `CODEX_API_KEY`
+  - `gemini`: `GEMINI_API_KEY`, `GOOGLE_API_KEY`
+
+  On macOS (`darwin`), `~/Library/Keychains` is granted read/write access
+  **only when none** of that provider's listed environment variables is set
+  (interactive OAuth session). Whenever any listed variable is non-empty
+  (headless CI, API-key runs, or `CLAUDE_CODE_OAUTH_TOKEN`),
+  `~/Library/Keychains` remains hidden by the base `deny_read` rule. On
+  Linux, `keychain_unless_env` has no effect (Linux file-backed OAuth refresh
+  paths such as `~/.claude/.credentials.json`, `~/.codex/auth.json`, and
+  `~/.gemini/oauth_creds.json` are scoped individually). You can always close
+  the Keychain unconditionally for any provider (such as `agy`) in
+  `~/.uta/sandbox.yaml`:
 
   ```yaml
   providers:
-    claude:
+    agy:
       deny_read: ["~/Library/Keychains"]
   ```
 - **The network is open** to the CLI and to what it starts, because the
@@ -207,10 +239,10 @@ Things to know:
 - **A sandbox in a sandbox.** macOS does not let a sandboxed program start
   another sandbox. If you switched on Claude Code's own sandbox, it cannot
   start inside this one; use one of the two (`confine: false` below).
-- **`gemini` has no section** and runs as before. So does a provider you
-  defined yourself, until you write a section under its name.
-- **`require`** refuses to run a provider that has no section: it could not
-  be confined.
+- **Custom providers.** A provider you defined yourself runs unconfined until
+  you write a section under its name.
+- **`require`** refuses to run a provider that has no section for the current
+  OS: it could not be confined.
 
 A section of your own, for a provider uta has none for or to change one it
 has:
@@ -476,7 +508,8 @@ file are trusted layers. Unless the repository is explicitly trusted,
   `{workdir}` (absolute paths, `~/`, `..` traversal, or external
   placeholders), `env.keep`, `env.set`, `seatbelt:` rules, new
   `providers.<name>` sections, `providers.<name>.confine: false`,
-  `providers.<name>.systems`, and `secret_files` `!` negations.
+  `providers.<name>.systems`, `providers.<name>.keychain_unless_env`, and
+  `secret_files` `!` negations.
 
 When any weakening directive is ignored, uta logs a one-time warning naming
 the ignored directives and explaining how to opt in via `UTA_TRUST_REPO=1`
@@ -624,13 +657,15 @@ Differences worth knowing:
 
 ## What it does not do
 
-- **It does not cover every provider that is a CLI of its own.** `claude`
-  and `agy` are confined on macOS; `gemini`, a provider you defined, and
-  every CLI on Linux run as before until a section says otherwise. Verify
-  commands and gates are confined for every provider.
+- **It does not cover custom CLI providers or Windows.** Built-in CLI
+  providers (`claude`, `agy`, `codex`, `gemini`) are confined on both macOS
+  (Seatbelt) and Linux (`bubblewrap`); custom providers you defined run as
+  before until a `providers.<name>` section says otherwise, and Windows has
+  no OS sandbox yet. Verify commands, workflow gates, and eval `gate:`
+  assertions are confined for every provider (with secret env vars scrubbed).
 - **It does not confine what the operator runs.** Permission hooks,
-  `--isolate-setup` commands, workflow `tool:` steps, eval assertions, MCP
-  servers and uta's own git calls run as before.
+  `--isolate-setup` commands, workflow `tool:` steps, MCP servers and uta's
+  own git calls run as before.
 - **It does not hide the project.** A command can read every file in the
   working directory, and what a model reads goes to the model's provider.
   uta names the files that look like secrets and leaves the decision to you:

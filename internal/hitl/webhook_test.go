@@ -490,3 +490,95 @@ func TestSendWebhook_BlocksInsecureRedirect(t *testing.T) {
 		t.Errorf("unexpected redirect error: %v", err)
 	}
 }
+
+func TestCallbackTTL_ConfigAndEnvValidation(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	p := &Pending{
+		ActionID:  "act-ttl",
+		SessionID: "sess-ttl",
+		Action:    "tool_call",
+		Severity:  "high",
+		Prompt:    "Approve long wait?",
+	}
+
+	// 1. Default when unset is DefaultCallbackTTL (15m).
+	t.Setenv(CallbackTTLEnv, "")
+	ttl, err := ResolveCallbackTTL(0)
+	if err != nil || ttl != DefaultCallbackTTL {
+		t.Fatalf("default TTL = (%s, %v), want (%s, nil)", ttl, err, DefaultCallbackTTL)
+	}
+
+	// 2. Env var supports both Go duration ("24h") and day suffix ("7d").
+	t.Setenv(CallbackTTLEnv, "7d")
+	ttl, err = ResolveCallbackTTL(0)
+	if err != nil || ttl != 7*24*time.Hour {
+		t.Fatalf("env 7d TTL = (%s, %v), want 168h", ttl, err)
+	}
+	_, body, _, err := FormatNotification(FormatWebhook, p, NotifyOptions{
+		Secret:       testWebhookSecret,
+		CallbackBase: "https://uta.example.com/api/hitl/callback",
+		Now:          now,
+	})
+	if err != nil {
+		t.Fatalf("FormatNotification with 7d env: %v", err)
+	}
+	var env webhookEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	wantExp := now.Add(7 * 24 * time.Hour).Unix()
+	if env.Callbacks == nil || env.Callbacks.ExpiresAt != wantExp {
+		t.Fatalf("ExpiresAt = %v, want %d", env.Callbacks, wantExp)
+	}
+
+	// 3. Explicit WebhookConfig.CallbackTTL overrides UTA_HITL_CALLBACK_TTL.
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	if err := SendWebhook(context.Background(), WebhookConfig{
+		URL:          srv.URL,
+		Format:       FormatWebhook,
+		Secret:       testWebhookSecret,
+		CallbackBase: "https://uta.example.com/api/hitl/callback",
+		CallbackTTL:  48 * time.Hour,
+		Now:          now,
+	}, p); err != nil {
+		t.Fatalf("SendWebhook 48h: %v", err)
+	}
+	var sent webhookEnvelope
+	if err := json.Unmarshal(gotBody, &sent); err != nil {
+		t.Fatalf("unmarshal sent: %v", err)
+	}
+	if sent.Callbacks == nil || sent.Callbacks.ExpiresAt != now.Add(48*time.Hour).Unix() {
+		t.Fatalf("sent ExpiresAt = %+v, want %d", sent.Callbacks, now.Add(48*time.Hour).Unix())
+	}
+
+	// 4. Reject invalid explicit values and invalid env values.
+	if _, err := ResolveCallbackTTL(-time.Minute); err == nil {
+		t.Error("expected error for negative CallbackTTL")
+	}
+	if _, err := ResolveCallbackTTL(8 * 24 * time.Hour); err == nil {
+		t.Error("expected error for CallbackTTL > 7d")
+	}
+	if err := SendWebhook(context.Background(), WebhookConfig{
+		URL:          srv.URL,
+		Format:       FormatWebhook,
+		Secret:       testWebhookSecret,
+		CallbackBase: "https://uta.example.com/api/hitl/callback",
+		CallbackTTL:  8 * 24 * time.Hour,
+		Now:          now,
+	}, p); err == nil {
+		t.Error("expected SendWebhook to reject CallbackTTL > 7d")
+	}
+
+	for _, bad := range []string{"not-a-duration", "0s", "-5m", "8d", "169h"} {
+		t.Setenv(CallbackTTLEnv, bad)
+		if _, err := ResolveCallbackTTL(0); err == nil {
+			t.Errorf("expected error for %s=%q", CallbackTTLEnv, bad)
+		}
+	}
+}

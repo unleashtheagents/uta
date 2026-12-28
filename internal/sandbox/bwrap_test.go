@@ -163,3 +163,224 @@ func TestBwrapWorktreeOutsideWorkdirNotHeld(t *testing.T) {
 		t.Errorf("dirs = %v, want only %s", dirs, filepath.Join(wt, ".uta"))
 	}
 }
+
+func TestBwrapProviderArgvRendering(t *testing.T) {
+	home := tree(t,
+		".ssh/id_ed25519",
+		".uta/credentials.env",
+		".uta/sandbox-cache/",
+		".config/gh/hosts.yml",
+		".config/claude/config.json",
+		".config/codex/config.toml",
+		".config/gemini/settings.json",
+		".config/antigravity/config.json",
+		".cache/claude/",
+		".cache/codex/",
+		".cache/gemini/",
+		".cache/antigravity/",
+		".local/share/keyrings/login.keyring",
+		".local/state/claude/",
+		".local/state/codex/",
+		".local/state/gemini/",
+		".local/state/antigravity/",
+		".nvm/versions/",
+		".cargo/bin/codex",
+		".cargo/credentials.toml",
+		".claude/settings.json",
+		".claude/projects/p/s.jsonl",
+		".claude/.credentials.json",
+		".claude.json",
+		".codex/config.toml",
+		".codex/sessions/rollout.jsonl",
+		".codex/auth.json",
+		".gemini/settings.json",
+		".gemini/tmp/chats/c.json",
+		".gemini/oauth_creds.json",
+		".gemini/antigravity-cli/settings.json",
+		".gemini/antigravity-cli/conversations/c",
+		".gemini/antigravity-cli/oauth_creds.json",
+		".antigravity/config.json",
+	)
+	work := tree(t, "a.go", ".uta/sandbox.yaml", ".git/hooks/pre-commit", ".git/config")
+	tmpDir := tree(t, "tmp/")
+	utaHome := filepath.Join(home, ".uta")
+	cacheDir := filepath.Join(utaHome, "sandbox-cache")
+	scope := Scope{Workdir: work, UserHome: home, UTAHome: utaHome, Tmp: tmpDir, Cache: cacheDir}
+	at := func(rel string) string { return filepath.Join(home, filepath.FromSlash(rel)) }
+
+	// Synthetic Linux lookup: delegates to real filesystem for test dirs and
+	// reports Linux system dirs (/usr, /lib, /etc) as existing directories even
+	// when running this unit test on macOS.
+	etcPath := canon("/etc")
+	usrPath := canon("/usr")
+	libPath := canon("/lib")
+	linuxLookup := func(target string) (exists, dir, link bool) {
+		switch target {
+		case usrPath, libPath, etcPath:
+			return true, true, false
+		}
+		return lookupPath(target)
+	}
+
+	type bwrapCase struct {
+		roBind   []string
+		rwBind   []string
+		tmpfs    []string
+		order    [][2]string
+		env      []string
+	}
+
+	cases := map[string]bwrapCase{
+		"claude": {
+			roBind: []string{
+				usrPath, libPath, etcPath,
+				at(".claude"), at(".claude.json"), at(".config/claude"),
+				at(".config"), at(".cache"), at(".local"),
+				filepath.Join(work, ".uta"), filepath.Join(work, ".git", "hooks"), filepath.Join(work, ".git", "config"),
+			},
+			rwBind: []string{
+				work, tmpDir, cacheDir,
+				at(".claude/projects"), at(".claude/.credentials.json"),
+				at(".cache/claude"), at(".local/state/claude"),
+			},
+			tmpfs: []string{
+				at(".ssh"), utaHome, at(".config/gh"), at(".local/share/keyrings"),
+				at(".codex"), at(".config/codex"), at(".gemini"), at(".config/gemini"), at(".antigravity"),
+			},
+			order: [][2]string{
+				{" --ro-bind / / ", " --bind " + work + " " + work + " "},
+				{" --bind " + work + " " + work + " ", " --ro-bind " + filepath.Join(work, ".uta") + " " + filepath.Join(work, ".uta") + " "},
+				{" --ro-bind " + at(".claude") + " " + at(".claude") + " ", " --bind " + at(".claude/projects") + " " + at(".claude/projects") + " "},
+				{" --ro-bind " + at(".config") + " " + at(".config") + " ", " --tmpfs " + at(".config/gh") + " "},
+				{" --ro-bind " + at(".local") + " " + at(".local") + " ", " --tmpfs " + at(".local/share/keyrings") + " "},
+				{" --tmpfs " + utaHome + " ", " --bind " + cacheDir + " " + cacheDir + " "},
+			},
+			env: []string{"ANTHROPIC_API_KEY=sk-ant-test"},
+		},
+		"agy": {
+			roBind: []string{
+				usrPath, libPath, etcPath,
+				at(".gemini"), at(".antigravity"), at(".config/antigravity"),
+				at(".config"), at(".cache"), at(".local"),
+				filepath.Join(work, ".uta"), filepath.Join(work, ".git", "hooks"),
+			},
+			rwBind: []string{
+				work, tmpDir, cacheDir,
+				at(".gemini/antigravity-cli/conversations"), at(".gemini/antigravity-cli/oauth_creds.json"),
+				at(".cache/antigravity"), at(".local/state/antigravity"),
+			},
+			tmpfs: []string{
+				at(".ssh"), utaHome, at(".config/gh"), at(".local/share/keyrings"),
+				at(".claude"), at(".codex"), at(".config/codex"), at(".config/gemini"),
+			},
+			order: [][2]string{
+				{" --ro-bind " + at(".gemini") + " " + at(".gemini") + " ", " --bind " + at(".gemini/antigravity-cli/conversations") + " " + at(".gemini/antigravity-cli/conversations") + " "},
+				{" --ro-bind " + at(".config") + " " + at(".config") + " ", " --tmpfs " + at(".config/gh") + " "},
+			},
+		},
+		"codex": {
+			roBind: []string{
+				usrPath, libPath, etcPath,
+				at(".codex"), at(".config/codex"),
+				at(".config"), at(".cache"), at(".local"), at(".nvm"), at(".cargo/bin"),
+				filepath.Join(work, ".uta"), filepath.Join(work, ".git", "hooks"),
+			},
+			rwBind: []string{
+				work, tmpDir, cacheDir,
+				at(".codex/sessions"), at(".codex/auth.json"),
+				at(".cache/codex"), at(".local/state/codex"),
+			},
+			tmpfs: []string{
+				at(".ssh"), utaHome, at(".config/gh"), at(".local/share/keyrings"),
+				at(".claude"), at(".config/claude"), at(".gemini"), at(".config/gemini"), at(".antigravity"),
+			},
+			order: [][2]string{
+				{" --ro-bind " + at(".codex") + " " + at(".codex") + " ", " --bind " + at(".codex/sessions") + " " + at(".codex/sessions") + " "},
+				{" --ro-bind " + at(".config") + " " + at(".config") + " ", " --tmpfs " + at(".config/gemini") + " "},
+				{" --ro-bind " + at(".local") + " " + at(".local") + " ", " --tmpfs " + at(".local/share/keyrings") + " "},
+			},
+			env: []string{"OPENAI_API_KEY=sk-openai-test"},
+		},
+		"gemini": {
+			roBind: []string{
+				usrPath, libPath, etcPath,
+				at(".gemini"), at(".config/gemini"),
+				at(".config"), at(".cache"), at(".local"), at(".nvm"),
+				filepath.Join(work, ".uta"), filepath.Join(work, ".git", "hooks"),
+			},
+			rwBind: []string{
+				work, tmpDir, cacheDir,
+				at(".gemini/tmp"), at(".gemini/oauth_creds.json"),
+				at(".cache/gemini"), at(".local/state/gemini"),
+			},
+			tmpfs: []string{
+				at(".ssh"), utaHome, at(".config/gh"), at(".local/share/keyrings"),
+				at(".claude"), at(".config/claude"), at(".codex"), at(".config/codex"),
+				at(".antigravity"), at(".gemini/antigravity-cli"),
+			},
+			order: [][2]string{
+				{" --ro-bind " + at(".gemini") + " " + at(".gemini") + " ", " --bind " + at(".gemini/tmp") + " " + at(".gemini/tmp") + " "},
+				{" --ro-bind " + at(".gemini") + " " + at(".gemini") + " ", " --tmpfs " + at(".gemini/antigravity-cli") + " "},
+				{" --ro-bind " + at(".config") + " " + at(".config") + " ", " --tmpfs " + at(".config/codex") + " "},
+			},
+			env: []string{"GEMINI_API_KEY=gem-test"},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			own, why := DefaultRules().forProviderOn(name, "linux")
+			if own == nil {
+				t.Fatalf("forProviderOn(%s, linux): %s", name, why)
+			}
+			pol := own.resolve(scope, tc.env)
+			args, _ := bwrapArgs(pol, linuxLookup)
+			joined := " " + strings.Join(args, " ") + " "
+
+			for _, baseFlag := range []string{
+				" --die-with-parent ", " --new-session ", " --unshare-pid ", " --unshare-ipc ",
+				" --ro-bind / / ", " --dev /dev ", " --proc /proc ", " --chdir " + work + " ",
+			} {
+				if !strings.Contains(joined, baseFlag) {
+					t.Errorf("%s: missing base flag %q in bwrap args:\n%s", name, baseFlag, joined)
+				}
+			}
+			// CLI providers have network: full, so --unshare-net must NOT be set.
+			if strings.Contains(joined, " --unshare-net ") {
+				t.Errorf("%s: bwrap args unexpectedly include --unshare-net for network: full", name)
+			}
+			// Credentials file ~/.cargo/credentials.toml is hidden with /dev/null bind.
+			if want := " --ro-bind /dev/null " + at(".cargo/credentials.toml") + " "; !strings.Contains(joined, want) {
+				t.Errorf("%s: missing %q in bwrap args", name, want)
+			}
+			// macOS Keychain is never bind-mounted on Linux.
+			if strings.Contains(joined, "Library/Keychains") {
+				t.Errorf("%s: Linux bwrap args must not mount Library/Keychains:\n%s", name, joined)
+			}
+			for _, p := range tc.roBind {
+				want := " --ro-bind " + p + " " + p + " "
+				if !strings.Contains(joined, want) {
+					t.Errorf("%s: missing%sin bwrap args:\n%s", name, want, joined)
+				}
+			}
+			for _, p := range tc.rwBind {
+				want := " --bind " + p + " " + p + " "
+				if !strings.Contains(joined, want) {
+					t.Errorf("%s: missing%sin bwrap args:\n%s", name, want, joined)
+				}
+			}
+			for _, p := range tc.tmpfs {
+				want := " --tmpfs " + p + " "
+				if !strings.Contains(joined, want) {
+					t.Errorf("%s: missing%sin bwrap args:\n%s", name, want, joined)
+				}
+			}
+			for _, pair := range tc.order {
+				i, j := strings.Index(joined, pair[0]), strings.Index(joined, pair[1])
+				if i < 0 || j < 0 || i > j {
+					t.Errorf("%s: want %q before %q (positions %d, %d)", name, pair[0], pair[1], i, j)
+				}
+			}
+		})
+	}
+}

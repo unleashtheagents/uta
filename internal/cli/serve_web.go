@@ -4,16 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strings"
 
+	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine"
+	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/mcp"
+	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/otel"
+	"github.com/unleashtheagents/uta/internal/principal"
+	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/store"
+	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/version"
 	"github.com/unleashtheagents/uta/internal/web"
+	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
 func buildWebDeps(ctx context.Context, app *App, errOut io.Writer, token string) web.Deps {
@@ -40,6 +50,10 @@ func buildWebDeps(ctx context.Context, app *App, errOut io.Writer, token string)
 		return deps
 	}
 
+	if _, _, oerr := otel.ResolveFromEnv(os.Getenv); oerr != nil {
+		fmt.Fprintln(errOut, "warn: otel stream exporter:", oerr)
+	}
+
 	deps.Store = app.Store
 	deps.Blobs = app.Blobs
 	deps.Registry = app.Registry
@@ -49,6 +63,7 @@ func buildWebDeps(ctx context.Context, app *App, errOut io.Writer, token string)
 	deps.GlobalHome = app.GlobalHome
 	deps.ProjectName = app.ProjectName
 	deps.SubtaskEnv = app.ProjectSubtaskEnv()
+	deps.FallbackRouter = buildFallbackRouter(app, config.FallbackConfig{}, deps.SubtaskEnv, errOut)
 	deps.MCPServer = func() *mcp.Server {
 		return newConfiguredMCPServer(app)
 	}
@@ -126,6 +141,112 @@ func buildWebDeps(ctx context.Context, app *App, errOut io.Writer, token string)
 			return nil, err
 		}
 		return preamble.Close, nil
+	}
+	deps.ResumeSuspended = func(resumeCtx context.Context, run store.SuspendedRun) error {
+		bus := trajectory.NewBus()
+		defer bus.Shutdown()
+
+		rec := trajectory.NewRecorder(app.Store)
+		var memStore *memory.Store
+		var wbStore *whiteboard.Store
+		if app.Store != nil && app.Store.DB != nil {
+			memStore = memory.NewFromEnv(app.Store.DB)
+			wbStore = whiteboard.New(app.Store.DB)
+		}
+		sup := engine.New(engine.Deps{
+			Store:          app.Store,
+			Blobs:          app.Blobs,
+			Recorder:       rec,
+			Bus:            bus,
+			Registry:       app.Registry,
+			Memory:         memStore,
+			Whiteboard:     wbStore,
+			Usage:          app.Usage,
+			FallbackRouter: deps.FallbackRouter,
+		})
+
+		var stateMeta struct {
+			Workdir  string `json:"workdir"`
+			ModeName string `json:"mode_name"`
+		}
+		_ = json.Unmarshal([]byte(run.StateJSON), &stateMeta)
+		effWorkdir := strings.TrimSpace(stateMeta.Workdir)
+		overrideWorkdir := ""
+		if effWorkdir == "" {
+			effWorkdir = workdir
+			overrideWorkdir = workdir
+		}
+
+		var modeProf *profile.MissionProfile
+		if mn := strings.TrimSpace(stateMeta.ModeName); mn != "" {
+			profiles, _ := profile.LoadAll(app.GlobalHome, app.ProjectRoot)
+			if found, err := profile.Find(profiles, mn); err == nil {
+				modeProf = found
+			}
+		}
+
+		runCtx, cancelRun := context.WithCancel(resumeCtx)
+		defer cancelRun()
+
+		gate := &hitl.Gate{StateDir: app.StateDir, ForceAsync: true, Stderr: io.Discard}
+		switch run.Kind {
+		case "dag":
+			override := engine.RunRequest{
+				Workdir:       overrideWorkdir,
+				Env:           deps.SubtaskEnv,
+				Surface:       principal.SurfaceWeb,
+				HITL:          gate,
+				HITLStateDir:  app.StateDir,
+				SuspendOnHITL: true,
+			}
+			preamble, err := applyOrchestrationPreamble(runCtx, orchestrationPreambleConfig{
+				App:           app,
+				Bus:           bus,
+				Recorder:      rec,
+				Cancel:        cancelRun,
+				Workdir:       effWorkdir,
+				Mode:          modeProf,
+				ModePreloaded: true,
+				HITL:          gate,
+				Surface:       principal.SurfaceWeb,
+				ErrOut:        errOut,
+			}, forRunRequest(&override))
+			if err != nil {
+				return err
+			}
+			defer preamble.Close()
+			_, err = sup.ResumeDAG(runCtx, run.SessionID, &override)
+			return err
+		case "reflector":
+			override := engine.ReflectorRequest{
+				Workdir:       overrideWorkdir,
+				Env:           deps.SubtaskEnv,
+				Surface:       principal.SurfaceWeb,
+				HITL:          gate,
+				HITLStateDir:  app.StateDir,
+				SuspendOnHITL: true,
+			}
+			preamble, err := applyOrchestrationPreamble(runCtx, orchestrationPreambleConfig{
+				App:           app,
+				Bus:           bus,
+				Recorder:      rec,
+				Cancel:        cancelRun,
+				Workdir:       effWorkdir,
+				Mode:          modeProf,
+				ModePreloaded: true,
+				HITL:          gate,
+				Surface:       principal.SurfaceWeb,
+				ErrOut:        errOut,
+			}, forAuditRequest(&override))
+			if err != nil {
+				return err
+			}
+			defer preamble.Close()
+			_, err = sup.ResumeReflector(runCtx, run.SessionID, &override)
+			return err
+		default:
+			return fmt.Errorf("unsupported suspended run kind %q", run.Kind)
+		}
 	}
 	return deps
 }

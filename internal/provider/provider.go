@@ -122,14 +122,26 @@ const (
 //     for a dollar budget cap to trip on gemini calls.
 //   - declarative (YAML providers): no usage reporting yet; the budget's
 //     token + USD dimensions are inert for them.
+// Usage captures normalized token accounting for a single provider call,
+// including optional prompt-cache read/write token breakdowns when reported
+// by the upstream API or CLI.
+type Usage struct {
+	TokensIn         int64 `json:"tokens_in,omitempty"`
+	TokensOut        int64 `json:"tokens_out,omitempty"`
+	CacheReadTokens  int64 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
+}
+
 type RunResult struct {
-	SessionID      string
-	FinalText      string
-	RawOutput      []byte
-	ExitCode       int
-	TokensIn       int64
-	TokensOut      int64
-	ApproxUSDCents int64
+	SessionID        string
+	FinalText        string
+	RawOutput        []byte
+	ExitCode         int
+	TokensIn         int64
+	TokensOut        int64
+	CacheReadTokens  int64 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
+	ApproxUSDCents   int64
 	// ExactUSD carries unrounded sub-cent dollar spend when the provider has
 	// exact model pricing (e.g. $0.00023), preventing 1-cent ceiling rounding
 	// from inflating daily spend caps and session cost footers by 10x-50x.
@@ -139,6 +151,16 @@ type RunResult struct {
 	// is on but did not confine it, and "" when the sandbox is off or the
 	// provider is not a CLI.
 	Sandbox string
+}
+
+// Usage returns the normalized token-accounting breakdown for this call.
+func (r RunResult) Usage() Usage {
+	return Usage{
+		TokensIn:         r.TokensIn,
+		TokensOut:        r.TokensOut,
+		CacheReadTokens:  r.CacheReadTokens,
+		CacheWriteTokens: r.CacheWriteTokens,
+	}
 }
 
 // Event is one normalized event drained from a running provider. Providers

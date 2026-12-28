@@ -252,7 +252,7 @@ func TestApplyMigrations_CreatesExpectedTables(t *testing.T) {
 	if err := applyMigrations(db); err != nil {
 		t.Fatalf("applyMigrations: %v", err)
 	}
-	mustHave := []string{"sessions", "subtasks", "trajectory_events", "providers_seen", "ideas"}
+	mustHave := []string{"sessions", "subtasks", "trajectory_events", "providers_seen", "ideas", "hitl_nonces", "suspended_runs", "node_cache", "a2a_tasks"}
 	for _, table := range mustHave {
 		var name string
 		err := db.QueryRow(

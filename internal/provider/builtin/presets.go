@@ -87,7 +87,8 @@ func AutoEnvProviders() []*OpenAICompatible {
 					"claude-haiku-4-5":  {InputUSDPerMtok: 1.00, OutputUSDPerMtok: 5.00},
 					AnyModel:            {InputUSDPerMtok: 3.00, OutputUSDPerMtok: 15.00},
 				},
-				Notes: "Anthropic Messages compat API (zero-config auto-detected)",
+				PromptCache: isOn(os.Getenv("UTA_PROMPT_CACHE")),
+				Notes:       "Anthropic Messages compat API (zero-config auto-detected)",
 			},
 		},
 		{
@@ -101,7 +102,9 @@ func AutoEnvProviders() []*OpenAICompatible {
 				Prices: map[string]ModelPrice{
 					AnyModel: {InputUSDPerMtok: 1.50, OutputUSDPerMtok: 6.00},
 				},
-				Notes: "OpenRouter (zero-config auto-detected)",
+				ZDR:         isOn(os.Getenv("UTA_ZDR")),
+				PromptCache: isOn(os.Getenv("UTA_PROMPT_CACHE")),
+				Notes:       "OpenRouter (zero-config auto-detected)",
 			},
 		},
 		{

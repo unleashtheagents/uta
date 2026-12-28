@@ -89,18 +89,28 @@ func attrInt(s Span, key string) (string, bool) {
 	return "", false
 }
 
+func attrFloat(s Span, key string) (float64, bool) {
+	for _, kv := range s.Attributes {
+		if kv.Key == key && kv.Value.DoubleValue != nil {
+			return *kv.Value.DoubleValue, true
+		}
+	}
+	return 0, false
+}
+
 func TestBuildTrace_SpanHierarchy(t *testing.T) {
 	sess, subtasks, events := sampleSession()
 	req := BuildTrace(sess, subtasks, events)
 	spans := allSpans(req)
 
-	// Root + plan + synthesis + 2 dispatched subtasks (st-3 skipped).
-	if len(spans) != 5 {
+	// Root + plan + synthesis + 2 dispatched subtasks (st-3 skipped) +
+	// 2 LLM child spans (st-1, st-2) + 1 tool child span (st-1) = 8 spans.
+	if len(spans) != 8 {
 		names := make([]string, len(spans))
 		for i, s := range spans {
 			names[i] = s.Name
 		}
-		t.Fatalf("got %d spans %v, want 5", len(spans), names)
+		t.Fatalf("got %d spans %v, want 8", len(spans), names)
 	}
 
 	root := findSpan(t, spans, "invoke_agent uta")
@@ -112,6 +122,9 @@ func TestBuildTrace_SpanHierarchy(t *testing.T) {
 	}
 	if v, _ := attrString(root, "gen_ai.operation.name"); v != "invoke_agent" {
 		t.Errorf("root gen_ai.operation.name = %q", v)
+	}
+	if v, _ := attrString(root, AttrOpenInferenceSpanKind); v != OpenInferenceSpanKindAgent {
+		t.Errorf("root openinference.span.kind = %q, want AGENT", v)
 	}
 	if v, _ := attrString(root, "uta.mode"); v != "dev" {
 		t.Errorf("root uta.mode = %q", v)
@@ -125,6 +138,31 @@ func TestBuildTrace_SpanHierarchy(t *testing.T) {
 		if s.TraceID != root.TraceID {
 			t.Errorf("%s traceId = %q, want %q", name, s.TraceID, root.TraceID)
 		}
+	}
+
+	st1 := findSpan(t, spans, "subtask first part")
+	llm1 := findSpan(t, spans, "llm claude")
+	if llm1.ParentSpanID != st1.SpanID {
+		t.Errorf("llm claude parent = %q, want %q", llm1.ParentSpanID, st1.SpanID)
+	}
+	if v, _ := attrString(llm1, AttrOpenInferenceSpanKind); v != OpenInferenceSpanKindLLM {
+		t.Errorf("llm1 openinference.span.kind = %q, want LLM", v)
+	}
+	tool1 := findSpan(t, spans, "tool unknown")
+	if tool1.ParentSpanID != st1.SpanID {
+		t.Errorf("tool parent = %q, want %q", tool1.ParentSpanID, st1.SpanID)
+	}
+	if v, _ := attrString(tool1, AttrOpenInferenceSpanKind); v != OpenInferenceSpanKindTool {
+		t.Errorf("tool1 openinference.span.kind = %q, want TOOL", v)
+	}
+
+	st2 := findSpan(t, spans, "subtask second part")
+	llm2 := findSpan(t, spans, "llm gemini")
+	if llm2.ParentSpanID != st2.SpanID {
+		t.Errorf("llm gemini parent = %q, want %q", llm2.ParentSpanID, st2.SpanID)
+	}
+	if llm2.Status.Code != StatusError {
+		t.Errorf("llm2 status = %d, want ERROR", llm2.Status.Code)
 	}
 }
 
@@ -271,5 +309,106 @@ func TestBuildTrace_LedgerAndPrincipalAttributes(t *testing.T) {
 	}
 	if LedgerSignatureAttributes("") != nil {
 		t.Fatal("empty keyID must return nil LedgerSignatureAttributes")
+	}
+}
+
+func TestBuildTrace_OpenInferenceChildSpansAndRedaction(t *testing.T) {
+	secret := strings.Join([]string{"sk-ant-api03-", "secretvalueabcdefghijklmno12345"}, "")
+	created := ts(0)
+	completed := ts(60)
+	stStart := ts(5)
+	stEnd := ts(50)
+	head := strings.Repeat("a", 64)
+
+	sess := store.Session{
+		ID: "sess-oi", Goal: "audit repo with " + secret, Worker: "nebius",
+		Status: "completed", CreatedAt: created, CompletedAt: &completed,
+	}
+	subtasks := []store.Subtask{
+		{
+			ID: "st-oi", SessionID: "sess-oi", Title: "inspect codebase", Worker: "nebius",
+			Status: "completed", StartedAt: &stStart, CompletedAt: &stEnd,
+			MetaJSON: `{"tokens_in":500,"tokens_out":250,"usd_cents":4,"usd":0.0375}`,
+		},
+	}
+	events := []store.EventRow{
+		{SessionID: "sess-oi", SubtaskID: "st-oi", Seq: 1, Ts: ts(10), Kind: "subtask_tool_call",
+			Payload: json.RawMessage(`{"id":"tc-1","tool_name":"read_file","arguments":"{\"path\":\".env\",\"token\":\"` + secret + `\"}","model":"nemotron-super"}`)},
+		{SessionID: "sess-oi", SubtaskID: "st-oi", Seq: 2, Ts: ts(12), Kind: "subtask_tool_result",
+			Payload: json.RawMessage(`{"id":"tc-1","tool_name":"read_file","output":"API_KEY=` + secret + `","is_error":false}`)},
+		{SessionID: "sess-oi", SubtaskID: "st-oi", Seq: 3, Ts: ts(20), Kind: "subtask_tool_call",
+			Payload: json.RawMessage(`{"id":"tc-2","tool_name":"run_command","arguments":"{\"cmd\":\"deploy\"}"}`)},
+		{SessionID: "sess-oi", SubtaskID: "st-oi", Seq: 4, Ts: ts(25), Kind: "subtask_tool_result",
+			Payload: json.RawMessage(`{"id":"tc-2","tool_name":"run_command","is_error":true,"error":"auth failed with ` + secret + `"}`)},
+		{SessionID: "sess-oi", SubtaskID: "st-oi", Seq: 5, Ts: ts(30), Kind: "capability_gate_denied",
+			Payload: json.RawMessage(`{"tool":"delete_file","reason":"denied by profile"}`)},
+		{SessionID: "sess-oi", SubtaskID: "st-oi", Seq: 6, Ts: ts(45), Kind: "subtask_assistant_text",
+			Payload: json.RawMessage(`{"model":"nemotron-super","text":"Finished audit; never expose ` + secret + `"}`)},
+	}
+
+	led := store.LedgerSession{ID: sess.ID, Head: head, Count: 6}
+	req := BuildTrace(sess, subtasks, events, LedgerAttributes(led)...)
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(raw), secret) {
+		t.Fatalf("OTLP JSON leaked raw secret:\n%s", string(raw))
+	}
+
+	spans := allSpans(req)
+	stSpan := findSpan(t, spans, "subtask inspect codebase")
+
+	llmSpan := findSpan(t, spans, "llm nemotron-super")
+	if llmSpan.ParentSpanID != stSpan.SpanID {
+		t.Errorf("llm parent = %q, want %q", llmSpan.ParentSpanID, stSpan.SpanID)
+	}
+	if v, _ := attrString(llmSpan, AttrOpenInferenceSpanKind); v != OpenInferenceSpanKindLLM {
+		t.Errorf("llm kind = %q", v)
+	}
+	if v, _ := attrString(llmSpan, AttrLLMModelName); v != "nemotron-super" {
+		t.Errorf("llm.model_name = %q", v)
+	}
+	if v, _ := attrInt(llmSpan, AttrLLMTokenCountPrompt); v != "500" {
+		t.Errorf("llm.token_count.prompt = %q", v)
+	}
+	if v, _ := attrInt(llmSpan, AttrLLMTokenCountCompletion); v != "250" {
+		t.Errorf("llm.token_count.completion = %q", v)
+	}
+	if v, _ := attrInt(llmSpan, AttrLLMTokenCountTotal); v != "750" {
+		t.Errorf("llm.token_count.total = %q", v)
+	}
+	if cost, ok := attrFloat(llmSpan, AttrUTACostUSD); !ok || cost != 0.0375 {
+		t.Errorf("uta.usage.cost_usd = %v (ok=%v), want 0.0375", cost, ok)
+	}
+	if v, _ := attrString(llmSpan, AttrLedgerHead); v != head {
+		t.Errorf("llm ledger head = %q, want %q", v, head)
+	}
+
+	readTool := findSpan(t, spans, "tool read_file")
+	if readTool.ParentSpanID != stSpan.SpanID || readTool.Status.Code != StatusOK {
+		t.Errorf("read_file span invalid: parent=%q status=%+v", readTool.ParentSpanID, readTool.Status)
+	}
+	if v, _ := attrString(readTool, AttrToolName); v != "read_file" {
+		t.Errorf("tool.name = %q", v)
+	}
+	if v, _ := attrString(readTool, AttrGenAIToolCallID); v != "tc-1" {
+		t.Errorf("tool.call.id = %q", v)
+	}
+	if out, _ := attrString(readTool, AttrUTAToolOutcome); !strings.Contains(out, "[REDACTED:") {
+		t.Errorf("expected redacted tool outcome, got %q", out)
+	}
+
+	cmdTool := findSpan(t, spans, "tool run_command")
+	if cmdTool.Status.Code != StatusError || !strings.Contains(cmdTool.Status.Message, "[REDACTED:") {
+		t.Errorf("expected redacted error on run_command span, got %+v", cmdTool.Status)
+	}
+	if errAttr, _ := attrString(cmdTool, AttrUTAToolError); !strings.Contains(errAttr, "[REDACTED:") {
+		t.Errorf("expected redacted uta.tool.error, got %q", errAttr)
+	}
+
+	deniedTool := findSpan(t, spans, "tool delete_file")
+	if deniedTool.Status.Code != StatusError {
+		t.Errorf("expected denied tool span to have ERROR status, got %+v", deniedTool.Status)
 	}
 }

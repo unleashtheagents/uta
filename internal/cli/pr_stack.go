@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -111,7 +112,7 @@ func runPRStack(cmd *cobra.Command, opts *prStackCreateOpts) error {
 	if err != nil {
 		return fmt.Errorf("git status: %s", dirty)
 	}
-	if strings.TrimSpace(dirty) != "" {
+	if ghpr.HasDirtyWorkingTree(dirty) {
 		return errors.New("working tree has uncommitted changes; commit or stash them before creating a PR stack")
 	}
 
@@ -139,6 +140,32 @@ func runPRStack(cmd *cobra.Command, opts *prStackCreateOpts) error {
 		stackSlug = slugifyGoal(goal)
 	}
 
+	specsByID, needsByID, waveTasks := extractWorkflowWaveSpecs(wf)
+
+	stack, err := ghpr.PlanWaves(stackSlug, baseBranch, waveTasks)
+	if err != nil {
+		return err
+	}
+	workflowStored := opts.workflowFile
+	if abs, aerr := filepath.Abs(opts.workflowFile); aerr == nil {
+		workflowStored = abs
+	}
+	stack.Goal = goal
+	stack.Workflow = workflowStored
+	stack.BaseTip = baseTip
+	stack.Draft = opts.draft
+	stack.VerifyCmd = strings.TrimSpace(opts.verifyCmd)
+	if strings.TrimSpace(opts.prTitle) != "" {
+		stack.PRTitle = strings.TrimSpace(opts.prTitle)
+	}
+	for i := range stack.Waves {
+		stack.Waves[i].Status = "pending"
+	}
+
+	return executePRStack(ctx, cmd, app, workdir, wf, stack, specsByID, needsByID, opts, false, out, errw)
+}
+
+func extractWorkflowWaveSpecs(wf *config.Workflow) (map[string]engine.SubtaskSpec, map[string][]string, []ghpr.WaveTask) {
 	specsByID := make(map[string]engine.SubtaskSpec, len(wf.Subtasks))
 	needsByID := make(map[string][]string, len(wf.Subtasks))
 	waveTasks := make([]ghpr.WaveTask, 0, len(wf.Subtasks))
@@ -175,16 +202,26 @@ func runPRStack(cmd *cobra.Command, opts *prStackCreateOpts) error {
 			Needs: st.Needs,
 		})
 	}
+	return specsByID, needsByID, waveTasks
+}
 
-	stack, err := ghpr.PlanWaves(stackSlug, baseBranch, waveTasks)
-	if err != nil {
-		return err
+func executePRStack(
+	ctx context.Context,
+	cmd *cobra.Command,
+	app *App,
+	workdir string,
+	wf *config.Workflow,
+	stack *ghpr.Stack,
+	specsByID map[string]engine.SubtaskSpec,
+	needsByID map[string][]string,
+	opts *prStackCreateOpts,
+	resuming bool,
+	out, errw io.Writer,
+) error {
+	workerName := strings.TrimSpace(opts.workerName)
+	if workerName == "" {
+		workerName = strings.TrimSpace(stack.Worker)
 	}
-	stack.Goal = goal
-	stack.Workflow = opts.workflowFile
-	stack.BaseTip = baseTip
-
-	workerName := opts.workerName
 	if workerName == "" {
 		workerName = wf.Defaults.Worker
 	}
@@ -195,6 +232,7 @@ func runPRStack(cmd *cobra.Command, opts *prStackCreateOpts) error {
 		}
 		workerName = defaultWorker(avail)
 	}
+	stack.Worker = workerName
 
 	subtaskTimeout := opts.subtaskTimeout
 	if !cmd.Flags().Changed("subtask-timeout") && wf.Defaults.SubtaskTimeout > 0 {
@@ -234,171 +272,279 @@ func runPRStack(cmd *cobra.Command, opts *prStackCreateOpts) error {
 	client := &ghpr.Client{Dir: workdir, Run: opts.ghRun}
 	baseTitle := strings.TrimSpace(opts.prTitle)
 	if baseTitle == "" {
-		baseTitle = "uta: " + firstLineGoal(goal)
+		baseTitle = strings.TrimSpace(stack.PRTitle)
+	}
+	if baseTitle == "" {
+		baseTitle = "uta: " + firstLineGoal(stack.Goal)
+	}
+	stack.PRTitle = baseTitle
+
+	// Persist initial/updated stack plan immediately so a crash mid-wave
+	// leaves a valid `.uta/pr-stacks/<id>.json` ready for `uta pr stack resume`.
+	if serr := ghpr.SaveStack(workdir, stack); serr != nil {
+		return serr
 	}
 
+	// Seed upstream completed task summaries from already-persisted waves (or
+	// fallback to SQLite session subtasks for legacy stack files).
 	completed := map[string]completedWaveTask{}
+	for _, w := range stack.Waves {
+		for id, sum := range w.TaskSummaries {
+			if id != "" {
+				completed[id] = completedWaveTask{ID: sum.ID, Title: sum.Title, Result: sum.Result}
+			}
+		}
+		if len(w.TaskSummaries) == 0 && w.SessionID != "" && app != nil && app.Store != nil {
+			if subs, lerr := app.Store.SubtaskListBySession(w.SessionID, 0, 0); lerr == nil {
+				for _, sub := range subs {
+					if sub.SpecID != "" && sub.Status == "completed" {
+						completed[sub.SpecID] = completedWaveTask{
+							ID:     sub.SpecID,
+							Title:  sub.Title,
+							Result: sub.ResultText,
+						}
+					}
+				}
+			}
+		}
+	}
 
 	for wi := range stack.Waves {
 		w := &stack.Waves[wi]
+		if resuming && w.IsCompleted() {
+			label := w.PRURL
+			if label == "" && w.PRNumber > 0 {
+				label = fmt.Sprintf("PR #%d", w.PRNumber)
+			}
+			if label == "" {
+				label = "completed"
+			}
+			fmt.Fprintf(errw, "[uta pr] wave %d/%d (%s): already completed (%s), skipping.\n",
+				w.Index, len(stack.Waves), w.Branch, label)
+			continue
+		}
+
 		parentOID, perr := execGit(ctx, workdir, "rev-parse", "--verify", w.BaseBranch)
 		if perr != nil {
 			return fmt.Errorf("resolve parent branch %q: %w", w.BaseBranch, perr)
 		}
-		fmt.Fprintf(errw, "[uta pr] wave %d/%d: switching to branch %q (base %s)...\n",
-			w.Index, len(stack.Waves), w.Branch, w.BaseBranch)
-		if _, cerr := execGit(ctx, workdir, "checkout", "-B", w.Branch, w.BaseBranch); cerr != nil {
-			return fmt.Errorf("git checkout -B %s %s: %w", w.Branch, w.BaseBranch, cerr)
-		}
-		w.BaseOID = parentOID
 
-		waveSpecs := make([]engine.SubtaskSpec, 0, len(w.TaskIDs))
-		for _, id := range w.TaskIDs {
-			spec := specsByID[id]
-			if upstream := formatPriorWaveSummary(completed, needsByID[id]); upstream != "" {
-				spec.Prompt = upstream + spec.Prompt
+		// Check whether this wave was already committed or pushed in a prior run
+		// so resume can skip re-running agents and never clobber existing commits.
+		alreadyCommitted := false
+		alreadyPushed := false
+		if resuming && (w.IsPushed() || strings.EqualFold(w.Status, "committed")) && w.HeadOID != "" {
+			curOID, berr := execGit(ctx, workdir, "rev-parse", "--verify", "refs/heads/"+w.Branch)
+			if berr != nil {
+				return fmt.Errorf("wave %d branch %q recorded as %s (%s) is missing locally: %w",
+					w.Index, w.Branch, w.Status, shortSHA(w.HeadOID), berr)
 			}
-			waveSpecs = append(waveSpecs, spec)
+			if curOID != w.HeadOID {
+				return fmt.Errorf("wave %d branch %q diverged from recorded head %s (now %s); refusing to clobber",
+					w.Index, w.Branch, shortSHA(w.HeadOID), shortSHA(curOID))
+			}
+			alreadyCommitted = true
+			alreadyPushed = w.IsPushed()
 		}
 
-		bus := trajectory.NewBus()
-		rdr := NewRenderer(errw, noColor)
-		waveGoal := fmt.Sprintf("PR stack %s wave %d/%d (%s)", stack.ID, w.Index, len(stack.Waves), w.Name)
-		rdr.ShowGoal(waveGoal, workerName)
-		renderDone := rdr.Subscribe(bus)
-
-		recorder := trajectory.NewRecorder(app.Store)
-		sup := engine.New(engine.Deps{
-			Store:      app.Store,
-			Blobs:      app.Blobs,
-			Recorder:   recorder,
-			Bus:        bus,
-			Registry:   app.Registry,
-			Usage:      app.Usage,
-			Memory:     memory.NewFromEnv(app.Store.DB),
-			Whiteboard: whiteboard.New(app.Store.DB),
-		})
-
-		req := engine.RunRequest{
-			Goal:            waveGoal,
-			WorkerName:      workerName,
-			MaxParallel:     maxParallel,
-			SubtaskTimeout:  subtaskTimeout,
-			RunTimeout:      runTimeout,
-			PreApproveTools: append([]string(nil), preApprove...),
-			Workdir:         workdir,
-			WorkflowPath:    opts.workflowFile,
-			PreSetSubtasks:  waveSpecs,
-			SkipSynthesis:   true,
-			Strategy:        "dag",
-			Env:             append([]string(nil), subtaskEnv...),
-			MaxWallSeconds:  wf.Budget.MaxWallSeconds,
-			Isolation:       opts.isoFlags.resolve(cmd, app, &wf.Defaults.Isolation),
-			GateGuard:       gateRules,
-		}
-
-		wctx, wcancel := context.WithCancel(ctx)
-		preamble, perr := applyOrchestrationPreamble(wctx, orchestrationPreambleConfig{
-			Cmd:             cmd,
-			App:             app,
-			Bus:             bus,
-			Recorder:        recorder,
-			Cancel:          wcancel,
-			Workdir:         workdir,
-			BudgetWallClock: runTimeout,
-			Surface:         principal.SurfaceCLI,
-			Stdin:           cmd.InOrStdin(),
-			ErrOut:          errw,
-		}, forRunRequest(&req))
-		if perr != nil {
-			wcancel()
-			bus.Shutdown()
-			<-renderDone
-			return perr
-		}
-		mode := preamble.Mode
-		cleanup := preamble.Close
-
-		result, runErr := sup.Run(wctx, req)
-		wcancel()
-		if result.SessionID != "" {
-			_ = state.TouchActiveSession(app.StateDir, result.SessionID)
-		}
-		if result.SessionID != "" && mode != nil && mode.RetrospectiveEvery > 0 && app.InProject() {
-			maybeWriteRetrospective(ctx, cmd, app, recorder, bus, mode, req, result)
-		}
-		bus.Shutdown()
-		<-renderDone
-
-		if runErr != nil {
-			cleanup()
-			return fmt.Errorf("wave %d (%s) failed: %w", w.Index, w.Branch, runErr)
-		}
-		w.SessionID = result.SessionID
-		for _, sub := range result.Subtasks {
-			if sub.SpecID != "" && sub.Status == "completed" {
-				completed[sub.SpecID] = completedWaveTask{
-					ID:     sub.SpecID,
-					Title:  sub.Title,
-					Result: sub.ResultText,
+		var result engine.RunResult
+		if !alreadyCommitted {
+			if resuming {
+				// Guard against dirty branch clobbering: refuse to overwrite an
+				// existing local branch that already has unrecorded commits ahead of base.
+				if existingOID, eerr := execGit(ctx, workdir, "rev-parse", "--verify", "refs/heads/"+w.Branch); eerr == nil && existingOID != "" && existingOID != parentOID {
+					return fmt.Errorf("wave %d branch %q already exists with unrecorded commits (%s ahead of %s); inspect or delete it before resuming",
+						w.Index, w.Branch, shortSHA(existingOID), shortSHA(parentOID))
 				}
 			}
-		}
 
-		if strings.TrimSpace(opts.verifyCmd) != "" {
-			guard, gerr := opts.guardFlags.build(app, workdir)
-			if gerr != nil {
-				cleanup()
-				return gerr
+			fmt.Fprintf(errw, "[uta pr] wave %d/%d: switching to branch %q (base %s)...\n",
+				w.Index, len(stack.Waves), w.Branch, w.BaseBranch)
+			if _, cerr := execGit(ctx, workdir, "checkout", "-B", w.Branch, w.BaseBranch); cerr != nil {
+				return fmt.Errorf("git checkout -B %s %s: %w", w.Branch, w.BaseBranch, cerr)
 			}
-			ok := runVerifyRepair(ctx, verifyConfig{
-				guard:         guard,
-				cmd:           opts.verifyCmd,
-				maxRepairs:    opts.verifyRetries,
-				workdir:       workdir,
-				worker:        workerName,
-				env:           req.Env,
-				timeout:       subtaskTimeout,
-				noColor:       noColor,
-				app:           app,
-				stdin:         cmd.InOrStdin(),
-				out:           out,
-				errw:          errw,
-				preApprove:    req.PreApproveTools,
-				allowedTools:  req.AllowedTools,
-				deniedTools:   req.DeniedTools,
-				mcpConfigPath: req.MCPConfigPath,
-				modeName:      req.ModeName,
-				surface:       req.Surface,
-				toolGate:      req.ToolGate,
+			w.BaseOID = parentOID
+
+			waveSpecs := make([]engine.SubtaskSpec, 0, len(w.TaskIDs))
+			for _, id := range w.TaskIDs {
+				spec, ok := specsByID[id]
+				if !ok {
+					return fmt.Errorf("wave %d references subtask %q which is missing from workflow %s", w.Index, id, opts.workflowFile)
+				}
+				if upstream := formatPriorWaveSummary(completed, needsByID[id]); upstream != "" {
+					spec.Prompt = upstream + spec.Prompt
+				}
+				waveSpecs = append(waveSpecs, spec)
+			}
+
+			bus := trajectory.NewBus()
+			rdr := NewRenderer(errw, noColor)
+			waveGoal := fmt.Sprintf("PR stack %s wave %d/%d (%s)", stack.ID, w.Index, len(stack.Waves), w.Name)
+			rdr.ShowGoal(waveGoal, workerName)
+			renderDone := rdr.Subscribe(bus)
+
+			recorder := trajectory.NewRecorder(app.Store)
+			sup := engine.New(engine.Deps{
+				Store:      app.Store,
+				Blobs:      app.Blobs,
+				Recorder:   recorder,
+				Bus:        bus,
+				Registry:   app.Registry,
+				Usage:      app.Usage,
+				Memory:     memory.NewFromEnv(app.Store.DB),
+				Whiteboard: whiteboard.New(app.Store.DB),
 			})
-			if !ok {
+
+			req := engine.RunRequest{
+				Goal:            waveGoal,
+				WorkerName:      workerName,
+				MaxParallel:     maxParallel,
+				SubtaskTimeout:  subtaskTimeout,
+				RunTimeout:      runTimeout,
+				PreApproveTools: append([]string(nil), preApprove...),
+				Workdir:         workdir,
+				WorkflowPath:    opts.workflowFile,
+				PreSetSubtasks:  waveSpecs,
+				SkipSynthesis:   true,
+				Strategy:        "dag",
+				Env:             append([]string(nil), subtaskEnv...),
+				MaxWallSeconds:  wf.Budget.MaxWallSeconds,
+				Isolation:       opts.isoFlags.resolve(cmd, app, &wf.Defaults.Isolation),
+				GateGuard:       gateRules,
+			}
+
+			wctx, wcancel := context.WithCancel(ctx)
+			preamble, perr := applyOrchestrationPreamble(wctx, orchestrationPreambleConfig{
+				Cmd:             cmd,
+				App:             app,
+				Bus:             bus,
+				Recorder:        recorder,
+				Cancel:          wcancel,
+				Workdir:         workdir,
+				BudgetWallClock: runTimeout,
+				Surface:         principal.SurfaceCLI,
+				Stdin:           cmd.InOrStdin(),
+				ErrOut:          errw,
+			}, forRunRequest(&req))
+			if perr != nil {
+				wcancel()
+				bus.Shutdown()
+				<-renderDone
+				return perr
+			}
+			mode := preamble.Mode
+			cleanup := preamble.Close
+
+			var runErr error
+			result, runErr = sup.Run(wctx, req)
+			wcancel()
+			if result.SessionID != "" {
+				_ = state.TouchActiveSession(app.StateDir, result.SessionID)
+			}
+			if result.SessionID != "" && mode != nil && mode.RetrospectiveEvery > 0 && app.InProject() {
+				maybeWriteRetrospective(ctx, cmd, app, recorder, bus, mode, req, result)
+			}
+			bus.Shutdown()
+			<-renderDone
+
+			if runErr != nil {
 				cleanup()
-				return exitWith(6)
+				return fmt.Errorf("wave %d (%s) failed: %w", w.Index, w.Branch, runErr)
 			}
-		}
-		cleanup()
+			if result.Status != "" && result.Status != "completed" {
+				cleanup()
+				return fmt.Errorf("wave %d (%s) did not complete cleanly (status=%s)", w.Index, w.Branch, result.Status)
+			}
+			w.SessionID = result.SessionID
+			if w.TaskSummaries == nil {
+				w.TaskSummaries = make(map[string]ghpr.WaveTaskSummary, len(w.TaskIDs))
+			}
+			for _, sub := range result.Subtasks {
+				if sub.SpecID != "" && sub.Status == "completed" {
+					completed[sub.SpecID] = completedWaveTask{
+						ID:     sub.SpecID,
+						Title:  sub.Title,
+						Result: sub.ResultText,
+					}
+					w.TaskSummaries[sub.SpecID] = ghpr.WaveTaskSummary{
+						ID:     sub.SpecID,
+						Title:  sub.Title,
+						Result: sub.ResultText,
+					}
+				}
+			}
 
-		statusOut, _ := execGit(ctx, workdir, "status", "--porcelain")
-		if strings.TrimSpace(statusOut) != "" {
-			fmt.Fprintf(errw, "[uta pr] committing wave %d changes on %s...\n", w.Index, w.Branch)
-			if _, aerr := execGit(ctx, workdir, "add", "-A"); aerr != nil {
-				return fmt.Errorf("git add: %w", aerr)
+			if strings.TrimSpace(opts.verifyCmd) != "" {
+				guard, gerr := opts.guardFlags.build(app, workdir)
+				if gerr != nil {
+					cleanup()
+					return gerr
+				}
+				ok := runVerifyRepair(ctx, verifyConfig{
+					guard:         guard,
+					cmd:           opts.verifyCmd,
+					maxRepairs:    opts.verifyRetries,
+					workdir:       workdir,
+					worker:        workerName,
+					env:           req.Env,
+					timeout:       subtaskTimeout,
+					noColor:       noColor,
+					app:           app,
+					stdin:         cmd.InOrStdin(),
+					out:           out,
+					errw:          errw,
+					preApprove:    req.PreApproveTools,
+					allowedTools:  req.AllowedTools,
+					deniedTools:   req.DeniedTools,
+					mcpConfigPath: req.MCPConfigPath,
+					modeName:      req.ModeName,
+					surface:       req.Surface,
+					toolGate:      req.ToolGate,
+				})
+				if !ok {
+					cleanup()
+					return exitWith(6)
+				}
 			}
-			commitMsg := fmt.Sprintf("uta(%s): wave %d/%d (%s)\n\nOrchestrated session: %s",
-				stack.ID, w.Index, len(stack.Waves), w.Name, result.SessionID)
-			if _, cerr := execGit(ctx, workdir, "commit", "-m", commitMsg); cerr != nil {
-				return fmt.Errorf("git commit: %w", cerr)
-			}
-		}
+			cleanup()
 
-		headOID, herr := execGit(ctx, workdir, "rev-parse", "HEAD")
-		if herr != nil {
-			return fmt.Errorf("git rev-parse HEAD: %w", herr)
-		}
-		w.HeadOID = headOID
-		if serr := ghpr.SaveStack(workdir, stack); serr != nil {
-			return serr
+			statusOut, _ := execGit(ctx, workdir, "status", "--porcelain")
+			if ghpr.HasDirtyWorkingTree(statusOut) {
+				fmt.Fprintf(errw, "[uta pr] committing wave %d changes on %s...\n", w.Index, w.Branch)
+				if _, aerr := execGit(ctx, workdir, "add", "-A"); aerr != nil {
+					return fmt.Errorf("git add: %w", aerr)
+				}
+				// Never commit `.uta/pr-stacks` metadata into wave branches so
+				// resuming or rebasing never observes a dirty tracked stack file.
+				_, _ = execGit(ctx, workdir, "reset", "-q", "--", ".uta/pr-stacks")
+				staged, _ := execGit(ctx, workdir, "diff", "--cached", "--name-only")
+				if strings.TrimSpace(staged) != "" {
+					commitMsg := fmt.Sprintf("uta(%s): wave %d/%d (%s)\n\nOrchestrated session: %s",
+						stack.ID, w.Index, len(stack.Waves), w.Name, result.SessionID)
+					if _, cerr := execGit(ctx, workdir, "commit", "-m", commitMsg); cerr != nil {
+						return fmt.Errorf("git commit: %w", cerr)
+					}
+				}
+			}
+
+			headOID, herr := execGit(ctx, workdir, "rev-parse", "HEAD")
+			if herr != nil {
+				return fmt.Errorf("git rev-parse HEAD: %w", herr)
+			}
+			w.HeadOID = headOID
+			if headOID != parentOID {
+				w.Status = "committed"
+			}
+			if serr := ghpr.SaveStack(workdir, stack); serr != nil {
+				return serr
+			}
+		} else {
+			result.SessionID = w.SessionID
+			if w.SessionID != "" && app != nil && app.Store != nil {
+				if subs, lerr := app.Store.SubtaskListBySession(w.SessionID, 0, 0); lerr == nil {
+					result.Subtasks = subs
+				}
+			}
 		}
 
 		waveTitle := fmt.Sprintf("[stack %d/%d] %s (%s)", w.Index, len(stack.Waves), baseTitle, w.Name)
@@ -410,13 +556,20 @@ func runPRStack(cmd *cobra.Command, opts *prStackCreateOpts) error {
 			continue
 		}
 
-		if headOID == parentOID {
+		if w.HeadOID == parentOID {
 			return fmt.Errorf("wave %d (%s) produced no commits ahead of %s; cannot open Pull Request", w.Index, w.Branch, w.BaseBranch)
 		}
 
-		fmt.Fprintf(errw, "[uta pr] pushing wave %d branch %s to origin...\n", w.Index, w.Branch)
-		if pushOut, perr := execGit(ctx, workdir, "push", "-u", "origin", w.Branch); perr != nil {
-			return fmt.Errorf("git push origin %s failed: %w (%s)", w.Branch, perr, pushOut)
+		if !alreadyPushed {
+			fmt.Fprintf(errw, "[uta pr] pushing wave %d branch %s to origin...\n", w.Index, w.Branch)
+			if pushOut, perr := execGit(ctx, workdir, "push", "-u", "origin", w.Branch); perr != nil {
+				return fmt.Errorf("git push origin %s failed: %w (%s)", w.Branch, perr, pushOut)
+			}
+			w.Pushed = true
+			w.Status = "pushed"
+			if serr := ghpr.SaveStack(workdir, stack); serr != nil {
+				return serr
+			}
 		}
 
 		fmt.Fprintf(errw, "[uta pr] creating Pull Request for wave %d (%s -> %s)...\n", w.Index, w.Branch, w.BaseBranch)
@@ -436,6 +589,7 @@ func runPRStack(cmd *cobra.Command, opts *prStackCreateOpts) error {
 		w.PRURL = prURL
 		w.PRNumber = prNum
 		w.PRState = "OPEN"
+		w.Status = "completed"
 		if serr := ghpr.SaveStack(workdir, stack); serr != nil {
 			return serr
 		}
@@ -489,10 +643,94 @@ func newPRStackCmd() *cobra.Command {
 func newPRStackCmdWithRunner(ghRun ghpr.Runner) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "stack",
-		Short: "inspect or rebase stacked pull request chains created with uta pr --stack",
+		Short: "inspect, resume, or rebase stacked pull request chains created with uta pr --stack",
 		Args:  cobra.NoArgs,
 	}
-	cmd.AddCommand(newPRStackStatusCmd(ghRun), newPRStackSyncCmd(ghRun))
+	cmd.AddCommand(newPRStackStatusCmd(ghRun), newPRStackSyncCmd(ghRun), newPRStackResumeCmd(ghRun))
+	return cmd
+}
+
+func newPRStackResumeCmd(ghRun ghpr.Runner) *cobra.Command {
+	var opts prStackCreateOpts
+	opts.ghRun = ghRun
+	cmd := &cobra.Command{
+		Use:   "resume <stack-id>",
+		Short: "resume an interrupted PR stack from .uta/pr-stacks/<stack-id>.json, skipping completed waves",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			stackID := strings.TrimSpace(args[0])
+			resolvedDir, err := resolveStackWorkdir(cmd.Context(), opts.workdir)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := signalContext(cmd.Context())
+			defer cancel()
+
+			if _, err := execGit(ctx, resolvedDir, "rev-parse", "--git-dir"); err != nil {
+				return fmt.Errorf("workdir %q is not a git repository: %w", resolvedDir, err)
+			}
+			dirty, err := execGit(ctx, resolvedDir, "status", "--porcelain")
+			if err != nil {
+				return fmt.Errorf("git status: %s", dirty)
+			}
+			if ghpr.HasDirtyWorkingTree(dirty) {
+				return errors.New("working tree has uncommitted changes; commit or stash them before resuming a PR stack")
+			}
+
+			stack, err := ghpr.LoadStack(resolvedDir, stackID)
+			if err != nil {
+				return err
+			}
+
+			workflowFile := strings.TrimSpace(opts.workflowFile)
+			if workflowFile == "" {
+				workflowFile = strings.TrimSpace(stack.Workflow)
+			}
+			if workflowFile == "" {
+				return fmt.Errorf("stack %q has no recorded workflow file; pass -f <dag.yaml>", stack.ID)
+			}
+			wf, err := config.LoadWorkflow(workflowFile)
+			if err != nil {
+				return err
+			}
+			if len(wf.Subtasks) == 0 {
+				return fmt.Errorf("workflow %s defines no subtasks", workflowFile)
+			}
+			opts.workflowFile = workflowFile
+
+			if !cmd.Flags().Changed("draft") {
+				opts.draft = stack.Draft
+			}
+			if !cmd.Flags().Changed("verify") && strings.TrimSpace(opts.verifyCmd) == "" {
+				opts.verifyCmd = stack.VerifyCmd
+			}
+			if !cmd.Flags().Changed("title") && strings.TrimSpace(opts.prTitle) == "" {
+				opts.prTitle = stack.PRTitle
+			}
+
+			app, err := newApp(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer app.Close()
+
+			specsByID, needsByID, _ := extractWorkflowWaveSpecs(wf)
+			return executePRStack(ctx, cmd, app, resolvedDir, wf, stack, specsByID, needsByID, &opts, true, cmd.OutOrStdout(), cmd.ErrOrStderr())
+		},
+	}
+	cmd.Flags().StringVar(&opts.workdir, "workdir", "", "working directory (defaults to project root)")
+	cmd.Flags().StringVarP(&opts.workflowFile, "file", "f", "", "workflow YAML file (defaults to the workflow recorded in the stack)")
+	cmd.Flags().StringVar(&opts.workerName, "worker", "", "worker provider override (defaults to the stack's recorded worker)")
+	cmd.Flags().StringVar(&opts.prTitle, "title", "", "Pull Request title override")
+	cmd.Flags().StringVar(&opts.verifyCmd, "verify", "", "verification command run before committing each resumed wave")
+	cmd.Flags().IntVar(&opts.verifyRetries, "verify-retries", 2, "max repair attempts when --verify keeps failing")
+	opts.guardFlags.register(cmd)
+	cmd.Flags().BoolVar(&opts.draft, "draft", false, "create Pull Requests as draft")
+	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "run remaining waves and commit locally without pushing or calling gh")
+	cmd.Flags().StringSliceVar(&opts.preApprove, "pre-approve", nil, "tools allowed without prompting")
+	cmd.Flags().DurationVar(&opts.subtaskTimeout, "subtask-timeout", 10*time.Minute, "per-subtask timeout")
+	cmd.Flags().DurationVar(&opts.runTimeout, "timeout", 30*time.Minute, "overall run timeout")
+	opts.isoFlags.register(cmd)
 	return cmd
 }
 

@@ -32,7 +32,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -51,6 +53,8 @@ type Request struct {
 	// Options, when set, turns the ask from yes/no into a choice: the
 	// answer names one of them (a steer `gate choose`).
 	Options []string `json:"options,omitempty"`
+	// Deadline is an optional RFC3339 expiration timestamp for async requests.
+	Deadline string `json:"deadline,omitempty"`
 }
 
 // Pending is the on-disk shape of a HITL pending request — the formal
@@ -114,6 +118,19 @@ type Gate struct {
 	// AsyncPoll is the polling interval for the file-drop loop. 0 picks a
 	// sensible default (500ms).
 	AsyncPoll time.Duration
+
+	// stderrMu serializes writes to Stderr when multiple concurrent Request
+	// calls share the same Gate instance.
+	stderrMu sync.Mutex
+}
+
+func (g *Gate) fprintfStderr(w io.Writer, format string, args ...any) {
+	if w == nil {
+		return
+	}
+	g.stderrMu.Lock()
+	defer g.stderrMu.Unlock()
+	fmt.Fprintf(w, format, args...)
 }
 
 // Request implements Approver. Returns the decision (or a ctx.Err()
@@ -234,6 +251,7 @@ func (g *Gate) runAsync(ctx context.Context, r Request, stderr io.Writer, action
 		Prompt:      r.PromptText,
 		Detail:      detail,
 		RequestedAt: time.Now().UTC().Format(time.RFC3339),
+		Deadline:    r.Deadline,
 		Options:     r.Options,
 	}, "", "  ")
 	if err != nil {
@@ -242,27 +260,18 @@ func (g *Gate) runAsync(ctx context.Context, r Request, stderr io.Writer, action
 	if err := writeFileAtomic(pending, body, 0o644); err != nil {
 		return Decision{Approver: "async", ActionID: actionID}, fmt.Errorf("write pending: %w", err)
 	}
-	// Mirror as a stable pointer for the "first pending" lookup used by
+	// Mirror as a stable pointer for the "newest pending" lookup used by
 	// `uta hitl approve <session>` without --action. The per-action file
 	// is the authoritative record, so a pointer write failure is logged
 	// but does not abort the request — the operator can still approve
 	// with --action <id>.
 	if werr := writeFileAtomic(filepath.Join(dir, "pending.json"), body, 0o644); werr != nil && stderr != nil {
-		fmt.Fprintf(stderr, "[uta:hitl] warning: failed to write pending.json pointer in %s: %v (use --action %s to approve)\n", dir, werr, actionID)
+		g.fprintfStderr(stderr, "[uta:hitl] warning: failed to write pending.json pointer in %s: %v (use --action %s to approve)\n", dir, werr, actionID)
 	}
-	defer func() {
-		_ = os.Remove(pending)
-		// Only clear the stable pointer when it still names *this* action.
-		if b, err := os.ReadFile(filepath.Join(dir, "pending.json")); err == nil {
-			var pp Pending
-			if jerr := json.Unmarshal(b, &pp); jerr == nil && pp.ActionID == actionID {
-				_ = os.Remove(filepath.Join(dir, "pending.json"))
-			}
-		}
-	}()
+	defer ClearPending(dir, actionID)
 
 	if stderr != nil {
-		fmt.Fprintf(stderr, "[uta:hitl] awaiting approval — run: uta hitl approve %s --action %s\n", r.SessionID, actionID)
+		g.fprintfStderr(stderr, "[uta:hitl] awaiting approval — run: uta hitl approve %s --action %s\n", r.SessionID, actionID)
 	}
 
 	approved := ApprovedPath(dir, actionID)
@@ -369,11 +378,124 @@ func FirstPending(sessionDir string) (string, error) {
 	return p.ActionID, nil
 }
 
-// ReadPending parses <sessionDir>/pending.json into a *Pending. Returns
-// (nil, nil) when no pending action is on disk. Use this from external
-// tools (CLI, dashboard) that want to inspect what's waiting, not just
-// approve blindly.
+// WritePending atomically writes <sessionDir>/<p.ActionID>.pending.json and
+// refreshes the <sessionDir>/pending.json pointer without overwriting or
+// hiding other concurrent per-action pending files in the same session.
+func WritePending(sessionDir string, p Pending) error {
+	if err := validateActionID(p.ActionID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(p.SessionID) == "" {
+		return errors.New("hitl: SessionID is required")
+	}
+	if strings.TrimSpace(p.Action) == "" {
+		p.Action = "hitl"
+	}
+	if strings.TrimSpace(p.RequestedAt) == "" {
+		p.RequestedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
+		return fmt.Errorf("hitl dir: %w", err)
+	}
+	body, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal pending: %w", err)
+	}
+	if err := writeFileAtomic(PendingPath(sessionDir, p.ActionID), body, 0o644); err != nil {
+		return fmt.Errorf("write pending: %w", err)
+	}
+	// Best-effort pointer refresh for legacy consumers; per-action file is authoritative.
+	_ = writeFileAtomic(filepath.Join(sessionDir, "pending.json"), body, 0o644)
+	return nil
+}
+
+// ClearPending removes <sessionDir>/<actionID>.pending.json and updates the
+// legacy <sessionDir>/pending.json pointer: if it pointed to actionID, it is
+// refreshed to the newest remaining pending request (or removed when none remain).
+func ClearPending(sessionDir, actionID string) {
+	if validateActionID(actionID) != nil {
+		return
+	}
+	_ = os.Remove(PendingPath(sessionDir, actionID))
+	ptrPath := filepath.Join(sessionDir, "pending.json")
+	b, err := os.ReadFile(ptrPath)
+	if err != nil {
+		return
+	}
+	var pp Pending
+	if json.Unmarshal(b, &pp) != nil || pp.ActionID != actionID {
+		return
+	}
+	if next, nerr := readNewestPerActionPending(sessionDir); nerr == nil && next != nil {
+		if body, merr := json.MarshalIndent(next, "", "  "); merr == nil {
+			_ = writeFileAtomic(ptrPath, body, 0o644)
+			return
+		}
+	}
+	_ = os.Remove(ptrPath)
+}
+
+// ConsumeMarkers removes the .approved, .denied, and per-action .pending.json
+// files for actionID and refreshes the session's pending.json pointer.
+func ConsumeMarkers(sessionDir, actionID string) {
+	if validateActionID(actionID) != nil {
+		return
+	}
+	_ = os.Remove(ApprovedPath(sessionDir, actionID))
+	_ = os.Remove(DeniedPath(sessionDir, actionID))
+	ClearPending(sessionDir, actionID)
+}
+
+// ReadPendingAction parses <sessionDir>/<actionID>.pending.json into a *Pending.
+// Returns (nil, nil) when that specific action is not pending on disk.
+func ReadPendingAction(sessionDir, actionID string) (*Pending, error) {
+	if err := validateActionID(actionID); err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(PendingPath(sessionDir, actionID))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var p Pending
+	if err := json.Unmarshal(b, &p); err != nil {
+		return nil, fmt.Errorf("parse %s.pending.json: %w", actionID, err)
+	}
+	if strings.TrimSpace(p.ActionID) == "" {
+		p.ActionID = actionID
+	}
+	return &p, nil
+}
+
+// ReadPending returns the newest pending request in sessionDir. It inspects
+// per-action `<actionID>.pending.json` files first so concurrent pending
+// requests remain discoverable even after one clears `pending.json`, and falls
+// back to legacy `<sessionDir>/pending.json` when no per-action files exist.
+// Returns (nil, nil) when no pending action is on disk.
 func ReadPending(sessionDir string) (*Pending, error) {
+	entries, err := os.ReadDir(sessionDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	hasPerAction := false
+	for _, e := range entries {
+		if !e.IsDir() && isPerActionPendingFilename(e.Name()) {
+			hasPerAction = true
+			break
+		}
+	}
+	if hasPerAction {
+		return readNewestPerActionPending(sessionDir)
+	}
+	return readLegacyPendingFile(sessionDir)
+}
+
+func readLegacyPendingFile(sessionDir string) (*Pending, error) {
 	b, err := os.ReadFile(filepath.Join(sessionDir, "pending.json"))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -388,12 +510,107 @@ func ReadPending(sessionDir string) (*Pending, error) {
 	return &p, nil
 }
 
-// ListPending walks <stateDir>/hitl/<session>/pending.json across every
-// session directory and returns the parsed Pending records. Sessions with
-// no pending pointer are skipped silently; unreadable / malformed
-// pending.json files are skipped with no error so a single corrupt file
-// can't block listing the rest. Returns (nil, nil) when <stateDir>/hitl
-// does not exist.
+type pendingWithMeta struct {
+	pending *Pending
+	reqAt   time.Time
+	hasReq  bool
+	modTime time.Time
+}
+
+func readNewestPerActionPending(sessionDir string) (*Pending, error) {
+	entries, err := os.ReadDir(sessionDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var (
+		best     *pendingWithMeta
+		firstErr error
+	)
+	for _, e := range entries {
+		if e.IsDir() || !isPerActionPendingFilename(e.Name()) {
+			continue
+		}
+		actionID := strings.TrimSuffix(e.Name(), ".pending.json")
+		p, perr := ReadPendingAction(sessionDir, actionID)
+		if perr != nil {
+			if firstErr == nil {
+				firstErr = perr
+			}
+			continue
+		}
+		if p == nil {
+			continue
+		}
+		var mod time.Time
+		if info, ierr := e.Info(); ierr == nil {
+			mod = info.ModTime()
+		}
+		reqAt, hasReq := parsePendingTime(p.RequestedAt)
+		cand := &pendingWithMeta{pending: p, reqAt: reqAt, hasReq: hasReq, modTime: mod}
+		if best == nil || isNewerPending(cand, best) {
+			best = cand
+		}
+	}
+	if best != nil {
+		return best.pending, nil
+	}
+	return nil, firstErr
+}
+
+func isNewerPending(a, b *pendingWithMeta) bool {
+	if a.hasReq && b.hasReq && !a.reqAt.Equal(b.reqAt) {
+		return a.reqAt.After(b.reqAt)
+	}
+	if !a.modTime.Equal(b.modTime) {
+		return a.modTime.After(b.modTime)
+	}
+	return a.pending.ActionID > b.pending.ActionID
+}
+
+func parsePendingTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func isPerActionPendingFilename(name string) bool {
+	if !strings.HasSuffix(name, ".pending.json") {
+		return false
+	}
+	if strings.Contains(name, ".tmp.") {
+		return false
+	}
+	stem := strings.TrimSuffix(name, ".pending.json")
+	return stem != ""
+}
+
+func validateActionID(actionID string) error {
+	id := strings.TrimSpace(actionID)
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
+		return fmt.Errorf("hitl: invalid action_id %q", actionID)
+	}
+	return nil
+}
+
+// ListPending walks <stateDir>/hitl/<session>/ across every session directory
+// and returns all pending records. Within each session directory it enumerates
+// every `<actionID>.pending.json` file (so concurrent HITL requests in the same
+// session are all returned without overwriting or hiding each other), falling
+// back to legacy `pending.json` only when no per-action files exist. Results
+// are deduplicated by ActionID within each session; unreadable / malformed
+// files are skipped silently so one corrupt file never blocks listing the rest.
+// Returns (nil, nil) when <stateDir>/hitl does not exist.
 func ListPending(stateDir string) ([]*Pending, error) {
 	root := filepath.Join(stateDir, "hitl")
 	entries, err := os.ReadDir(root)
@@ -408,13 +625,65 @@ func ListPending(stateDir string) ([]*Pending, error) {
 		if !e.IsDir() {
 			continue
 		}
-		p, err := ReadPending(filepath.Join(root, e.Name()))
+		sessionID := e.Name()
+		sessionDir := filepath.Join(root, sessionID)
+		items := listSessionPending(sessionDir, sessionID)
+		out = append(out, items...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SessionID != out[j].SessionID {
+			return out[i].SessionID < out[j].SessionID
+		}
+		ti, oki := parsePendingTime(out[i].RequestedAt)
+		tj, okj := parsePendingTime(out[j].RequestedAt)
+		if oki && okj && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return out[i].ActionID < out[j].ActionID
+	})
+	return out, nil
+}
+
+func listSessionPending(sessionDir, sessionID string) []*Pending {
+	entries, err := os.ReadDir(sessionDir)
+	if err != nil {
+		return nil
+	}
+	var perActionNames []string
+	for _, e := range entries {
+		if !e.IsDir() && isPerActionPendingFilename(e.Name()) {
+			perActionNames = append(perActionNames, e.Name())
+		}
+	}
+	if len(perActionNames) == 0 {
+		p, err := readLegacyPendingFile(sessionDir)
 		if err != nil || p == nil {
+			return nil
+		}
+		if strings.TrimSpace(p.SessionID) == "" {
+			p.SessionID = sessionID
+		}
+		return []*Pending{p}
+	}
+
+	seen := make(map[string]bool, len(perActionNames))
+	out := make([]*Pending, 0, len(perActionNames))
+	for _, name := range perActionNames {
+		actionID := strings.TrimSuffix(name, ".pending.json")
+		p, perr := ReadPendingAction(sessionDir, actionID)
+		if perr != nil || p == nil {
 			continue
 		}
+		if strings.TrimSpace(p.SessionID) == "" {
+			p.SessionID = sessionID
+		}
+		if seen[p.ActionID] {
+			continue
+		}
+		seen[p.ActionID] = true
 		out = append(out, p)
 	}
-	return out, nil
+	return out
 }
 
 // WriteApproval drops the .approved marker for an action. Used by

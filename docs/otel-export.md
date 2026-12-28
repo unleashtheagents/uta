@@ -1,11 +1,16 @@
-# OpenTelemetry Trace Export (`uta trajectory --format otlp`)
+# OpenTelemetry Trace Export (`uta trajectory --format otlp`) & Live Async Streaming (`UTA_OTEL_PRESET`)
 
-Every `uta` run is recorded as a SQLite trajectory. `uta trajectory --format otlp`
-(or `--otel-preset <backend>`) renders any session as an OpenTelemetry trace
-(OTLP/JSON, following the [OpenTelemetry GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/))
-so you can inspect multi-agent DAGs, token/USD attribution, tool calls, gates,
-and ledger heads in Langfuse, Braintrust, Arize AX / Phoenix, Jaeger, Grafana
-Tempo, or any OTLP/HTTP collector.
+Every `uta` run is recorded as a SQLite trajectory. You can export OpenTelemetry
+traces (OTLP/JSON, carrying both [OpenTelemetry GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/)
+and **OpenInference** `AGENT` / `LLM` / `TOOL` child spans) in two ways:
+
+1. **On-demand retrospective export** — `uta trajectory <id> --format otlp` or
+   `--otel-preset <backend>` pushes any recorded session cleanly after the fact.
+2. **Live asynchronous OTLP streaming** — set `UTA_OTEL_PRESET=<backend>` (or
+   `OTEL_EXPORTER_OTLP_ENDPOINT`) in your environment to stream spans live in
+   non-blocking bounded batches from `trajectory.Bus` during CLI runs and
+   `uta serve --web` into Langfuse, Braintrust, Arize AX / Phoenix, Jaeger,
+   Grafana Tempo, or any OTLP/HTTP collector.
 
 ## Usage
 
@@ -69,20 +74,65 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer my-token,x-tenant=platfo
 uta trajectory latest --otel-preset otlp
 ```
 
-## Span Model
+## Live Async OTLP Streaming (`UTA_OTEL_PRESET`)
+
+Set `UTA_OTEL_PRESET` (`langfuse`, `braintrust`, `arize`, or `otlp`) — or set
+standard `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` —
+to attach `otel.StreamExporter` automatically to `trajectory.Bus` during CLI
+runs and `uta serve --web`:
+
+```sh
+# Stream live OpenInference + OTel GenAI child spans to Langfuse during every run
+export UTA_OTEL_PRESET=langfuse
+export LANGFUSE_PUBLIC_KEY="pk-lf-..."
+export LANGFUSE_SECRET_KEY="sk-lf-..."
+uta run -g "audit auth middleware and add tests" --worker claude
+
+# Or stream to any local OTLP/HTTP collector (Jaeger, Phoenix, OTel Collector)
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"
+uta run -g "summarize repository layout"
+```
+
+Runtime behavior (`internal/otel/stream.go`):
+
+- **Zero overhead when unset:** When neither `UTA_OTEL_PRESET` nor
+  `OTEL_EXPORTER_OTLP(_TRACES)_ENDPOINT` is set, `StartStreamExporterFromEnv`
+  returns `(nil, nil)` and spawns zero goroutines.
+- **Non-blocking & bounded:** Subscribes to `trajectory.Bus` with a 512-event
+  buffer and a 1,024-span outbound queue (dropping non-blockingly under
+  collector backpressure rather than stalling agent turns), flushing batches of
+  up to 64 spans every 2 seconds (`10s` per-POST HTTP timeout).
+- **Clean shutdown drain:** On run exit or server shutdown, `Close(ctx)` drains
+  buffered events, finalizes open spans, and flushes the final OTLP/JSON batch
+  before `bus.Shutdown()`.
+
+## Span Model (OTel GenAI + OpenInference Child Spans)
+
+Both retrospective export (`BuildTrace`) and live streaming (`StreamExporter`)
+emit hierarchical spans carrying `openinference.span.kind` (`AGENT`, `LLM`,
+`TOOL`) alongside OTel GenAI attributes, with every error, tool parameter, and
+tool outcome scrubbed through `internal/redact`:
 
 ```text
-invoke_agent uta                 root span — the whole session (service.name="uta")
-├─ plan                          planner window (gen_ai.operation.name="plan")
-├─ subtask <title>               one per dispatched subtask (gen_ai.operation.name="execute_task")
-│    · gen_ai.agent.name         worker provider (claude, agy, codex, gemini, nebius, …)
-│    · uta.subtask.id / status / error_kind
-│    · gen_ai.usage.input_tokens / output_tokens
-│    · uta.usage.usd_cents
-│    · span events: subtask_tool_call, subtask_tool_result, gate_started,
+invoke_agent uta                 root AGENT span (openinference.span.kind="AGENT", service.name="uta")
+├─ plan                          LLM span (openinference.span.kind="LLM", gen_ai.operation.name="plan")
+│    · llm.model_name, gen_ai.request.model, uta.ledger.head
+├─ subtask <title>               AGENT span per dispatched subtask ("TOOL" for tool: workers)
+│   │  · gen_ai.agent.name, uta.subtask.id / status / error_kind
+│   │  · gen_ai.usage.{input,output}_tokens, uta.usage.usd_cents, uta.usage.cost_usd, llm.cost.total
+│   ├─ llm <model>               per-LLM-call child span (openinference.span.kind="LLM")
+│   │    · llm.model_name, gen_ai.request.model / gen_ai.response.model
+│   │    · llm.token_count.{prompt,completion,total}, gen_ai.usage.{input,output}_tokens
+│   │    · uta.usage.cost_usd, llm.cost.total, uta.ledger.head
+│   ├─ tool <name>               per-tool-call child span (openinference.span.kind="TOOL")
+│   │    · tool.name, gen_ai.tool.name, gen_ai.tool.call.id
+│   │    · tool.parameters, uta.tool.outcome, uta.tool.error (internal/redact scrubbed)
+│   │    · uta.ledger.head
+│   └─ span events: subtask_tool_call, subtask_tool_result, gate_started,
 │                   gate_passed, gate_failed, capability_gate_denied,
 │                   budget_warning, hitl_requested, hitl_approved, hitl_denied
-└─ synthesis                     synthesis window (gen_ai.operation.name="synthesize")
+└─ synthesis                     LLM span (openinference.span.kind="LLM", gen_ai.operation.name="synthesize")
+     · llm.model_name, gen_ai.request.model, uta.ledger.head
 ```
 
 Status mapping:

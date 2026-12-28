@@ -88,6 +88,11 @@ type Policy struct {
 	rules []pathRule
 }
 
+// macOSKeychainPath is the user Keychain directory conditionally opened for
+// interactive macOS OAuth provider sessions when no explicit API-key env var
+// is configured (see keychain_unless_env in default.yaml).
+const macOSKeychainPath = "~/Library/Keychains"
+
 // resolve turns rules into a policy for sc. base is the environment the
 // command would otherwise inherit.
 func (r *Rules) resolve(sc Scope, base []string) *Policy {
@@ -108,6 +113,8 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 		"proxy":          sc.Proxy,
 	}
 
+	p.Env = r.environ(base, vars, p.Tmp)
+
 	fixed := false
 	add := func(kind ruleKind, entries ...string) {
 		for _, entry := range entries {
@@ -124,6 +131,16 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 	add(kindRead, r.Read...)
 	add(kindDenyWrite, r.DenyWrite...)
 	add(kindDenyRead, r.DenyRead...)
+	targetOS := r.targetOS
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+	if targetOS == "darwin" && len(r.keychainUnlessEnv) > 0 && !anyEnvSet(p.Env, r.keychainUnlessEnv) {
+		for _, target := range expandEntry(macOSKeychainPath, vars, sc) {
+			p.addRuleFrom(kindRead, target, macOSKeychainPath, r.keychainOrigin)
+			p.addRuleFrom(kindWrite, target, macOSKeychainPath, r.keychainOrigin)
+		}
+	}
 	fixed = true
 
 	// What follows does not depend on any rules file. A command needs
@@ -145,7 +162,6 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 		}
 	}
 	p.Hosts = append([]string(nil), r.Hosts...)
-	p.Env = r.environ(base, vars, p.Tmp)
 	if sc.Proxy != "" {
 		// Programs take the way out from these variables. The ones that do
 		// not have no other: the sandbox lets nothing else through. What is
@@ -155,6 +171,33 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 			"NO_PROXY", direct, "no_proxy", direct)
 	}
 	return p
+}
+
+// anyEnvSet reports whether any variable in names has a non-empty,
+// non-whitespace value in env. Later entries for the same variable override
+// earlier ones.
+func anyEnvSet(env []string, names []string) bool {
+	if len(names) == 0 || len(env) == 0 {
+		return false
+	}
+	want := make(map[string]bool, len(names))
+	for _, name := range names {
+		want[name] = true
+	}
+	effective := make(map[string]string, len(names))
+	for _, kv := range env {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok || !want[name] {
+			continue
+		}
+		effective[name] = value
+	}
+	for _, value := range effective {
+		if strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // setEnv returns env with the given names set to the given values.

@@ -17,17 +17,52 @@ import (
 	"github.com/unleashtheagents/uta/internal/acp"
 	"github.com/unleashtheagents/uta/internal/mcp"
 	"github.com/unleashtheagents/uta/internal/redact"
+	"github.com/unleashtheagents/uta/internal/store"
 )
 
-// mutatingMCPTools lists registered MCP tools that execute providers, spend
-// tokens, or write to persistent SQLite state. POST /api/mcp/invoke and A2A
-// message/send require {"confirm": true} before running any tool in this map.
-var mutatingMCPTools = map[string]string{
-	"uta_run":            "launches a supervisor run that can invoke providers, modify workspace files, and spend tokens",
-	"uta_mission_run":    "executes a steer mission program that invokes providers and spends tokens",
-	"uta_audit":          "runs a Reflector audit across the target directory using providers and spending tokens",
-	"uta_ideas_add":      "writes a new entry to the project improvement backlog database",
-	"uta_whiteboard_set": "writes a new key/value entry to the inter-agent whiteboard database",
+// mcpToolMutating derives whether a registered MCP tool has side effects from
+// its MCP 2025-11-25 ToolAnnotations, falling back gracefully to canonical
+// defaults only when Annotations (or both readOnlyHint/destructiveHint) are nil.
+func mcpToolMutating(tool mcp.Tool) (string, bool) {
+	if ann := tool.Annotations; ann != nil {
+		if ann.ReadOnlyHint != nil {
+			if *ann.ReadOnlyHint {
+				return "", false
+			}
+			return mutatingToolReason(tool, ann), true
+		}
+		if ann.DestructiveHint != nil {
+			if *ann.DestructiveHint {
+				return mutatingToolReason(tool, ann), true
+			}
+			return "", false
+		}
+	}
+	if def := mcp.DefaultToolAnnotations(tool.Name); def != nil && def.ReadOnlyHint != nil {
+		if !*def.ReadOnlyHint {
+			return mutatingToolReason(tool, def), true
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func mutatingToolReason(tool mcp.Tool, ann *mcp.ToolAnnotations) string {
+	desc := strings.TrimSpace(tool.Description)
+	if idx := strings.IndexAny(desc, ".\n"); idx > 0 {
+		desc = strings.TrimSpace(desc[:idx])
+	}
+	isDestructive := ann != nil && ann.DestructiveHint != nil && *ann.DestructiveHint
+	switch {
+	case isDestructive && desc != "":
+		return "destructive/mutating action: " + desc
+	case isDestructive:
+		return "may modify state, invoke providers, or spend tokens"
+	case desc != "":
+		return "mutating action: " + desc
+	default:
+		return "has side effects"
+	}
 }
 
 func (s *Server) registerProtocolRoutes(mux *http.ServeMux) {
@@ -175,9 +210,11 @@ func (s *Server) handleMCPInvoke(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	var matchedTool mcp.Tool
 	exists := false
 	for _, t := range tools {
 		if t.Name == toolName {
+			matchedTool = t
 			exists = true
 			break
 		}
@@ -187,7 +224,7 @@ func (s *Server) handleMCPInvoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reason, isMutating := mutatingMCPTools[toolName]
+	reason, isMutating := mcpToolMutating(matchedTool)
 	if isMutating && !req.Confirm {
 		writeJSONRedacted(w, http.StatusConflict, map[string]any{
 			"error":            fmt.Sprintf("tool %q has side effects (%s); pass \"confirm\": true to invoke", toolName, reason),
@@ -331,18 +368,27 @@ func (s *Server) handleACPConfig(w http.ResponseWriter, _ *http.Request) {
 // ---------------------------------------------------------------------------
 // A2A Agent Card (GET /.well-known/agent-card.json & GET /api/a2a/card)
 
+type a2aSecurityScheme struct {
+	Type         string `json:"type"`
+	Scheme       string `json:"scheme,omitempty"`
+	BearerFormat string `json:"bearerFormat,omitempty"`
+	Description  string `json:"description,omitempty"`
+}
+
 type a2aAgentCard struct {
-	Name               string           `json:"name"`
-	Description        string           `json:"description"`
-	Version            string           `json:"version"`
-	URL                string           `json:"url"`
-	RPCEndpoint        string           `json:"rpc_endpoint,omitempty"`
-	Capabilities       a2aCapabilities  `json:"capabilities"`
-	DefaultInputModes  []string         `json:"defaultInputModes"`
-	DefaultOutputModes []string         `json:"defaultOutputModes"`
-	Skills             []a2aSkill       `json:"skills"`
-	Extensions         []a2aExtension   `json:"extensions"`
-	Provider           *a2aProviderInfo `json:"provider,omitempty"`
+	Name               string                       `json:"name"`
+	Description        string                       `json:"description"`
+	Version            string                       `json:"version"`
+	URL                string                       `json:"url"`
+	RPCEndpoint        string                       `json:"rpc_endpoint,omitempty"`
+	Capabilities       a2aCapabilities              `json:"capabilities"`
+	SecuritySchemes    map[string]a2aSecurityScheme `json:"securitySchemes,omitempty"`
+	Security           []map[string][]string        `json:"security,omitempty"`
+	DefaultInputModes  []string                     `json:"defaultInputModes"`
+	DefaultOutputModes []string                     `json:"defaultOutputModes"`
+	Skills             []a2aSkill                   `json:"skills"`
+	Extensions         []a2aExtension               `json:"extensions"`
+	Provider           *a2aProviderInfo             `json:"provider,omitempty"`
 }
 
 type a2aProviderInfo struct {
@@ -382,13 +428,14 @@ func safeLoopbackBaseURL(r *http.Request) string {
 	return "http://127.0.0.1:8080"
 }
 
-func mcpToolTags(name string) []string {
+func mcpToolTags(tool mcp.Tool) []string {
 	tags := []string{"mcp"}
-	if _, mut := mutatingMCPTools[name]; mut {
+	if _, mut := mcpToolMutating(tool); mut {
 		tags = append(tags, "mutating")
 	} else {
 		tags = append(tags, "read-only")
 	}
+	name := tool.Name
 	switch {
 	case strings.HasPrefix(name, "uta_whiteboard_"):
 		tags = append(tags, "whiteboard")
@@ -422,7 +469,7 @@ func (s *Server) handleA2ACard(w http.ResponseWriter, r *http.Request) {
 			ID:          t.Name,
 			Name:        t.Name,
 			Description: t.Description,
-			Tags:        mcpToolTags(t.Name),
+			Tags:        mcpToolTags(t),
 			InputModes:  []string{"application/json"},
 			OutputModes: []string{"text/plain", "application/json"},
 		})
@@ -482,6 +529,18 @@ func (s *Server) handleA2ACard(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
+	if strings.TrimSpace(s.deps.Token) != "" {
+		card.SecuritySchemes = map[string]a2aSecurityScheme{
+			"bearerAuth": {
+				Type:   "http",
+				Scheme: "bearer",
+			},
+		}
+		card.Security = []map[string][]string{
+			{"bearerAuth": []string{}},
+		}
+	}
+
 	writeJSONRedacted(w, http.StatusOK, card)
 }
 
@@ -538,8 +597,11 @@ type a2aTaskStatus struct {
 }
 
 type a2aMessage struct {
-	Role  string    `json:"role"`
-	Parts []a2aPart `json:"parts"`
+	Role      string    `json:"role"`
+	Parts     []a2aPart `json:"parts"`
+	MessageID string    `json:"messageId,omitempty"`
+	TaskID    string    `json:"taskId,omitempty"`
+	ContextID string    `json:"contextId,omitempty"`
 }
 
 type a2aPart struct {
@@ -564,10 +626,116 @@ type a2aTask struct {
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
+type a2aTaskStatusUpdateEvent struct {
+	Kind      string         `json:"kind"`
+	TaskID    string         `json:"taskId"`
+	ContextID string         `json:"contextId,omitempty"`
+	Status    a2aTaskStatus  `json:"status"`
+	Final     bool           `json:"final"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+}
+
+type a2aTaskArtifactUpdateEvent struct {
+	Kind      string         `json:"kind"`
+	TaskID    string         `json:"taskId"`
+	ContextID string         `json:"contextId,omitempty"`
+	Artifact  a2aArtifact    `json:"artifact"`
+	Append    bool           `json:"append,omitempty"`
+	LastChunk bool           `json:"lastChunk,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+}
+
+type a2aStreamEvent struct {
+	payload any
+	final   bool
+}
+
+// A2ATaskPersistence is an optional durable storage backend for A2A tasks.
+// When unset (nil), a2aTaskRegistry keeps tasks in its bounded in-memory ring.
+// NewServer automatically wires NewSQLiteA2ATaskStore(deps.Store) when
+// deps.Store is non-nil; callers may override via (*Server).SetA2ATaskStore.
+type A2ATaskPersistence interface {
+	SaveA2ATask(ctx context.Context, taskID, contextID, state, payloadJSON string) error
+	GetA2ATask(ctx context.Context, taskID string) (payloadJSON string, found bool, err error)
+	ListA2ATasks(ctx context.Context, limit int) ([]string, error)
+}
+
+type sqliteA2ATaskStore struct {
+	st *store.Store
+}
+
+// NewSQLiteA2ATaskStore adapts *store.Store's a2a_tasks DAO to
+// A2ATaskPersistence. Returns nil when st is nil.
+func NewSQLiteA2ATaskStore(st *store.Store) A2ATaskPersistence {
+	if st == nil {
+		return nil
+	}
+	return &sqliteA2ATaskStore{st: st}
+}
+
+func (a *sqliteA2ATaskStore) SaveA2ATask(_ context.Context, taskID, contextID, state, payloadJSON string) error {
+	if a == nil || a.st == nil {
+		return nil
+	}
+	return a.st.SaveA2ATask(store.A2ATaskRow{
+		TaskID:      taskID,
+		ContextID:   contextID,
+		State:       state,
+		PayloadJSON: payloadJSON,
+		UpdatedAt:   time.Now().UTC(),
+	})
+}
+
+func (a *sqliteA2ATaskStore) GetA2ATask(_ context.Context, taskID string) (string, bool, error) {
+	if a == nil || a.st == nil {
+		return "", false, nil
+	}
+	row, err := a.st.GetA2ATask(taskID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return row.PayloadJSON, true, nil
+}
+
+func (a *sqliteA2ATaskStore) ListA2ATasks(_ context.Context, limit int) ([]string, error) {
+	if a == nil || a.st == nil {
+		return nil, nil
+	}
+	rows, err := a.st.ListA2ATasks("", "", limit, 0)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.PayloadJSON)
+	}
+	return out, nil
+}
+
+// SetA2ATaskStore installs an optional durable A2ATaskPersistence backend on
+// this server's A2A task registry. Passing nil reverts to in-memory-only mode.
+func (s *Server) SetA2ATaskStore(store A2ATaskPersistence) {
+	if s == nil || s.a2aTasks == nil {
+		return
+	}
+	s.a2aTasks.SetStore(store)
+}
+
+func isA2ATerminalState(state string) bool {
+	return state == a2aTaskStateCompleted || state == a2aTaskStateCanceled || state == a2aTaskStateFailed
+}
+
 type a2aTaskEntry struct {
-	task   a2aTask
-	cancel context.CancelFunc
-	done   bool
+	task             a2aTask
+	cancel           context.CancelFunc
+	done             bool
+	pendingTool      string
+	pendingArgs      json.RawMessage
+	subs             map[chan a2aStreamEvent]struct{}
+	emittedArtifacts int
 }
 
 type a2aTaskRegistry struct {
@@ -575,6 +743,7 @@ type a2aTaskRegistry struct {
 	maxTasks int
 	order    []string
 	tasks    map[string]*a2aTaskEntry
+	store    A2ATaskPersistence
 }
 
 func newA2ATaskRegistry(maxTasks int) *a2aTaskRegistry {
@@ -585,6 +754,42 @@ func newA2ATaskRegistry(maxTasks int) *a2aTaskRegistry {
 		maxTasks: maxTasks,
 		tasks:    make(map[string]*a2aTaskEntry),
 	}
+}
+
+// SetStore configures an optional durable persistence backend for the registry.
+func (r *a2aTaskRegistry) SetStore(store A2ATaskPersistence) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.store = store
+	r.mu.Unlock()
+}
+
+func (r *a2aTaskRegistry) getStore() A2ATaskPersistence {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	st := r.store
+	r.mu.Unlock()
+	return st
+}
+
+func (r *a2aTaskRegistry) persistTask(ctx context.Context, task a2aTask) {
+	st := r.getStore()
+	if st == nil || task.ID == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	b, err := json.Marshal(task)
+	if err != nil {
+		return
+	}
+	clean, _ := redact.String(string(b))
+	_ = st.SaveA2ATask(ctx, task.ID, task.ContextID, task.Status.State, clean)
 }
 
 func cloneA2ATask(t a2aTask) a2aTask {
@@ -625,6 +830,30 @@ func cloneA2ATask(t a2aTask) a2aTask {
 	return out
 }
 
+func cloneA2AMessage(m a2aMessage) a2aMessage {
+	out := m
+	if len(m.Parts) > 0 {
+		out.Parts = append([]a2aPart(nil), m.Parts...)
+	}
+	return out
+}
+
+func broadcastAndCloseSubsLocked(entry *a2aTaskEntry, events ...a2aStreamEvent) {
+	if entry == nil || len(entry.subs) == 0 {
+		return
+	}
+	for ch := range entry.subs {
+		for _, ev := range events {
+			select {
+			case ch <- ev:
+			default:
+			}
+		}
+		close(ch)
+	}
+	entry.subs = nil
+}
+
 func (r *a2aTaskRegistry) putLocked(entry *a2aTaskEntry) {
 	id := entry.task.ID
 	if _, exists := r.tasks[id]; !exists {
@@ -632,7 +861,7 @@ func (r *a2aTaskRegistry) putLocked(entry *a2aTaskEntry) {
 	}
 	r.tasks[id] = entry
 
-	// Evict oldest terminal tasks first so running tasks are preserved.
+	// Evict oldest terminal tasks first so active (running or input-required) tasks are preserved.
 	for len(r.tasks) > r.maxTasks && len(r.order) > 0 {
 		evictIdx := -1
 		for i, candID := range r.order {
@@ -651,62 +880,318 @@ func (r *a2aTaskRegistry) putLocked(entry *a2aTaskEntry) {
 }
 
 func (r *a2aTaskRegistry) putRunning(task a2aTask, cancel context.CancelFunc) {
+	r.putRunningCtx(context.Background(), task, cancel)
+}
+
+func (r *a2aTaskRegistry) putRunningCtx(ctx context.Context, task a2aTask, cancel context.CancelFunc) {
 	if r == nil || task.ID == "" {
 		return
 	}
+	snap := cloneA2ATask(task)
 	r.mu.Lock()
+	var prevSubs map[chan a2aStreamEvent]struct{}
+	if prev, ok := r.tasks[task.ID]; ok && !prev.done {
+		prevSubs = prev.subs
+	}
 	r.putLocked(&a2aTaskEntry{
-		task:   cloneA2ATask(task),
+		task:   snap,
 		cancel: cancel,
 		done:   false,
+		subs:   prevSubs,
 	})
 	r.mu.Unlock()
+	r.persistTask(ctx, snap)
+}
+
+// putInputRequired stores a resumable, non-terminal input-required task so a
+// follow-up message/send or message/stream with the same taskId (or tasks/cancel)
+// can cleanly continue or cancel it.
+func (r *a2aTaskRegistry) putInputRequired(ctx context.Context, task a2aTask, pendingTool string, pendingArgs json.RawMessage) {
+	if r == nil || task.ID == "" {
+		return
+	}
+	snap := cloneA2ATask(task)
+	argsCopy := append(json.RawMessage(nil), pendingArgs...)
+	r.mu.Lock()
+	if prev, ok := r.tasks[task.ID]; ok && len(prev.subs) > 0 {
+		broadcastAndCloseSubsLocked(prev, a2aStreamEvent{
+			payload: a2aTaskStatusUpdateEvent{
+				Kind:      "status-update",
+				TaskID:    snap.ID,
+				ContextID: snap.ContextID,
+				Status:    snap.Status,
+				Final:     true,
+				Metadata:  snap.Metadata,
+			},
+			final: true,
+		})
+	}
+	r.putLocked(&a2aTaskEntry{
+		task:        snap,
+		done:        false,
+		pendingTool: pendingTool,
+		pendingArgs: argsCopy,
+	})
+	r.mu.Unlock()
+	r.persistTask(ctx, snap)
 }
 
 func (r *a2aTaskRegistry) putTerminal(task a2aTask) {
+	r.putTerminalCtx(context.Background(), task)
+}
+
+func (r *a2aTaskRegistry) putTerminalCtx(ctx context.Context, task a2aTask) {
 	if r == nil || task.ID == "" {
 		return
 	}
+	snap := cloneA2ATask(task)
 	r.mu.Lock()
+	if prev, ok := r.tasks[task.ID]; ok && len(prev.subs) > 0 {
+		broadcastAndCloseSubsLocked(prev, a2aStreamEvent{
+			payload: a2aTaskStatusUpdateEvent{
+				Kind:      "status-update",
+				TaskID:    snap.ID,
+				ContextID: snap.ContextID,
+				Status:    snap.Status,
+				Final:     true,
+				Metadata:  snap.Metadata,
+			},
+			final: true,
+		})
+	}
 	r.putLocked(&a2aTaskEntry{
-		task: cloneA2ATask(task),
+		task: snap,
 		done: true,
 	})
 	r.mu.Unlock()
+	r.persistTask(ctx, snap)
 }
 
-// finish transitions a running task to a terminal state unless it was already
+func (r *a2aTaskRegistry) publishArtifact(id string, art a2aArtifact) {
+	if r == nil || id == "" {
+		return
+	}
+	r.mu.Lock()
+	entry, ok := r.tasks[id]
+	if ok && !entry.done {
+		entry.task.Artifacts = append(entry.task.Artifacts, art)
+		entry.emittedArtifacts = len(entry.task.Artifacts)
+		ev := a2aStreamEvent{
+			payload: a2aTaskArtifactUpdateEvent{
+				Kind:      "artifact-update",
+				TaskID:    entry.task.ID,
+				ContextID: entry.task.ContextID,
+				Artifact:  art,
+				LastChunk: true,
+			},
+			final: false,
+		}
+		for ch := range entry.subs {
+			select {
+			case ch <- ev:
+			default:
+			}
+		}
+	}
+	r.mu.Unlock()
+}
+
+// finish transitions an active task to a terminal state unless it was already
 // canceled or finalized concurrently, returning the authoritative snapshot.
 func (r *a2aTaskRegistry) finish(id string, task a2aTask) a2aTask {
+	return r.finishCtx(context.Background(), id, task)
+}
+
+func (r *a2aTaskRegistry) finishCtx(ctx context.Context, id string, task a2aTask) a2aTask {
 	if r == nil || id == "" {
 		return task
 	}
+	snap := cloneA2ATask(task)
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if existing, ok := r.tasks[id]; ok && existing.done {
-		return cloneA2ATask(existing.task)
+	existing, hasExisting := r.tasks[id]
+	if hasExisting && existing.done {
+		out := cloneA2ATask(existing.task)
+		r.mu.Unlock()
+		return out
 	}
+
+	if hasExisting && len(existing.subs) > 0 {
+		var events []a2aStreamEvent
+		for i := existing.emittedArtifacts; i < len(snap.Artifacts); i++ {
+			events = append(events, a2aStreamEvent{
+				payload: a2aTaskArtifactUpdateEvent{
+					Kind:      "artifact-update",
+					TaskID:    snap.ID,
+					ContextID: snap.ContextID,
+					Artifact:  snap.Artifacts[i],
+					LastChunk: true,
+				},
+				final: false,
+			})
+		}
+		events = append(events, a2aStreamEvent{
+			payload: a2aTaskStatusUpdateEvent{
+				Kind:      "status-update",
+				TaskID:    snap.ID,
+				ContextID: snap.ContextID,
+				Status:    snap.Status,
+				Final:     true,
+				Metadata:  snap.Metadata,
+			},
+			final: true,
+		})
+		broadcastAndCloseSubsLocked(existing, events...)
+	}
+
 	r.putLocked(&a2aTaskEntry{
-		task: cloneA2ATask(task),
+		task: snap,
 		done: true,
 	})
-	return cloneA2ATask(task)
+	r.mu.Unlock()
+	r.persistTask(ctx, snap)
+	return cloneA2ATask(snap)
 }
 
 func (r *a2aTaskRegistry) get(id string) (a2aTask, bool) {
+	return r.getCtx(context.Background(), id)
+}
+
+func (r *a2aTaskRegistry) getCtx(ctx context.Context, id string) (a2aTask, bool) {
+	task, _, _, _, ok := r.getEntryCtx(ctx, id)
+	return task, ok
+}
+
+func (r *a2aTaskRegistry) getEntryCtx(ctx context.Context, id string) (a2aTask, string, json.RawMessage, bool, bool) {
 	if r == nil || id == "" {
-		return a2aTask{}, false
+		return a2aTask{}, "", nil, false, false
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	entry, ok := r.tasks[id]
-	if !ok {
-		return a2aTask{}, false
+	st := r.store
+	if ok {
+		snap := cloneA2ATask(entry.task)
+		pTool := entry.pendingTool
+		pArgs := append(json.RawMessage(nil), entry.pendingArgs...)
+		done := entry.done
+		r.mu.Unlock()
+		return snap, pTool, pArgs, done, true
 	}
-	return cloneA2ATask(entry.task), true
+	r.mu.Unlock()
+
+	if st == nil {
+		return a2aTask{}, "", nil, false, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	payload, found, err := st.GetA2ATask(ctx, id)
+	if err != nil || !found || strings.TrimSpace(payload) == "" {
+		return a2aTask{}, "", nil, false, false
+	}
+	var task a2aTask
+	if err := json.Unmarshal([]byte(payload), &task); err != nil {
+		return a2aTask{}, "", nil, false, false
+	}
+	if task.ID == "" {
+		task.ID = id
+	}
+	pTool, pArgs := recoverPendingFromMetadata(task.Metadata)
+	return task, pTool, pArgs, isA2ATerminalState(task.Status.State), true
+}
+
+func recoverPendingFromMetadata(meta map[string]any) (string, json.RawMessage) {
+	if len(meta) == 0 {
+		return "", nil
+	}
+	tool, _ := meta["tool"].(string)
+	tool = strings.TrimSpace(tool)
+	var args json.RawMessage
+	if raw, ok := meta["pending_arguments"]; ok && raw != nil {
+		if b, err := json.Marshal(raw); err == nil && len(b) > 0 && b[0] == '{' {
+			args = b
+		}
+	}
+	return tool, args
+}
+
+func (r *a2aTaskRegistry) list(ctx context.Context, limit int) ([]a2aTask, error) {
+	if r == nil {
+		return []a2aTask{}, nil
+	}
+	if limit <= 0 {
+		limit = defaultMaxA2ATasks
+	}
+	if st := r.getStore(); st != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		payloads, err := st.ListA2ATasks(ctx, limit)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]a2aTask, 0, len(payloads))
+		for _, p := range payloads {
+			var t a2aTask
+			if json.Unmarshal([]byte(p), &t) == nil && t.ID != "" {
+				out = append(out, t)
+			}
+		}
+		return out, nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]a2aTask, 0, len(r.order))
+	for i := len(r.order) - 1; i >= 0 && len(out) < limit; i-- {
+		if e, ok := r.tasks[r.order[i]]; ok {
+			out = append(out, cloneA2ATask(e.task))
+		}
+	}
+	return out, nil
+}
+
+// subscribe attaches a live SSE subscriber channel to a running task, or
+// returns the current snapshot with ch==nil when the task is already terminal
+// or paused in input-required.
+func (r *a2aTaskRegistry) subscribe(ctx context.Context, id string) (snap a2aTask, ch <-chan a2aStreamEvent, unsub func(), ok bool) {
+	if r == nil || id == "" {
+		return a2aTask{}, nil, nil, false
+	}
+	r.mu.Lock()
+	entry, exists := r.tasks[id]
+	if exists {
+		snap = cloneA2ATask(entry.task)
+		if entry.done || entry.task.Status.State == a2aTaskStateInputRequired {
+			r.mu.Unlock()
+			return snap, nil, func() {}, true
+		}
+		subCh := make(chan a2aStreamEvent, 16)
+		if entry.subs == nil {
+			entry.subs = make(map[chan a2aStreamEvent]struct{})
+		}
+		entry.subs[subCh] = struct{}{}
+		r.mu.Unlock()
+		return snap, subCh, func() {
+			r.mu.Lock()
+			if e, still := r.tasks[id]; still && e.subs != nil {
+				delete(e.subs, subCh)
+			}
+			r.mu.Unlock()
+		}, true
+	}
+	r.mu.Unlock()
+
+	if task, found := r.getCtx(ctx, id); found {
+		return task, nil, func() {}, true
+	}
+	return a2aTask{}, nil, nil, false
 }
 
 func (r *a2aTaskRegistry) cancel(id string) (a2aTask, error) {
+	return r.cancelCtx(context.Background(), id)
+}
+
+func (r *a2aTaskRegistry) cancelCtx(ctx context.Context, id string) (a2aTask, error) {
 	if r == nil || id == "" {
 		return a2aTask{}, errA2ATaskNotFound
 	}
@@ -714,24 +1199,51 @@ func (r *a2aTaskRegistry) cancel(id string) (a2aTask, error) {
 	entry, ok := r.tasks[id]
 	if !ok {
 		r.mu.Unlock()
-		return a2aTask{}, errA2ATaskNotFound
+		// Check persistence store if configured (e.g. persisted input-required task).
+		task, _, _, done, found := r.getEntryCtx(ctx, id)
+		if !found {
+			return a2aTask{}, errA2ATaskNotFound
+		}
+		if done || isA2ATerminalState(task.Status.State) {
+			return a2aTask{}, errA2ATaskNotCancelable
+		}
+		task.Status = a2aTaskStatus{
+			State:     a2aTaskStateCanceled,
+			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		}
+		r.putTerminalCtx(ctx, task)
+		return task, nil
 	}
-	if entry.done {
+	if entry.done || isA2ATerminalState(entry.task.Status.State) {
 		r.mu.Unlock()
 		return a2aTask{}, errA2ATaskNotCancelable
 	}
 	fn := entry.cancel
 	entry.cancel = nil
 	entry.done = true
+	entry.pendingTool = ""
+	entry.pendingArgs = nil
 	entry.task.Status = a2aTaskStatus{
 		State:     a2aTaskStateCanceled,
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	snap := cloneA2ATask(entry.task)
+	broadcastAndCloseSubsLocked(entry, a2aStreamEvent{
+		payload: a2aTaskStatusUpdateEvent{
+			Kind:      "status-update",
+			TaskID:    snap.ID,
+			ContextID: snap.ContextID,
+			Status:    snap.Status,
+			Final:     true,
+			Metadata:  snap.Metadata,
+		},
+		final: true,
+	})
 	r.mu.Unlock()
 	if fn != nil {
 		fn()
 	}
+	r.persistTask(ctx, snap)
 	return snap, nil
 }
 
@@ -761,6 +1273,38 @@ func writeA2ARPCError(w http.ResponseWriter, id json.RawMessage, code int, messa
 			Message: cleanMsg,
 		},
 	})
+}
+
+func startA2ASSE(w http.ResponseWriter) http.Flusher {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	return flusher
+}
+
+func writeA2ASSEFrame(w http.ResponseWriter, flusher http.Flusher, id json.RawMessage, result any) error {
+	b, err := json.Marshal(a2aJSONRPCResponse{
+		JSONRPC: "2.0",
+		ID:      normalizeRPCID(id),
+		Result:  result,
+	})
+	if err != nil {
+		return err
+	}
+	clean, _ := redact.String(string(b))
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", clean); err != nil {
+		return err
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+	return nil
 }
 
 func (s *Server) handleA2ARPC(w http.ResponseWriter, r *http.Request) {
@@ -794,80 +1338,169 @@ func (s *Server) handleA2ARPCWithTasks(w http.ResponseWriter, r *http.Request, t
 	switch req.Method {
 	case "message/send":
 		s.handleA2AMessageSend(w, r, tasks, req.ID, req.Params)
+	case "message/stream":
+		s.handleA2AMessageStream(w, r, tasks, req.ID, req.Params)
 	case "tasks/get":
-		s.handleA2ATasksGet(w, tasks, req.ID, req.Params)
+		s.handleA2ATasksGet(w, r, tasks, req.ID, req.Params)
+	case "tasks/resubscribe":
+		s.handleA2ATasksResubscribe(w, r, tasks, req.ID, req.Params)
 	case "tasks/cancel":
-		handleA2ATasksCancel(w, tasks, req.ID, req.Params)
+		handleA2ATasksCancel(w, r, tasks, req.ID, req.Params)
 	default:
 		writeA2ARPCError(w, req.ID, a2aCodeMethodNotFound, "method not found: "+req.Method)
 	}
 }
 
 type a2aSendSpec struct {
-	taskID    string
-	contextID string
-	toolName  string
-	args      json.RawMessage
-	confirm   bool
+	taskID          string
+	contextID       string
+	toolName        string
+	args            json.RawMessage
+	hasExplicitArgs bool
+	confirm         bool
+	confirmExplicit bool
+	declined        bool
+	userMessage     *a2aMessage
 }
 
-func parseA2AMessageSendParams(raw json.RawMessage) (a2aSendSpec, error) {
+type rawA2ASendParams struct {
+	ID        string          `json:"id"`
+	TaskID    string          `json:"taskId"`
+	ContextID string          `json:"contextId"`
+	Skill     string          `json:"skill"`
+	Tool      string          `json:"tool"`
+	Arguments json.RawMessage `json:"arguments"`
+	Confirm   *bool           `json:"confirm"`
+	Confirmed *bool           `json:"confirmed"`
+	Message   *a2aMessage     `json:"message"`
+}
+
+func parseRawA2ASendParams(raw json.RawMessage) (rawA2ASendParams, a2aSendSpec, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return a2aSendSpec{}, errors.New("missing params for message/send")
+		return rawA2ASendParams{}, a2aSendSpec{}, errors.New("missing params for message/send")
 	}
 
-	var p struct {
-		ID        string          `json:"id"`
-		ContextID string          `json:"contextId"`
-		Skill     string          `json:"skill"`
-		Tool      string          `json:"tool"`
-		Arguments json.RawMessage `json:"arguments"`
-		Confirm   *bool           `json:"confirm"`
-		Message   *a2aMessage     `json:"message"`
-	}
+	var p rawA2ASendParams
 	if err := json.Unmarshal(trimmed, &p); err != nil {
-		return a2aSendSpec{}, fmt.Errorf("invalid params: %w", err)
+		return rawA2ASendParams{}, a2aSendSpec{}, fmt.Errorf("invalid params: %w", err)
+	}
+
+	taskID := strings.TrimSpace(p.TaskID)
+	if taskID == "" {
+		taskID = strings.TrimSpace(p.ID)
+	}
+	if taskID == "" && p.Message != nil {
+		taskID = strings.TrimSpace(p.Message.TaskID)
+	}
+	contextID := strings.TrimSpace(p.ContextID)
+	if contextID == "" && p.Message != nil {
+		contextID = strings.TrimSpace(p.Message.ContextID)
 	}
 
 	spec := a2aSendSpec{
-		taskID:    strings.TrimSpace(p.ID),
-		contextID: strings.TrimSpace(p.ContextID),
+		taskID:    taskID,
+		contextID: contextID,
+	}
+	if p.Message != nil {
+		m := cloneA2AMessage(*p.Message)
+		spec.userMessage = &m
 	}
 	if p.Confirm != nil {
 		spec.confirm = *p.Confirm
+		spec.confirmExplicit = true
+		if !*p.Confirm {
+			spec.declined = true
+		}
+	}
+	if p.Confirmed != nil {
+		spec.confirm = *p.Confirmed
+		spec.confirmExplicit = true
+		if !*p.Confirmed {
+			spec.declined = true
+		}
 	}
 
 	skill := strings.TrimSpace(p.Skill)
 	tool := strings.TrimSpace(p.Tool)
 	if skill != "" && tool != "" && skill != tool {
-		return a2aSendSpec{}, fmt.Errorf("conflicting skill %q and tool %q", skill, tool)
+		return rawA2ASendParams{}, a2aSendSpec{}, fmt.Errorf("conflicting skill %q and tool %q", skill, tool)
 	}
 	if skill != "" {
 		spec.toolName = skill
 	} else {
 		spec.toolName = tool
 	}
-	spec.args = bytes.TrimSpace(p.Arguments)
 
-	// If no top-level skill/tool was provided, extract from message.parts.
-	if spec.toolName == "" && p.Message != nil {
-		if err := extractToolFromParts(p.Message.Parts, &spec); err != nil {
-			return a2aSendSpec{}, err
+	args := bytes.TrimSpace(p.Arguments)
+	if len(args) > 0 && !bytes.Equal(args, []byte("null")) {
+		if !json.Valid(args) || args[0] != '{' {
+			return rawA2ASendParams{}, a2aSendSpec{}, errors.New("arguments must be a JSON object")
+		}
+		spec.args = args
+		spec.hasExplicitArgs = true
+	}
+
+	return p, spec, nil
+}
+
+func extractResumeParts(parts []a2aPart, spec *a2aSendSpec) error {
+	for _, part := range parts {
+		if len(part.Data) > 0 {
+			if err := applyDataPart(part.Data, spec); err != nil {
+				return err
+			}
 		}
 	}
-
-	if spec.toolName == "" {
-		return a2aSendSpec{}, errors.New("missing skill or tool name in message/send params")
+	for _, part := range parts {
+		text := strings.TrimSpace(part.Text)
+		if text == "" {
+			continue
+		}
+		if strings.HasPrefix(text, "{") {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(text), &obj); err != nil {
+				return fmt.Errorf("invalid JSON in message text part: %w", err)
+			}
+			if err := applyDataPart(obj, spec); err != nil {
+				return err
+			}
+			continue
+		}
+		if !spec.confirmExplicit {
+			if approved, rejected := classifyApprovalText(text); approved {
+				spec.confirm = true
+				spec.confirmExplicit = true
+			} else if rejected {
+				spec.confirm = false
+				spec.confirmExplicit = true
+				spec.declined = true
+			}
+		}
 	}
+	return nil
+}
 
-	if len(spec.args) == 0 || bytes.Equal(spec.args, []byte("null")) {
-		spec.args = json.RawMessage("{}")
-	} else if !json.Valid(spec.args) || spec.args[0] != '{' {
-		return a2aSendSpec{}, errors.New("arguments must be a JSON object")
+func classifyApprovalText(text string) (approved bool, rejected bool) {
+	norm := strings.ToLower(strings.TrimSpace(text))
+	norm = strings.TrimRight(norm, ".!?,;:")
+	switch norm {
+	case "yes", "y", "ok", "okay", "approve", "approved", "confirm", "confirmed", "proceed", "continue", "allow", "go ahead", "confirm true", "confirmed true":
+		return true, false
+	case "no", "n", "deny", "denied", "reject", "rejected", "cancel", "canceled", "cancelled", "decline", "declined", "abort", "stop", "confirm false", "confirmed false":
+		return false, true
 	}
-
-	return spec, nil
+	for _, prefix := range []string{"yes ", "yes,", "approve ", "approved ", "confirm ", "confirmed ", "proceed ", "ok "} {
+		if strings.HasPrefix(norm, prefix) {
+			return true, false
+		}
+	}
+	for _, prefix := range []string{"no ", "no,", "deny ", "reject ", "cancel ", "decline ", "abort "} {
+		if strings.HasPrefix(norm, prefix) {
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func extractToolFromParts(parts []a2aPart, spec *a2aSendSpec) error {
@@ -910,6 +1543,7 @@ func extractToolFromParts(parts []a2aPart, spec *a2aSendSpec) error {
 					return errors.New("text part arguments must be a JSON object")
 				}
 				spec.args = json.RawMessage(rest)
+				spec.hasExplicitArgs = true
 			}
 		} else {
 			spec.toolName = text
@@ -942,111 +1576,234 @@ func applyDataPart(data map[string]any, spec *a2aSendSpec) error {
 				return fmt.Errorf("marshal message part arguments: %w", err)
 			}
 			spec.args = b
+			spec.hasExplicitArgs = true
 		}
 	}
-	if !spec.confirm {
-		if c, ok := data["confirm"].(bool); ok && c {
-			spec.confirm = true
+	for _, key := range []string{"confirm", "confirmed", "approved"} {
+		if c, ok := data[key].(bool); ok {
+			spec.confirm = c
+			spec.confirmExplicit = true
+			if !c {
+				spec.declined = true
+			} else {
+				spec.declined = false
+			}
 		}
 	}
 	return nil
 }
 
-func (s *Server) handleA2AMessageSend(w http.ResponseWriter, r *http.Request, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
-	spec, err := parseA2AMessageSendParams(rawParams)
+type preparedA2AExecution struct {
+	spec       a2aSendSpec
+	taskID     string
+	tool       mcp.Tool
+	isMutating bool
+	reason     string
+	resuming   bool
+	history    []a2aMessage
+}
+
+func (s *Server) prepareA2AExecution(ctx context.Context, tasks *a2aTaskRegistry, rawParams json.RawMessage) (*preparedA2AExecution, int, string) {
+	p, spec, err := parseRawA2ASendParams(rawParams)
 	if err != nil {
-		writeA2ARPCError(w, rpcID, a2aCodeInvalidParams, err.Error())
-		return
+		return nil, a2aCodeInvalidParams, err.Error()
+	}
+
+	var (
+		resuming bool
+		history  []a2aMessage
+	)
+
+	if spec.taskID != "" {
+		existing, pTool, pArgs, done, found := tasks.getEntryCtx(ctx, spec.taskID)
+		if found {
+			if done || isA2ATerminalState(existing.Status.State) {
+				return nil, a2aCodeInvalidParams, fmt.Sprintf("task %q is already in terminal state %q", spec.taskID, existing.Status.State)
+			}
+			if existing.Status.State != a2aTaskStateInputRequired {
+				return nil, a2aCodeInvalidParams, fmt.Sprintf("task %q is currently %q and cannot accept a new turn", spec.taskID, existing.Status.State)
+			}
+			resuming = true
+			history = append(history, existing.History...)
+			if p.Message != nil {
+				if err := extractResumeParts(p.Message.Parts, &spec); err != nil {
+					return nil, a2aCodeInvalidParams, err.Error()
+				}
+			}
+			if spec.toolName == "" {
+				spec.toolName = pTool
+			} else if pTool != "" && spec.toolName != pTool {
+				return nil, a2aCodeInvalidParams, fmt.Sprintf("cannot change tool on resumed task %q (pending %q, got %q)", spec.taskID, pTool, spec.toolName)
+			}
+			if !spec.hasExplicitArgs && len(pArgs) > 0 {
+				spec.args = pArgs
+			}
+			if spec.contextID == "" {
+				spec.contextID = existing.ContextID
+			}
+		}
+	}
+
+	if !resuming {
+		if spec.toolName == "" && p.Message != nil {
+			if err := extractToolFromParts(p.Message.Parts, &spec); err != nil {
+				return nil, a2aCodeInvalidParams, err.Error()
+			}
+		}
+		if spec.toolName == "" {
+			return nil, a2aCodeInvalidParams, "missing skill or tool name in message/send params"
+		}
+	}
+
+	if len(spec.args) == 0 || bytes.Equal(spec.args, []byte("null")) {
+		spec.args = json.RawMessage("{}")
+	} else if !json.Valid(spec.args) || spec.args[0] != '{' {
+		return nil, a2aCodeInvalidParams, "arguments must be a JSON object"
+	}
+
+	if spec.userMessage != nil {
+		history = append(history, cloneA2AMessage(*spec.userMessage))
 	}
 
 	srv := s.MCPServer()
-	tools, err := listLiveMCPTools(r.Context(), srv)
+	tools, err := listLiveMCPTools(ctx, srv)
 	if err != nil {
-		writeA2ARPCError(w, rpcID, a2aCodeInternalError, err.Error())
-		return
+		return nil, a2aCodeInternalError, err.Error()
 	}
+	var matched mcp.Tool
 	exists := false
 	for _, t := range tools {
 		if t.Name == spec.toolName {
+			matched = t
 			exists = true
 			break
 		}
 	}
 	if !exists {
-		writeA2ARPCError(w, rpcID, a2aCodeInvalidParams, "unknown tool: "+spec.toolName)
-		return
+		return nil, a2aCodeInvalidParams, "unknown tool: " + spec.toolName
 	}
 
 	taskID := spec.taskID
 	if taskID == "" {
 		taskID = "a2a-" + uuid.NewString()
 	}
+	reason, isMutating := mcpToolMutating(matched)
 
-	reason, isMutating := mutatingMCPTools[spec.toolName]
-	if isMutating && !spec.confirm {
-		prompt := fmt.Sprintf("tool %q has side effects (%s); resend with \"confirm\": true to invoke", spec.toolName, reason)
-		cleanPrompt, _ := redact.String(prompt)
-		task := a2aTask{
-			ID:        taskID,
-			ContextID: spec.contextID,
-			Status: a2aTaskStatus{
-				State:     a2aTaskStateInputRequired,
-				Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-				Message: &a2aMessage{
-					Role:  "agent",
-					Parts: []a2aPart{{Kind: "text", Text: cleanPrompt}},
-				},
-			},
-			Metadata: map[string]any{
-				"tool":             spec.toolName,
-				"requires_confirm": true,
-			},
-		}
-		tasks.putTerminal(task)
-		writeA2ARPCResult(w, rpcID, task)
-		return
+	return &preparedA2AExecution{
+		spec:       spec,
+		taskID:     taskID,
+		tool:       matched,
+		isMutating: isMutating,
+		reason:     reason,
+		resuming:   resuming,
+		history:    history,
+	}, 0, ""
+}
+
+func buildInputRequiredTask(prep *preparedA2AExecution) a2aTask {
+	prompt := fmt.Sprintf("tool %q has side effects (%s); resend with \"confirm\": true (or reply \"approve\") with taskId %q to invoke",
+		prep.spec.toolName, prep.reason, prep.taskID)
+	cleanPrompt, _ := redact.String(prompt)
+	agentMsg := a2aMessage{
+		Role:  "agent",
+		Parts: []a2aPart{{Kind: "text", Text: cleanPrompt}},
+	}
+	history := append([]a2aMessage(nil), prep.history...)
+	history = append(history, agentMsg)
+
+	meta := map[string]any{
+		"tool":             prep.spec.toolName,
+		"requires_confirm": true,
+	}
+	var argMap map[string]any
+	if len(prep.spec.args) > 0 && json.Unmarshal(prep.spec.args, &argMap) == nil && len(argMap) > 0 {
+		meta["pending_arguments"] = argMap
 	}
 
-	taskCtx, cancel := context.WithCancel(r.Context())
+	return a2aTask{
+		ID:        prep.taskID,
+		ContextID: prep.spec.contextID,
+		Status: a2aTaskStatus{
+			State:     a2aTaskStateInputRequired,
+			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+			Message:   &agentMsg,
+		},
+		History:  history,
+		Metadata: meta,
+	}
+}
+
+func buildDeclinedTask(prep *preparedA2AExecution) a2aTask {
+	agentMsg := a2aMessage{
+		Role:  "agent",
+		Parts: []a2aPart{{Kind: "text", Text: fmt.Sprintf("Action %q declined by user; task canceled.", prep.spec.toolName)}},
+	}
+	history := append([]a2aMessage(nil), prep.history...)
+	history = append(history, agentMsg)
+	return a2aTask{
+		ID:        prep.taskID,
+		ContextID: prep.spec.contextID,
+		Status: a2aTaskStatus{
+			State:     a2aTaskStateCanceled,
+			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+			Message:   &agentMsg,
+		},
+		History: history,
+		Metadata: map[string]any{
+			"tool":     prep.spec.toolName,
+			"declined": true,
+		},
+	}
+}
+
+func (s *Server) executePreparedA2ATask(
+	ctx context.Context,
+	tasks *a2aTaskRegistry,
+	prep *preparedA2AExecution,
+	onArtifact func(a2aArtifact),
+) a2aTask {
+	srv := s.MCPServer()
+	taskID := prep.taskID
+	taskCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	tasks.putRunning(a2aTask{
+	tasks.putRunningCtx(ctx, a2aTask{
 		ID:        taskID,
-		ContextID: spec.contextID,
+		ContextID: prep.spec.contextID,
 		Status: a2aTaskStatus{
 			State:     a2aTaskStateWorking,
 			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 		},
-		Metadata: map[string]any{"tool": spec.toolName},
+		History:  prep.history,
+		Metadata: map[string]any{"tool": prep.spec.toolName},
 	}, cancel)
 
 	start := time.Now()
 	msg, err := callMCPJSONRPC(taskCtx, srv, "tools/call", map[string]any{
-		"name":      spec.toolName,
-		"arguments": json.RawMessage(spec.args),
+		"name":      prep.spec.toolName,
+		"arguments": json.RawMessage(prep.spec.args),
 	})
 	durMS := time.Since(start).Milliseconds()
 
 	if errors.Is(err, context.Canceled) || taskCtx.Err() == context.Canceled {
-		canceled := tasks.finish(taskID, a2aTask{
+		return tasks.finishCtx(ctx, taskID, a2aTask{
 			ID:        taskID,
-			ContextID: spec.contextID,
+			ContextID: prep.spec.contextID,
 			Status: a2aTaskStatus{
 				State:     a2aTaskStateCanceled,
 				Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 			},
+			History: prep.history,
 			Metadata: map[string]any{
-				"tool":        spec.toolName,
+				"tool":        prep.spec.toolName,
 				"duration_ms": durMS,
 			},
 		})
-		writeA2ARPCResult(w, rpcID, canceled)
-		return
 	}
 	if err != nil {
-		failed := tasks.finish(taskID, a2aTask{
+		return tasks.finishCtx(ctx, taskID, a2aTask{
 			ID:        taskID,
-			ContextID: spec.contextID,
+			ContextID: prep.spec.contextID,
 			Status: a2aTaskStatus{
 				State:     a2aTaskStateFailed,
 				Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
@@ -1055,18 +1812,17 @@ func (s *Server) handleA2AMessageSend(w http.ResponseWriter, r *http.Request, ta
 					Parts: []a2aPart{{Kind: "text", Text: redactErrText(err.Error())}},
 				},
 			},
+			History: prep.history,
 			Metadata: map[string]any{
-				"tool":        spec.toolName,
+				"tool":        prep.spec.toolName,
 				"duration_ms": durMS,
 			},
 		})
-		writeA2ARPCResult(w, rpcID, failed)
-		return
 	}
 	if msg.Error != nil {
-		failed := tasks.finish(taskID, a2aTask{
+		return tasks.finishCtx(ctx, taskID, a2aTask{
 			ID:        taskID,
-			ContextID: spec.contextID,
+			ContextID: prep.spec.contextID,
 			Status: a2aTaskStatus{
 				State:     a2aTaskStateFailed,
 				Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
@@ -1075,20 +1831,19 @@ func (s *Server) handleA2AMessageSend(w http.ResponseWriter, r *http.Request, ta
 					Parts: []a2aPart{{Kind: "text", Text: redactErrText(msg.Error.Message)}},
 				},
 			},
+			History: prep.history,
 			Metadata: map[string]any{
-				"tool":        spec.toolName,
+				"tool":        prep.spec.toolName,
 				"duration_ms": durMS,
 			},
 		})
-		writeA2ARPCResult(w, rpcID, failed)
-		return
 	}
 
 	var res mcp.ToolResult
 	if err := json.Unmarshal(msg.Result, &res); err != nil {
-		failed := tasks.finish(taskID, a2aTask{
+		return tasks.finishCtx(ctx, taskID, a2aTask{
 			ID:        taskID,
-			ContextID: spec.contextID,
+			ContextID: prep.spec.contextID,
 			Status: a2aTaskStatus{
 				State:     a2aTaskStateFailed,
 				Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
@@ -1097,13 +1852,12 @@ func (s *Server) handleA2AMessageSend(w http.ResponseWriter, r *http.Request, ta
 					Parts: []a2aPart{{Kind: "text", Text: redactErrText("decode tool result: " + err.Error())}},
 				},
 			},
+			History: prep.history,
 			Metadata: map[string]any{
-				"tool":        spec.toolName,
+				"tool":        prep.spec.toolName,
 				"duration_ms": durMS,
 			},
 		})
-		writeA2ARPCResult(w, rpcID, failed)
-		return
 	}
 
 	parts := make([]a2aPart, 0, len(res.Content))
@@ -1115,35 +1869,131 @@ func (s *Server) handleA2AMessageSend(w http.ResponseWriter, r *http.Request, ta
 		})
 	}
 
+	artifact := a2aArtifact{
+		ArtifactID: taskID + "-out",
+		Name:       prep.spec.toolName,
+		Parts:      parts,
+	}
+	tasks.publishArtifact(taskID, artifact)
+	if onArtifact != nil {
+		onArtifact(artifact)
+	}
+
 	state := a2aTaskStateCompleted
 	if res.IsError {
 		state = a2aTaskStateFailed
 	}
-	if isMutating && !res.IsError {
+	if prep.isMutating && !res.IsError {
 		s.hub.Notify()
 	}
 
-	task := tasks.finish(taskID, a2aTask{
+	return tasks.finishCtx(ctx, taskID, a2aTask{
 		ID:        taskID,
-		ContextID: spec.contextID,
+		ContextID: prep.spec.contextID,
 		Status: a2aTaskStatus{
 			State:     state,
 			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 		},
-		Artifacts: []a2aArtifact{
-			{
-				ArtifactID: taskID + "-out",
-				Name:       spec.toolName,
-				Parts:      parts,
-			},
-		},
+		Artifacts: []a2aArtifact{artifact},
+		History:   prep.history,
 		Metadata: map[string]any{
-			"tool":        spec.toolName,
+			"tool":        prep.spec.toolName,
 			"is_error":    res.IsError,
 			"duration_ms": durMS,
 		},
 	})
+}
+
+func (s *Server) handleA2AMessageSend(w http.ResponseWriter, r *http.Request, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
+	prep, errCode, errMsg := s.prepareA2AExecution(r.Context(), tasks, rawParams)
+	if errCode != 0 {
+		writeA2ARPCError(w, rpcID, errCode, errMsg)
+		return
+	}
+
+	if prep.resuming && prep.spec.declined {
+		canceled := tasks.finishCtx(r.Context(), prep.taskID, buildDeclinedTask(prep))
+		writeA2ARPCResult(w, rpcID, canceled)
+		return
+	}
+
+	if prep.isMutating && !prep.spec.confirm {
+		task := buildInputRequiredTask(prep)
+		tasks.putInputRequired(r.Context(), task, prep.spec.toolName, prep.spec.args)
+		writeA2ARPCResult(w, rpcID, task)
+		return
+	}
+
+	task := s.executePreparedA2ATask(r.Context(), tasks, prep, nil)
 	writeA2ARPCResult(w, rpcID, task)
+}
+
+func (s *Server) handleA2AMessageStream(w http.ResponseWriter, r *http.Request, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
+	prep, errCode, errMsg := s.prepareA2AExecution(r.Context(), tasks, rawParams)
+	if errCode != 0 {
+		writeA2ARPCError(w, rpcID, errCode, errMsg)
+		return
+	}
+
+	flusher := startA2ASSE(w)
+
+	if prep.resuming && prep.spec.declined {
+		canceled := tasks.finishCtx(r.Context(), prep.taskID, buildDeclinedTask(prep))
+		_ = writeA2ASSEFrame(w, flusher, rpcID, a2aTaskStatusUpdateEvent{
+			Kind:      "status-update",
+			TaskID:    canceled.ID,
+			ContextID: canceled.ContextID,
+			Status:    canceled.Status,
+			Final:     true,
+			Metadata:  canceled.Metadata,
+		})
+		return
+	}
+
+	_ = writeA2ASSEFrame(w, flusher, rpcID, a2aTaskStatusUpdateEvent{
+		Kind:      "status-update",
+		TaskID:    prep.taskID,
+		ContextID: prep.spec.contextID,
+		Status: a2aTaskStatus{
+			State:     a2aTaskStateWorking,
+			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		},
+		Final:    false,
+		Metadata: map[string]any{"tool": prep.spec.toolName},
+	})
+
+	if prep.isMutating && !prep.spec.confirm {
+		task := buildInputRequiredTask(prep)
+		tasks.putInputRequired(r.Context(), task, prep.spec.toolName, prep.spec.args)
+		_ = writeA2ASSEFrame(w, flusher, rpcID, a2aTaskStatusUpdateEvent{
+			Kind:      "status-update",
+			TaskID:    task.ID,
+			ContextID: task.ContextID,
+			Status:    task.Status,
+			Final:     true,
+			Metadata:  task.Metadata,
+		})
+		return
+	}
+
+	finalTask := s.executePreparedA2ATask(r.Context(), tasks, prep, func(art a2aArtifact) {
+		_ = writeA2ASSEFrame(w, flusher, rpcID, a2aTaskArtifactUpdateEvent{
+			Kind:      "artifact-update",
+			TaskID:    prep.taskID,
+			ContextID: prep.spec.contextID,
+			Artifact:  art,
+			LastChunk: true,
+		})
+	})
+
+	_ = writeA2ASSEFrame(w, flusher, rpcID, a2aTaskStatusUpdateEvent{
+		Kind:      "status-update",
+		TaskID:    finalTask.ID,
+		ContextID: finalTask.ContextID,
+		Status:    finalTask.Status,
+		Final:     true,
+		Metadata:  finalTask.Metadata,
+	})
 }
 
 func redactErrText(s string) string {
@@ -1188,31 +2038,16 @@ func mapSessionStatusToA2A(status string) string {
 	}
 }
 
-func (s *Server) handleA2ATasksGet(w http.ResponseWriter, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
-	id, err := parseA2ATaskIDParam(rawParams)
-	if err != nil {
-		writeA2ARPCError(w, rpcID, a2aCodeInvalidParams, err.Error())
-		return
-	}
-
-	if task, ok := tasks.get(id); ok {
-		writeA2ARPCResult(w, rpcID, task)
-		return
-	}
-
+func (s *Server) lookupStoredSessionTask(id string) (a2aTask, bool, error) {
 	if s.deps.Store == nil {
-		writeA2ARPCError(w, rpcID, a2aCodeTaskNotFound, "task not found: "+id)
-		return
+		return a2aTask{}, false, nil
 	}
-
 	sess, err := s.deps.Store.GetSession(id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			writeA2ARPCError(w, rpcID, a2aCodeTaskNotFound, "task not found: "+id)
-			return
+			return a2aTask{}, false, nil
 		}
-		writeA2ARPCError(w, rpcID, a2aCodeInternalError, err.Error())
-		return
+		return a2aTask{}, false, err
 	}
 
 	ts := sess.CreatedAt
@@ -1237,7 +2072,7 @@ func (s *Server) handleA2ATasksGet(w http.ResponseWriter, tasks *a2aTaskRegistry
 		}
 	}
 
-	task := a2aTask{
+	return a2aTask{
 		ID: sess.ID,
 		Status: a2aTaskStatus{
 			State:     mapSessionStatusToA2A(sess.Status),
@@ -1248,18 +2083,128 @@ func (s *Server) handleA2ATasksGet(w http.ResponseWriter, tasks *a2aTaskRegistry
 			},
 		},
 		Metadata: meta,
-	}
-	writeA2ARPCResult(w, rpcID, task)
+	}, true, nil
 }
 
-func handleA2ATasksCancel(w http.ResponseWriter, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
+func (s *Server) handleA2ATasksGet(w http.ResponseWriter, r *http.Request, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
 	id, err := parseA2ATaskIDParam(rawParams)
 	if err != nil {
 		writeA2ARPCError(w, rpcID, a2aCodeInvalidParams, err.Error())
 		return
 	}
 
-	task, err := tasks.cancel(id)
+	if task, ok := tasks.getCtx(r.Context(), id); ok {
+		writeA2ARPCResult(w, rpcID, task)
+		return
+	}
+
+	task, found, err := s.lookupStoredSessionTask(id)
+	if err != nil {
+		writeA2ARPCError(w, rpcID, a2aCodeInternalError, err.Error())
+		return
+	}
+	if !found {
+		writeA2ARPCError(w, rpcID, a2aCodeTaskNotFound, "task not found: "+id)
+		return
+	}
+	writeA2ARPCResult(w, rpcID, task)
+}
+
+func (s *Server) handleA2ATasksResubscribe(w http.ResponseWriter, r *http.Request, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
+	id, err := parseA2ATaskIDParam(rawParams)
+	if err != nil {
+		writeA2ARPCError(w, rpcID, a2aCodeInvalidParams, err.Error())
+		return
+	}
+
+	snap, subCh, unsub, ok := tasks.subscribe(r.Context(), id)
+	if !ok {
+		stored, found, serr := s.lookupStoredSessionTask(id)
+		if serr != nil {
+			writeA2ARPCError(w, rpcID, a2aCodeInternalError, serr.Error())
+			return
+		}
+		if !found {
+			writeA2ARPCError(w, rpcID, a2aCodeTaskNotFound, "task not found: "+id)
+			return
+		}
+		flusher := startA2ASSE(w)
+		_ = writeA2ASSEFrame(w, flusher, rpcID, a2aTaskStatusUpdateEvent{
+			Kind:      "status-update",
+			TaskID:    stored.ID,
+			ContextID: stored.ContextID,
+			Status:    stored.Status,
+			Final:     true,
+			Metadata:  stored.Metadata,
+		})
+		return
+	}
+	defer unsub()
+
+	flusher := startA2ASSE(w)
+
+	if subCh == nil {
+		// Task is already terminal or paused in input-required: replay artifacts + final status frame.
+		for _, art := range snap.Artifacts {
+			if err := writeA2ASSEFrame(w, flusher, rpcID, a2aTaskArtifactUpdateEvent{
+				Kind:      "artifact-update",
+				TaskID:    snap.ID,
+				ContextID: snap.ContextID,
+				Artifact:  art,
+				LastChunk: true,
+			}); err != nil {
+				return
+			}
+		}
+		_ = writeA2ASSEFrame(w, flusher, rpcID, a2aTaskStatusUpdateEvent{
+			Kind:      "status-update",
+			TaskID:    snap.ID,
+			ContextID: snap.ContextID,
+			Status:    snap.Status,
+			Final:     true,
+			Metadata:  snap.Metadata,
+		})
+		return
+	}
+
+	// Emit current working status snapshot, then forward live updates until final.
+	if err := writeA2ASSEFrame(w, flusher, rpcID, a2aTaskStatusUpdateEvent{
+		Kind:      "status-update",
+		TaskID:    snap.ID,
+		ContextID: snap.ContextID,
+		Status:    snap.Status,
+		Final:     false,
+		Metadata:  snap.Metadata,
+	}); err != nil {
+		return
+	}
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, open := <-subCh:
+			if !open {
+				return
+			}
+			if err := writeA2ASSEFrame(w, flusher, rpcID, ev.payload); err != nil {
+				return
+			}
+			if ev.final {
+				return
+			}
+		}
+	}
+}
+
+func handleA2ATasksCancel(w http.ResponseWriter, r *http.Request, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
+	id, err := parseA2ATaskIDParam(rawParams)
+	if err != nil {
+		writeA2ARPCError(w, rpcID, a2aCodeInvalidParams, err.Error())
+		return
+	}
+
+	task, err := tasks.cancelCtx(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, errA2ATaskNotFound) {
 			writeA2ARPCError(w, rpcID, a2aCodeTaskNotFound, "task not found: "+id)

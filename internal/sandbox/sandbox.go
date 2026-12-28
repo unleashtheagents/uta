@@ -17,10 +17,11 @@
 // What counts as a credential file, which variables are secrets and where
 // build tools keep their caches is data (default.yaml), not code.
 //
-// A provider that is a CLI of its own (claude, agy) executes its own tools.
-// There the whole CLI is run in the sandbox, where the rules have a section
-// for the provider that gives it back what it cannot work without: its
-// login, a place for its conversations, the network to its service.
+// A provider that is a CLI of its own (claude, agy, codex, gemini) executes
+// its own tools. There the whole CLI is run in the sandbox, where the rules
+// have a section for the provider that gives it back what it cannot work
+// without: its login, a place for its conversations, the network to its
+// service.
 package sandbox
 
 import (

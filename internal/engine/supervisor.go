@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/unleashtheagents/uta/internal/budget"
+	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine/capability"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
@@ -58,6 +59,10 @@ type Deps struct {
 	// front-ends wire a limits.Guard backed by ~/.uta/limits.yaml and the
 	// usage ledger so daily / monthly caps hold across projects.
 	Usage UsageHook
+	// FallbackRouter is an optional provider failover router shared across
+	// calls made by this Supervisor (can also be set directly on Supervisor
+	// or overridden per run via RunRequest.FallbackWorkers / WithFallbackRouter).
+	FallbackRouter *provider.FallbackRouter
 }
 
 // UsageHook is consulted around every provider call. BeforeCall returning
@@ -148,6 +153,12 @@ type RunRequest struct {
 	// the initial attempt. 0 or negative means "use default" (1 retry,
 	// preserving the original v0.1.0 behavior).
 	TransportMaxRetries int
+
+	// FallbackWorkers is an optional ordered fallback provider chain for this
+	// run (e.g. ["openrouter", "nebius"]). Overrides global FallbackRouter
+	// defaults for this run while still allowing Supervisor.FallbackRouter
+	// or context-attached routers when empty.
+	FallbackWorkers []string
 
 	// AllowedTools / DeniedTools are the active MissionProfile's capability
 	// gate lists. The supervisor's event drainer runs every tool_call event
@@ -266,6 +277,34 @@ type RunRequest struct {
 	// not change whether the gate fires.
 	HITLSeverity string
 
+	// SuspendOnHITL, when true, causes async HITL gates in DAG/fanout runs to
+	// write the pending HITL request, persist a durable suspended_runs
+	// checkpoint, and exit cleanly with *ErrRunSuspended instead of holding a
+	// live polling goroutine hostage. False preserves the blocking behavior.
+	SuspendOnHITL bool
+
+	// HITLStateDir overrides the state directory used when SuspendOnHITL is
+	// true. When empty, falls back to gate.StateDir if HITL is a *hitl.Gate.
+	HITLStateDir string
+
+	// HITLDeadline optionally bounds how long a suspended HITL request remains
+	// valid before timing out on resume. Zero means no deadline.
+	HITLDeadline time.Duration
+
+	// ApprovedTriggers carries trigger keys already approved on resume from a
+	// suspended session so the resumed subtask proceeds past the approved gate.
+	ApprovedTriggers []string
+
+	// SynthesisOnly skips planning and subtask dispatch and runs only final
+	// synthesis over PriorOutcomes (used by crash recovery when all subtasks
+	// completed before synthesis failed).
+	SynthesisOnly bool
+
+	// NodeCacheTTL, when > 0, enables content-addressed DAG/subtask output
+	// caching in SQLite node_cache keyed by SHA256(prompt, git_head_or_tree,
+	// worker, gate). Zero disables caching.
+	NodeCacheTTL time.Duration
+
 	// MCPConfigPath is an absolute path to a synthesized `.mcp.json`-style
 	// file describing the MCP servers attached to the active profile.
 	// Engine.ApplyMCPBridge populates it after probing succeeds; the
@@ -337,9 +376,48 @@ type sessionMeta struct {
 // many runs — it carries no per-run state.
 type Supervisor struct {
 	deps Deps
+	// FallbackRouter is an optional provider failover router consulted by
+	// callProvider when failing over across providers on infrastructure errors.
+	FallbackRouter *provider.FallbackRouter
 }
 
-func New(deps Deps) *Supervisor { return &Supervisor{deps: deps} }
+func New(deps Deps) *Supervisor {
+	return &Supervisor{
+		deps:           deps,
+		FallbackRouter: deps.FallbackRouter,
+	}
+}
+
+func (s *Supervisor) newPerRunFallbackRouter(workers []string, env []string) *provider.FallbackRouter {
+	if len(workers) == 0 {
+		return nil
+	}
+	merged, _ := config.EffectiveFallbackConfig(config.FallbackConfig{}, env)
+	return provider.NewFallbackRouter(provider.FallbackRouterConfig{
+		Registry:     s.deps.Registry,
+		DefaultChain: workers,
+		Cooldown:     merged.Cooldown(),
+		MaxCooldown:  merged.MaxCooldown(),
+	})
+}
+
+func (s *Supervisor) effectiveFallbackRouter(ctx context.Context, req RunRequest) *provider.FallbackRouter {
+	if r := FallbackRouterFromContext(ctx); r != nil {
+		return r
+	}
+	if len(req.FallbackWorkers) > 0 {
+		return s.newPerRunFallbackRouter(req.FallbackWorkers, req.Env)
+	}
+	if s != nil {
+		if s.FallbackRouter != nil {
+			return s.FallbackRouter
+		}
+		if s.deps.FallbackRouter != nil {
+			return s.deps.FallbackRouter
+		}
+	}
+	return nil
+}
 
 // budgetCtxKey is the context key that carries the per-run *budget.Budget
 // from Supervisor.Run down into callProvider. We pin the budget to the run
@@ -425,12 +503,31 @@ func withRunCancel(ctx context.Context, c context.CancelCauseFunc) context.Conte
 	return context.WithValue(ctx, runCancelKey{}, c)
 }
 
+// subtaskSpecIDKey carries the stable spec identifier (e.g. "s2",
+// "iter:1:critic:c1", "iter:1:reviser") so HITL suspension can build a
+// deterministic trigger key that survives resume.
+type subtaskSpecIDKey struct{}
+
+func withSubtaskSpecID(ctx context.Context, specID string) context.Context {
+	return context.WithValue(ctx, subtaskSpecIDKey{}, specID)
+}
+
+func subtaskSpecIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if id, ok := ctx.Value(subtaskSpecIDKey{}).(string); ok {
+		return id
+	}
+	return ""
+}
+
 // hitlState bundles the per-run HITL machinery: the configured approver,
 // the parsed trigger gate (built from RunRequest.HITLTriggers using the
 // capability-pattern grammar), and the one-shot "we already fired the
 // budget threshold for this run" flag. Built once per Run; the same value
 // is consulted by every event-drain goroutine and every callProvider
-// budget check, so concurrent access goes through the atomic field.
+// budget check, so concurrent access goes through atomic/mutex fields.
 type hitlState struct {
 	approver       hitl.Approver
 	triggers       *capability.Gate
@@ -438,10 +535,63 @@ type hitlState struct {
 	tokenThreshold int   // percent of MaxTokens; 0 disables
 	maxTokens      int64 // copied so the threshold check is lockless
 	budgetFired    atomic.Bool
+
+	// Zero-process durable suspension state (active when suspendOnHITL is true).
+	suspendOnHITL      bool
+	stateDir           string
+	kind               string        // "dag" | "reflector"
+	deadline           time.Duration // optional deadline for suspended HITL request
+	approved           map[string]bool
+	mu                 sync.Mutex
+	suspended          *ErrRunSuspended
+	suspendedTrigger   string
+	suspendedSubtaskID string
+	suspendedSpecID    string
 }
 
 func (h *hitlState) enabled() bool {
-	return h != nil && h.approver != nil
+	if h == nil {
+		return false
+	}
+	return h.approver != nil || (h.suspendOnHITL && strings.TrimSpace(h.stateDir) != "")
+}
+
+func (h *hitlState) shouldSuspend() bool {
+	if h == nil || !h.suspendOnHITL || strings.TrimSpace(h.stateDir) == "" {
+		return false
+	}
+	if h.approver == nil {
+		return true
+	}
+	_, isGate := h.approver.(*hitl.Gate)
+	return isGate
+}
+
+func (h *hitlState) isApproved(triggerKey string) bool {
+	if h == nil || triggerKey == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.approved[triggerKey]
+}
+
+func (h *hitlState) suspendedErr() *ErrRunSuspended {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.suspended
+}
+
+func (h *hitlState) suspendedMeta() (triggerKey, subtaskID, specID string) {
+	if h == nil {
+		return "", "", ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.suspendedTrigger, h.suspendedSubtaskID, h.suspendedSpecID
 }
 
 func (h *hitlState) toolTriggersEnabled() bool {
@@ -450,6 +600,51 @@ func (h *hitlState) toolTriggersEnabled() bool {
 
 func (h *hitlState) budgetThresholdEnabled() bool {
 	return h.enabled() && h.tokenThreshold > 0 && h.maxTokens > 0
+}
+
+func resolveHITLStateDir(explicit string, approver hitl.Approver) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return s
+	}
+	if g, ok := approver.(*hitl.Gate); ok && g != nil {
+		return strings.TrimSpace(g.StateDir)
+	}
+	return ""
+}
+
+func approvedTriggerSet(list []string) map[string]bool {
+	if len(list) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(list))
+	for _, k := range list {
+		if k = strings.TrimSpace(k); k != "" {
+			m[k] = true
+		}
+	}
+	return m
+}
+
+func hitlTriggerKey(specID, action, pattern string) string {
+	return strings.TrimSpace(specID) + "|" + strings.TrimSpace(action) + "|" + strings.TrimSpace(pattern)
+}
+
+func suspendedFromErrOrContext(err error, ctx context.Context) *ErrRunSuspended {
+	var susp *ErrRunSuspended
+	if err != nil && errors.As(err, &susp) {
+		return susp
+	}
+	if ctx != nil {
+		if cause := context.Cause(ctx); cause != nil && errors.As(cause, &susp) {
+			return susp
+		}
+		if h := hitlStateFromContext(ctx); h != nil {
+			if hs := h.suspendedErr(); hs != nil {
+				return hs
+			}
+		}
+	}
+	return nil
 }
 
 // validateRunRequest performs all pre-flight checks on a RunRequest before
@@ -547,20 +742,75 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		PerCallMaxTokens: req.PerCallMaxTokens,
 	}
 	ctx = withBudget(ctx, runBudget)
+	if len(req.FallbackWorkers) > 0 {
+		ctx = WithFallbackRouter(ctx, s.newPerRunFallbackRouter(req.FallbackWorkers, req.Env))
+	}
 
 	// Per-run HITL state: trigger gate built from profile patterns +
 	// shared one-shot atomic for the budget-threshold prompt. Stored on
 	// the context (rather than re-derived per callProvider invocation)
 	// so concurrent subtasks observe the same "we already asked the
 	// human" flag.
+	hitlStateDir := resolveHITLStateDir(req.HITLStateDir, req.HITL)
+	var resumedApprovedActionID string
+	if req.ResumedFromSession != "" && s.deps.Store != nil {
+		dec, derr := resolveSuspendedHITLDecision(s.deps.Store, hitlStateDir, req.ResumedFromSession)
+		if derr != nil {
+			return RunResult{}, fmt.Errorf("resolve suspended run %s: %w", req.ResumedFromSession, derr)
+		}
+		switch dec.kind {
+		case suspendedDecisionPending:
+			var dl time.Time
+			if dec.row.DeadlineAt != nil {
+				dl = *dec.row.DeadlineAt
+			}
+			return RunResult{SessionID: req.ResumedFromSession, Status: "awaiting_signature"}, &ErrRunSuspended{
+				SessionID: req.ResumedFromSession,
+				ActionID:  dec.row.ActionID,
+				Kind:      dec.row.Kind,
+				Deadline:  dl,
+				Reason:    "still awaiting human approval",
+			}
+		case suspendedDecisionDenied:
+			s.emit(req.ResumedFromSession, "", trajectory.HITLDenied, map[string]any{
+				"action_id": dec.row.ActionID,
+				"approver":  "async",
+				"reason":    dec.reason,
+			})
+			return s.terminateHITLDenied(req.ResumedFromSession, fmt.Errorf("%s: %w", dec.reason, ErrHITLDenied))
+		case suspendedDecisionExpired:
+			s.emit(req.ResumedFromSession, "", trajectory.HITLDenied, map[string]any{
+				"action_id": dec.row.ActionID,
+				"approver":  "async",
+				"reason":    dec.reason,
+			})
+			return s.terminateHITLDenied(req.ResumedFromSession, fmt.Errorf("%s: %w: %w", dec.reason, ErrHITLDeadlineExpired, ErrHITLDenied))
+		case suspendedDecisionApproved:
+			resumedApprovedActionID = dec.row.ActionID
+			if dec.triggerKey != "" {
+				req.ApprovedTriggers = append(append([]string(nil), req.ApprovedTriggers...), dec.triggerKey)
+			}
+		}
+	}
+
 	runHITL := &hitlState{
 		approver:       req.HITL,
 		triggers:       capability.NewGate(nil, req.HITLTriggers),
 		severity:       req.HITLSeverity,
 		tokenThreshold: req.HITLTokenThreshold,
 		maxTokens:      req.MaxTokens,
+		suspendOnHITL:  req.SuspendOnHITL,
+		stateDir:       hitlStateDir,
+		kind:           "dag",
+		deadline:       req.HITLDeadline,
+		approved:       approvedTriggerSet(req.ApprovedTriggers),
 	}
 	ctx = withHitlState(ctx, runHITL)
+
+	synthesisOnly := req.SynthesisOnly
+	if synthesisOnly && len(req.PriorOutcomes) == 0 {
+		return RunResult{}, errors.New("synthesis-only resume requires at least one prior outcome")
+	}
 
 	sessionID := uuid.NewString()
 	now := time.Now()
@@ -621,159 +871,181 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		}
 	}
 	s.emit(sessionID, "", trajectory.GoalReceived, goalPayload)
-
-	// ----- Planning -----
-	var plan Plan
-	planFell := false
-	if len(req.PreSetSubtasks) > 0 {
-		plan = Plan{Subtasks: req.PreSetSubtasks}
-		source := "workflow-yaml"
-		if len(req.PreSetSubtasks) == 1 && req.PreSetSubtasks[0].ID == "direct" && req.SkipSynthesis {
-			source = "direct"
-			// Direct-mode workers bypass runPlanner, so inject institutional
-			// memory and inter-agent whiteboard context directly into the turn.
-			var directCtx string
-			if mem := s.relevantMemoryBlock(sessionID, req.Goal, req.MemoryTopK); mem != "" {
-				directCtx += mem
-			}
-			if wb := s.whiteboardBlock(sessionID); wb != "" {
-				directCtx += wb
-			}
-			if directCtx != "" {
-				cloned := append([]SubtaskSpec(nil), plan.Subtasks...)
-				cloned[0].Prompt = directCtx + cloned[0].Prompt
-				plan.Subtasks = cloned
-			}
-		}
-		if req.ApprovePlan != nil {
-			approved, aerr := req.ApprovePlan(ctx, plan)
-			if aerr != nil {
-				s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": aerr.Error()})
-				s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
-				return RunResult{SessionID: sessionID, Status: "cancelled"}, aerr
-			}
-			plan = approved
-		}
-		s.emit(sessionID, "", trajectory.PlanProposed, map[string]any{
-			"subtasks": plan.Subtasks,
-			"source":   source,
-		})
-	} else {
-		var planErr error
-		plan, planErr = s.runPlanner(ctx, sessionID, planner, req)
-		if planErr != nil {
-			// Budget exhaustion is not a "the planner refused, fall back to
-			// the goal" situation — the run has hit its hard ceiling, so we
-			// surface it as a terminal failure instead of synthesizing more
-			// requests we know will be rejected by CheckPreCall.
-			if errors.Is(planErr, budget.ErrBudgetExceeded) {
-				return s.terminateBudgetExhausted(sessionID, planErr)
-			}
-			if errors.Is(planErr, ErrHITLDenied) || errors.Is(context.Cause(ctx), ErrHITLDenied) {
-				return s.terminateHITLDenied(sessionID, planErr)
-			}
-			s.emit(sessionID, "", trajectory.PlanFallback, map[string]any{"error": planErr.Error()})
-			plan = FallbackPlan(req.Goal)
-			planFell = true
-		}
-		if req.ApprovePlan != nil {
-			approved, aerr := req.ApprovePlan(ctx, plan)
-			if aerr != nil {
-				s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": aerr.Error()})
-				s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
-				return RunResult{SessionID: sessionID, Status: "cancelled"}, aerr
-			}
-			plan = approved
-		}
-		s.emit(sessionID, "", trajectory.PlanProposed, map[string]any{
-			"subtasks":      plan.Subtasks,
-			"used_fallback": planFell,
+	if resumedApprovedActionID != "" {
+		s.emit(sessionID, "", trajectory.HITLApproved, map[string]any{
+			"action_id":      resumedApprovedActionID,
+			"approver":       "async",
+			"recovered":      true,
+			"recovered_from": req.ResumedFromSession,
 		})
 	}
 
-	// ----- Workspace isolation -----
-	// Opened once the plan is known: a run whose subtasks all share the
-	// working directory never touches git.
-	if isolationNeeded(req, plan) {
-		iso, isoErr := s.openIsolation(ctx, sessionID, req)
-		if isoErr != nil {
-			s.emit(sessionID, "", trajectory.RunFailed, map[string]any{"reason": isoErr.Error()})
-			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
-			return RunResult{SessionID: sessionID, Status: "failed"}, isoErr
-		}
-		defer iso.mgr.Close()
-		ctx = withIsolation(ctx, iso)
-	}
-
-	// ----- Strategy dispatch -----
-	strategy := pickStrategy(req.Strategy, plan)
 	var (
+		plan      Plan
 		outcomes  []SubtaskOutcome
 		anyFailed bool
 		abortedFF bool
 		stratErr  error
 	)
-	switch strategy {
-	case "dag":
-		outcomes, anyFailed, abortedFF, stratErr = s.runDAG(ctx, sessionID, plan, req)
-	case "race":
-		outcomes, anyFailed, abortedFF, stratErr = s.runRace(ctx, sessionID, plan, req)
-	default:
-		outcomes, anyFailed, abortedFF, stratErr = s.runFanout(ctx, sessionID, plan, req)
-	}
 
-	if stratErr != nil {
-		if errors.Is(stratErr, budget.ErrBudgetExceeded) {
-			return s.terminateBudgetExhausted(sessionID, stratErr)
+	if synthesisOnly {
+		// Crash recovery after all subtasks completed: skip planning, isolation,
+		// and subtask execution and go directly to final synthesis over PriorOutcomes.
+		outcomes = append([]SubtaskOutcome(nil), req.PriorOutcomes...)
+	} else {
+		// ----- Planning -----
+		planFell := false
+		if len(req.PreSetSubtasks) > 0 {
+			plan = Plan{Subtasks: req.PreSetSubtasks}
+			source := "workflow-yaml"
+			if len(req.PreSetSubtasks) == 1 && req.PreSetSubtasks[0].ID == "direct" && req.SkipSynthesis {
+				source = "direct"
+				// Direct-mode workers bypass runPlanner, so inject institutional
+				// memory and inter-agent whiteboard context directly into the turn.
+				var directCtx string
+				if mem := s.relevantMemoryBlock(sessionID, req.Goal, req.MemoryTopK); mem != "" {
+					directCtx += mem
+				}
+				if wb := s.whiteboardBlock(sessionID); wb != "" {
+					directCtx += wb
+				}
+				if directCtx != "" {
+					cloned := append([]SubtaskSpec(nil), plan.Subtasks...)
+					cloned[0].Prompt = directCtx + cloned[0].Prompt
+					plan.Subtasks = cloned
+				}
+			}
+			if req.ApprovePlan != nil {
+				approved, aerr := req.ApprovePlan(ctx, plan)
+				if aerr != nil {
+					s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": aerr.Error()})
+					s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
+					return RunResult{SessionID: sessionID, Status: "cancelled"}, aerr
+				}
+				plan = approved
+			}
+			s.emit(sessionID, "", trajectory.PlanProposed, map[string]any{
+				"subtasks": plan.Subtasks,
+				"source":   source,
+			})
+		} else {
+			var planErr error
+			plan, planErr = s.runPlanner(withSubtaskSpecID(ctx, "planner"), sessionID, planner, req)
+			if planErr != nil {
+				if susp := suspendedFromErrOrContext(planErr, ctx); susp != nil {
+					return s.terminateRunSuspended(sessionID, req, susp, runHITL)
+				}
+				// Budget exhaustion is not a "the planner refused, fall back to
+				// the goal" situation — the run has hit its hard ceiling, so we
+				// surface it as a terminal failure instead of synthesizing more
+				// requests we know will be rejected by CheckPreCall.
+				if errors.Is(planErr, budget.ErrBudgetExceeded) {
+					return s.terminateBudgetExhausted(sessionID, planErr)
+				}
+				if errors.Is(planErr, ErrHITLDenied) || errors.Is(context.Cause(ctx), ErrHITLDenied) {
+					return s.terminateHITLDenied(sessionID, planErr)
+				}
+				s.emit(sessionID, "", trajectory.PlanFallback, map[string]any{"error": planErr.Error()})
+				plan = FallbackPlan(req.Goal)
+				planFell = true
+			}
+			if req.ApprovePlan != nil {
+				approved, aerr := req.ApprovePlan(ctx, plan)
+				if aerr != nil {
+					s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": aerr.Error()})
+					s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
+					return RunResult{SessionID: sessionID, Status: "cancelled"}, aerr
+				}
+				plan = approved
+			}
+			s.emit(sessionID, "", trajectory.PlanProposed, map[string]any{
+				"subtasks":      plan.Subtasks,
+				"used_fallback": planFell,
+			})
 		}
-		if errors.Is(stratErr, ErrHITLDenied) || errors.Is(context.Cause(ctx), ErrHITLDenied) {
-			return s.terminateHITLDenied(sessionID, stratErr)
+
+		// ----- Workspace isolation -----
+		// Opened once the plan is known: a run whose subtasks all share the
+		// working directory never touches git.
+		if isolationNeeded(req, plan) {
+			iso, isoErr := s.openIsolation(ctx, sessionID, req)
+			if isoErr != nil {
+				s.emit(sessionID, "", trajectory.RunFailed, map[string]any{"reason": isoErr.Error()})
+				s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
+				return RunResult{SessionID: sessionID, Status: "failed"}, isoErr
+			}
+			defer iso.mgr.Close()
+			ctx = withIsolation(ctx, iso)
 		}
-		s.emit(sessionID, "", trajectory.RunFailed, map[string]any{"reason": stratErr.Error()})
-		s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
-		subs, listErr := s.deps.Store.SubtaskListBySession(sessionID, 0, 0)
-		s.dbErr(sessionID, "", "subtask_list", listErr)
-		return RunResult{SessionID: sessionID, Status: "failed", Subtasks: subs}, stratErr
-	}
 
-	// Post-dispatch budget check: when subtasks were dispatched and one
-	// (or several) tripped the cap, the strategy layer surfaces each one
-	// as a failed outcome but does not propagate the sentinel. Examine the
-	// budget directly — if any cumulative cap has been reached, terminate
-	// the run with budget_exhausted status rather than letting it degrade
-	// into a partial/completed result that hides the resource breach.
-	if be := runBudget.CheckPreCall(); be != nil {
-		return s.terminateBudgetExhausted(sessionID, be)
-	}
+		// ----- Strategy dispatch -----
+		strategy := pickStrategy(req.Strategy, plan)
+		switch strategy {
+		case "dag":
+			outcomes, anyFailed, abortedFF, stratErr = s.runDAG(ctx, sessionID, plan, req)
+		case "race":
+			outcomes, anyFailed, abortedFF, stratErr = s.runRace(ctx, sessionID, plan, req)
+		default:
+			outcomes, anyFailed, abortedFF, stratErr = s.runFanout(ctx, sessionID, plan, req)
+		}
 
-	// Post-dispatch HITL check: a denied tool-call prompt cancels the
-	// run via the context's cancel-cause hook. Detect it before the
-	// generic cancellation branch below so the session is marked
-	// "hitl_denied" rather than "cancelled".
-	if cause := context.Cause(ctx); cause != nil && errors.Is(cause, ErrHITLDenied) {
-		return s.terminateHITLDenied(sessionID, cause)
-	}
+		if susp := suspendedFromErrOrContext(stratErr, ctx); susp != nil {
+			return s.terminateRunSuspended(sessionID, req, susp, runHITL)
+		}
 
-	// Cancellation detection: distinguish user/timeout cancel from clean finish.
-	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(ctxErr, context.DeadlineExceeded) && !req.FailFast {
-		s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": ctxErr.Error()})
-		s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
-		return RunResult{SessionID: sessionID, Status: "cancelled"}, ctxErr
-	}
+		if stratErr != nil {
+			if errors.Is(stratErr, budget.ErrBudgetExceeded) {
+				return s.terminateBudgetExhausted(sessionID, stratErr)
+			}
+			if errors.Is(stratErr, ErrHITLDenied) || errors.Is(context.Cause(ctx), ErrHITLDenied) {
+				return s.terminateHITLDenied(sessionID, stratErr)
+			}
+			s.emit(sessionID, "", trajectory.RunFailed, map[string]any{"reason": stratErr.Error()})
+			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
+			subs, listErr := s.deps.Store.SubtaskListBySession(sessionID, 0, 0)
+			s.dbErr(sessionID, "", "subtask_list", listErr)
+			return RunResult{SessionID: sessionID, Status: "failed", Subtasks: subs}, stratErr
+		}
 
-	if anyFailed && (req.FailFast || abortedFF) {
-		s.emit(sessionID, "", trajectory.RunFailed, map[string]any{"reason": "fail-fast: a subtask failed"})
-		s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
-		subs, listErr := s.deps.Store.SubtaskListBySession(sessionID, 0, 0)
-		s.dbErr(sessionID, "", "subtask_list", listErr)
-		return RunResult{SessionID: sessionID, Status: "failed", Subtasks: subs}, errors.New("a subtask failed (fail-fast)")
-	}
+		// Post-dispatch budget check: when subtasks were dispatched and one
+		// (or several) tripped the cap, the strategy layer surfaces each one
+		// as a failed outcome but does not propagate the sentinel. Examine the
+		// budget directly — if any cumulative cap has been reached, terminate
+		// the run with budget_exhausted status rather than letting it degrade
+		// into a partial/completed result that hides the resource breach.
+		if be := runBudget.CheckPreCall(); be != nil {
+			return s.terminateBudgetExhausted(sessionID, be)
+		}
 
-	// Prepend recovered prior outcomes (resume-run path) so synthesis —
-	// and the joined fallback — see the whole original plan's results,
-	// not just the re-run remainder.
-	if len(req.PriorOutcomes) > 0 {
-		outcomes = append(append([]SubtaskOutcome(nil), req.PriorOutcomes...), outcomes...)
+		// Post-dispatch HITL check: a denied tool-call prompt cancels the
+		// run via the context's cancel-cause hook. Detect it before the
+		// generic cancellation branch below so the session is marked
+		// "hitl_denied" rather than "cancelled".
+		if cause := context.Cause(ctx); cause != nil && errors.Is(cause, ErrHITLDenied) {
+			return s.terminateHITLDenied(sessionID, cause)
+		}
+
+		// Cancellation detection: distinguish user/timeout cancel from clean finish.
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(ctxErr, context.DeadlineExceeded) && !req.FailFast {
+			s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": ctxErr.Error()})
+			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
+			return RunResult{SessionID: sessionID, Status: "cancelled"}, ctxErr
+		}
+
+		if anyFailed && (req.FailFast || abortedFF) {
+			s.emit(sessionID, "", trajectory.RunFailed, map[string]any{"reason": "fail-fast: a subtask failed"})
+			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
+			subs, listErr := s.deps.Store.SubtaskListBySession(sessionID, 0, 0)
+			s.dbErr(sessionID, "", "subtask_list", listErr)
+			return RunResult{SessionID: sessionID, Status: "failed", Subtasks: subs}, errors.New("a subtask failed (fail-fast)")
+		}
+
+		// Prepend recovered prior outcomes (resume-run path) so synthesis —
+		// and the joined fallback — see the whole original plan's results,
+		// not just the re-run remainder.
+		if len(req.PriorOutcomes) > 0 {
+			outcomes = append(append([]SubtaskOutcome(nil), req.PriorOutcomes...), outcomes...)
+		}
 	}
 
 	// ----- Synthesis -----
@@ -788,9 +1060,12 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		outcomes = s.compactOutcomes(ctx, sessionID, synth, outcomes, req)
 		s.emit(sessionID, "", trajectory.SynthesisStarted, map[string]any{"synth": synthName})
 		synthPrompt := RenderSynthPrompt(req.Goal, outcomes)
-		synthCtx, synthCancel := context.WithTimeout(withRole(ctx, provider.RoleSynthesis), req.SubtaskTimeout)
+		synthCtx, synthCancel := context.WithTimeout(withSubtaskSpecID(withRole(ctx, provider.RoleSynthesis), "synthesis"), req.SubtaskTimeout)
 		final, synthErr := s.callProvider(synthCtx, sessionID, "", synth, synthPrompt, req)
 		synthCancel()
+		if susp := suspendedFromErrOrContext(synthErr, ctx); susp != nil {
+			return s.terminateRunSuspended(sessionID, req, susp, runHITL)
+		}
 		if synthErr == nil {
 			finalText = final.FinalText
 			ref, _ := s.deps.Blobs.Put([]byte(finalText), "txt")
@@ -915,8 +1190,27 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 		"spec_id": spec.ID, "title": spec.Title, "worker": workerName,
 	})
 
+	renderedPrompt := appendVibePrompt(spec.Prompt, req.Vibe)
+	var cacheKey string
+	if req.NodeCacheTTL > 0 {
+		cacheKey = ComputeNodeCacheKey(ctx, req.Workdir, renderedPrompt, workerName, spec.Gate)
+		if cachedText, blobRef, hit := s.lookupNodeCache(cacheKey); hit {
+			completedAt := time.Now()
+			s.emit(sessionID, subtaskID, trajectory.SubtaskCompleted, map[string]any{
+				"spec_id": spec.ID, "chars": len(cachedText), "result_ref": blobRef,
+				"cache_hit": true, "cache_key": cacheKey,
+			})
+			s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+				ID: subtaskID, Status: "completed", StartedAt: &startedAt, CompletedAt: &completedAt,
+				ResultText: Truncate(cachedText, 8000),
+				MetaJSON:   subtaskFullMeta(spec, 0, 0, 0, 0, blobRef),
+			}))
+			return SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: workerName, Result: cachedText}
+		}
+	}
+
 	result, err := s.runInWorkspace(ctx, sessionID, subtaskID, spec, req, func(wreq RunRequest, note string) (provider.RunResult, error) {
-		subCtx, cancel := context.WithTimeout(ctx, subtaskTimeout(spec, wreq))
+		subCtx, cancel := context.WithTimeout(withSubtaskSpecID(ctx, spec.ID), subtaskTimeout(spec, wreq))
 		defer cancel()
 		return s.callProvider(subCtx, sessionID, subtaskID, prov, appendVibePrompt(spec.Prompt, wreq.Vibe)+note, wreq)
 	})
@@ -930,6 +1224,25 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 	}
 
 	if err != nil {
+		if susp := suspendedFromErrOrContext(err, ctx); susp != nil {
+			s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+				ID:                subtaskID,
+				ProviderSessionID: result.SessionID,
+				Status:            "awaiting_signature",
+				StartedAt:         &startedAt,
+				CompletedAt:       &completedAt,
+				ResultText:        Truncate(result.FinalText, 8000),
+				RawOutputRef:      rawRef,
+				Error:             susp.Error(),
+				ErrorKind:         "suspended",
+			}))
+			return SubtaskOutcome{
+				ID:     spec.ID,
+				Title:  spec.Title,
+				Worker: workerName,
+				Result: susp.Error(),
+			}
+		}
 		kind := classifyError(err, ctx)
 		s.emit(sessionID, subtaskID, trajectory.SubtaskFailed, map[string]any{
 			"spec_id": spec.ID, "error": err.Error(), "kind": kind,
@@ -955,10 +1268,13 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 	}
 
 	resultRef := ""
-	if result.FinalText != "" && s.deps.Blobs != nil {
+	if s.deps.Blobs != nil && (result.FinalText != "" || req.NodeCacheTTL > 0) {
 		if ref, perr := s.deps.Blobs.Put([]byte(result.FinalText), "txt"); perr == nil {
 			resultRef = ref
 		}
+	}
+	if req.NodeCacheTTL > 0 && cacheKey != "" && resultRef != "" {
+		s.storeNodeCache(cacheKey, resultRef, workerName, "", req.NodeCacheTTL)
 	}
 	completed := map[string]any{
 		"spec_id": spec.ID, "chars": len(result.FinalText), "provider_session_id": result.SessionID,
@@ -1070,10 +1386,12 @@ func subtaskUsageMeta(tokensIn, tokensOut, usdCents int64) string {
 	return string(b)
 }
 
-// callProvider runs a provider with retries on ErrTransport. The retry budget
-// comes from req.TransportMaxRetries (default 1, preserving original
-// behavior); the value is also propagated onto RunOptions so providers can
-// observe it if they choose to. Retries use exponential backoff
+// callProvider runs a provider with optional ordered failover (when a
+// FallbackRouter or RunRequest.FallbackWorkers is configured) and retries on
+// ErrTransport when running against a single provider without a fallback chain.
+// The retry budget comes from req.TransportMaxRetries (default 1, preserving
+// original behavior); the value is also propagated onto RunOptions so
+// providers can observe it if they choose to. Retries use exponential backoff
 // (transportBackoff) so a rate-limited or flapping upstream gets progressively
 // more breathing room. While the call is in flight, an internal goroutine
 // drains the provider's event channel into uta's trajectory bus, tagging each
@@ -1107,112 +1425,32 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 		// (e.g. Supervisor.Resume) — keep the gate inert.
 		hState = &hitlState{triggers: capability.NewGate(nil, nil)}
 	}
+
+	// Route through FallbackRouter when a fallback chain is configured and we
+	// are not resuming a provider-specific session ID (sessions are not
+	// portable across distinct backends).
+	router := s.effectiveFallbackRouter(ctx, req)
+	if router != nil && req.resumeProviderSessionID == "" && prov != nil && router.HasFallback(prov.Name()) {
+		res, _, err := s.CallWithFallback(ctx, router, sessionID, subtaskID, prov, func(cctx context.Context, cand provider.AgentProvider) (provider.RunResult, error) {
+			if preErr := runBudget.CheckPreCall(); preErr != nil {
+				s.emitBudgetExhausted(sessionID, subtaskID, runBudget, preErr)
+				return provider.RunResult{}, preErr
+			}
+			return s.callSingleProviderAttempt(cctx, sessionID, subtaskID, cand, prompt, req, opts, gate, hState, runBudget)
+		})
+		return res, err
+	}
+
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if s.deps.Usage != nil {
-			if limitErr := s.deps.Usage.BeforeCall(ctx, prov.Name()); limitErr != nil {
-				s.emit(sessionID, subtaskID, trajectory.BudgetExhausted, map[string]any{
-					"scope":    "provider_limit",
-					"provider": prov.Name(),
-					"error":    limitErr.Error(),
-				})
-				return provider.RunResult{}, limitErr
-			}
-		}
-		events := make(chan provider.Event, 64)
-		drainDone := make(chan struct{})
-		go func() {
-			for ev := range events {
-				s.publishProviderEvent(ctx, sessionID, subtaskID, ev, gate, hState)
-			}
-			close(drainDone)
-		}()
-
-		var beforeSnap workdirSnapshot
-		if !req.isolated && req.Workdir != "" && req.ToolGate == nil || (!req.isolated && req.Workdir != "" && isExternalCLIProvider(prov.Name())) {
-			beforeSnap = captureWorkdirSnapshot(req.Workdir)
-		}
-
-		var (
-			result provider.RunResult
-			err    error
-		)
-		if req.resumeProviderSessionID != "" {
-			resumable, ok := prov.(provider.Resumable)
-			if !ok {
-				close(events)
-				<-drainDone
-				return provider.RunResult{}, fmt.Errorf("provider %q does not support resume", prov.Name())
-			}
-			result, err = resumable.ResumeHeadless(ctx, req.resumeProviderSessionID, prompt, opts, events)
-		} else {
-			result, err = prov.RunHeadless(ctx, prompt, opts, events)
-		}
-		close(events)
-		<-drainDone
-		if beforeSnap != nil {
-			s.recordWorkdirDiffCheckpoints(sessionID, subtaskID, prov.Name(), req.Workdir, beforeSnap)
-		}
-		if s.deps.Usage != nil && (result.TokensIn > 0 || result.TokensOut > 0 || result.ApproxUSDCents > 0 || result.ExactUSD > 0) {
-			s.deps.Usage.AfterCall(ctx, UsageRecord{
-				Ts: time.Now(), Provider: prov.Name(), Role: opts.Role,
-				SessionID: sessionID, SubtaskID: subtaskID,
-				TokensIn: result.TokensIn, TokensOut: result.TokensOut,
-				USDCents: result.ApproxUSDCents, USD: result.ExactUSD, Err: err,
-			})
-		}
-
-		// Charge usage to the budget regardless of err — the provider may
-		// have racked up tokens even on a partial failure. AddOutcome
-		// returns the trip signals; we surface them as trajectory events
-		// and (on cap-exceeded) replace the call's error with the budget
-		// sentinel so the supervisor short-circuits the run.
-		if runBudget != nil {
-			warn, capErr := runBudget.AddOutcome(budget.Usage{
-				TokensIn:       result.TokensIn,
-				TokensOut:      result.TokensOut,
-				ApproxUSDCents: result.ApproxUSDCents,
-			})
-			if warn != nil {
-				s.emitBudgetWarning(sessionID, subtaskID, runBudget, warn)
-			}
-			if capErr != nil {
-				s.emitBudgetExhausted(sessionID, subtaskID, runBudget, capErr)
-				return result, capErr
-			}
-		}
-
-		// HITL token-threshold check: one-shot per run. When cumulative
-		// usage crosses the configured fraction of the budget we pause
-		// and ask the human whether to keep spending. Denial cancels
-		// the run with ErrHITLDenied; approval proceeds normally.
-		if hState.budgetThresholdEnabled() && runBudget != nil && !hState.budgetFired.Load() {
-			used := runBudget.TotalTokens()
-			trip := hState.maxTokens * int64(hState.tokenThreshold) / 100
-			if trip > 0 && used >= trip {
-				if hState.budgetFired.CompareAndSwap(false, true) {
-					if denyErr := s.askHITL(ctx, sessionID, subtaskID, hState, hitl.Request{
-						SessionID:  sessionID,
-						SubtaskID:  subtaskID,
-						Action:     "budget_threshold",
-						Severity:   hState.severity,
-						PromptText: fmt.Sprintf("Token budget %d%% consumed (used=%d, cap=%d). Continue?", hState.tokenThreshold, used, hState.maxTokens),
-						Detail: map[string]any{
-							"used_tokens":    used,
-							"max_tokens":     hState.maxTokens,
-							"percent_of_cap": hState.tokenThreshold,
-						},
-					}); denyErr != nil {
-						return result, denyErr
-					}
-				}
-			}
-		}
-
+		result, err := s.callSingleProviderAttempt(ctx, sessionID, subtaskID, prov, prompt, req, opts, gate, hState, runBudget)
 		if err == nil {
-			if cause := context.Cause(ctx); cause != nil && errors.Is(cause, ErrHITLDenied) {
-				return result, cause
-			}
 			return result, nil
+		}
+		if susp := suspendedFromErrOrContext(err, ctx); susp != nil {
+			return result, susp
+		}
+		if errors.Is(err, budget.ErrBudgetExceeded) || errors.Is(err, ErrHITLDenied) {
+			return result, err
 		}
 		if errors.Is(err, provider.ErrTransport) && attempt < maxRetries {
 			delay := transportBackoff(attempt)
@@ -1231,6 +1469,216 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 		return result, err
 	}
 	return provider.RunResult{}, errors.New("unreachable: retry loop exited without result")
+}
+
+func (s *Supervisor) callSingleProviderAttempt(
+	ctx context.Context,
+	sessionID, subtaskID string,
+	prov provider.AgentProvider,
+	prompt string,
+	req RunRequest,
+	opts provider.RunOptions,
+	gate *capability.Gate,
+	hState *hitlState,
+	runBudget *budget.Budget,
+) (provider.RunResult, error) {
+	if s.deps.Usage != nil {
+		if limitErr := s.deps.Usage.BeforeCall(ctx, prov.Name()); limitErr != nil {
+			s.emit(sessionID, subtaskID, trajectory.BudgetExhausted, map[string]any{
+				"scope":    "provider_limit",
+				"provider": prov.Name(),
+				"error":    limitErr.Error(),
+			})
+			return provider.RunResult{}, limitErr
+		}
+	}
+	events := make(chan provider.Event, 64)
+	drainDone := make(chan struct{})
+	go func() {
+		for ev := range events {
+			s.publishProviderEvent(ctx, sessionID, subtaskID, ev, gate, hState)
+		}
+		close(drainDone)
+	}()
+
+	var beforeSnap workdirSnapshot
+	if !req.isolated && req.Workdir != "" && req.ToolGate == nil || (!req.isolated && req.Workdir != "" && isExternalCLIProvider(prov.Name())) {
+		beforeSnap = captureWorkdirSnapshot(req.Workdir)
+	}
+
+	var (
+		result provider.RunResult
+		err    error
+	)
+	if req.resumeProviderSessionID != "" {
+		resumable, ok := prov.(provider.Resumable)
+		if !ok {
+			close(events)
+			<-drainDone
+			return provider.RunResult{}, fmt.Errorf("provider %q does not support resume", prov.Name())
+		}
+		result, err = resumable.ResumeHeadless(ctx, req.resumeProviderSessionID, prompt, opts, events)
+	} else {
+		result, err = prov.RunHeadless(ctx, prompt, opts, events)
+	}
+	close(events)
+	<-drainDone
+	if beforeSnap != nil {
+		s.recordWorkdirDiffCheckpoints(sessionID, subtaskID, prov.Name(), req.Workdir, beforeSnap)
+	}
+	if s.deps.Usage != nil && (result.TokensIn > 0 || result.TokensOut > 0 || result.ApproxUSDCents > 0 || result.ExactUSD > 0) {
+		s.deps.Usage.AfterCall(ctx, UsageRecord{
+			Ts: time.Now(), Provider: prov.Name(), Role: opts.Role,
+			SessionID: sessionID, SubtaskID: subtaskID,
+			TokensIn: result.TokensIn, TokensOut: result.TokensOut,
+			USDCents: result.ApproxUSDCents, USD: result.ExactUSD, Err: err,
+		})
+	}
+
+	// Charge usage to the budget regardless of err — the provider may
+	// have racked up tokens even on a partial failure. AddOutcome
+	// returns the trip signals; we surface them as trajectory events
+	// and (on cap-exceeded) replace the call's error with the budget
+	// sentinel so the supervisor short-circuits the run.
+	if runBudget != nil {
+		warn, capErr := runBudget.AddOutcome(budget.Usage{
+			TokensIn:       result.TokensIn,
+			TokensOut:      result.TokensOut,
+			ApproxUSDCents: result.ApproxUSDCents,
+		})
+		if warn != nil {
+			s.emitBudgetWarning(sessionID, subtaskID, runBudget, warn)
+		}
+		if capErr != nil {
+			s.emitBudgetExhausted(sessionID, subtaskID, runBudget, capErr)
+			return result, capErr
+		}
+	}
+
+	// HITL token-threshold check: one-shot per run. When cumulative
+	// usage crosses the configured fraction of the budget we pause
+	// and ask the human whether to keep spending. Denial cancels
+	// the run with ErrHITLDenied; approval proceeds normally.
+	if hState.budgetThresholdEnabled() && runBudget != nil && !hState.budgetFired.Load() {
+		used := runBudget.TotalTokens()
+		trip := hState.maxTokens * int64(hState.tokenThreshold) / 100
+		if trip > 0 && used >= trip {
+			if hState.budgetFired.CompareAndSwap(false, true) {
+				if denyErr := s.askHITL(ctx, sessionID, subtaskID, hState, hitl.Request{
+					SessionID:  sessionID,
+					SubtaskID:  subtaskID,
+					Action:     "budget_threshold",
+					Severity:   hState.severity,
+					PromptText: fmt.Sprintf("Token budget %d%% consumed (used=%d, cap=%d). Continue?", hState.tokenThreshold, used, hState.maxTokens),
+					Detail: map[string]any{
+						"used_tokens":    used,
+						"max_tokens":     hState.maxTokens,
+						"percent_of_cap": hState.tokenThreshold,
+					},
+				}); denyErr != nil {
+					return result, denyErr
+				}
+			}
+		}
+	}
+
+	if susp := suspendedFromErrOrContext(err, ctx); susp != nil {
+		return result, susp
+	}
+	if cause := context.Cause(ctx); cause != nil && errors.Is(cause, ErrHITLDenied) {
+		return result, cause
+	}
+	return result, err
+}
+
+// terminateRunSuspended persists a durable DAGSuspendedState checkpoint into
+// suspended_runs, closes the session row as "awaiting_signature", and returns
+// *ErrRunSuspended so the process exits cleanly without holding a polling loop.
+func (s *Supervisor) terminateRunSuspended(sessionID string, req RunRequest, susp *ErrRunSuspended, hState *hitlState) (RunResult, error) {
+	trigKey, subID, specID := hState.suspendedMeta()
+	now := time.Now().UTC()
+	state := DAGSuspendedState{
+		SessionID:          sessionID,
+		ActionID:           susp.ActionID,
+		TriggerKey:         trigKey,
+		SubtaskID:          subID,
+		SubtaskSpecID:      specID,
+		Goal:               req.Goal,
+		WorkerName:         req.WorkerName,
+		PlannerName:        req.PlannerName,
+		SynthName:          req.SynthName,
+		Strategy:           req.Strategy,
+		ModeName:           req.ModeName,
+		Workdir:            req.Workdir,
+		WorkflowPath:       req.WorkflowPath,
+		SkipSynthesis:      req.SkipSynthesis,
+		CompactOutputsOver: req.CompactOutputsOver,
+		FailFast:           req.FailFast,
+		MaxParallel:        req.MaxParallel,
+		MaxSubtasks:        req.MaxSubtasks,
+		PreApproveTools:    append([]string(nil), req.PreApproveTools...),
+		AllowedTools:       append([]string(nil), req.AllowedTools...),
+		DeniedTools:        append([]string(nil), req.DeniedTools...),
+		HITLTriggers:       append([]string(nil), req.HITLTriggers...),
+		HITLTokenThreshold: req.HITLTokenThreshold,
+		HITLSeverity:       req.HITLSeverity,
+		HITLStateDir:       resolveHITLStateDir(req.HITLStateDir, req.HITL),
+		MaxTokens:          req.MaxTokens,
+		PerCallMaxTokens:   req.PerCallMaxTokens,
+		MaxUSDCents:        req.MaxUSDCents,
+		ApprovedTriggers:   append([]string(nil), req.ApprovedTriggers...),
+	}
+	stateBytes, _ := json.Marshal(state)
+	var deadlinePtr *time.Time
+	if !susp.Deadline.IsZero() {
+		dl := susp.Deadline.UTC()
+		deadlinePtr = &dl
+	}
+	if s.deps.Store != nil {
+		s.dbErr(sessionID, "", "save_suspended_run", s.deps.Store.SaveSuspendedRun(store.SuspendedRun{
+			SessionID:  sessionID,
+			Kind:       "dag",
+			ActionID:   susp.ActionID,
+			StateJSON:  string(stateBytes),
+			DeadlineAt: deadlinePtr,
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		}))
+		s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "awaiting_signature", ""))
+	}
+	subs, listErr := s.deps.Store.SubtaskListBySession(sessionID, 0, 0)
+	s.dbErr(sessionID, "", "subtask_list", listErr)
+	return RunResult{SessionID: sessionID, Status: "awaiting_signature", Subtasks: subs}, susp
+}
+
+func (s *Supervisor) lookupNodeCache(cacheKey string) (string, string, bool) {
+	if s.deps.Store == nil || s.deps.Blobs == nil || strings.TrimSpace(cacheKey) == "" {
+		return "", "", false
+	}
+	entry, hit, err := s.deps.Store.GetNodeCache(cacheKey, time.Now().UTC())
+	if err != nil || !hit {
+		return "", "", false
+	}
+	text, berr := readPromptBlob(s.deps.Blobs, entry.OutputBlobID)
+	if berr != nil {
+		return "", "", false
+	}
+	return text, entry.OutputBlobID, true
+}
+
+func (s *Supervisor) storeNodeCache(cacheKey, blobRef, providerName, model string, ttl time.Duration) {
+	if s.deps.Store == nil || strings.TrimSpace(cacheKey) == "" || strings.TrimSpace(blobRef) == "" || ttl <= 0 {
+		return
+	}
+	now := time.Now().UTC()
+	_ = s.deps.Store.PutNodeCache(store.NodeCacheEntry{
+		CacheKey:     cacheKey,
+		OutputBlobID: blobRef,
+		Provider:     providerName,
+		Model:        model,
+		ExpiresAt:    now.Add(ttl),
+		CreatedAt:    now,
+	})
 }
 
 // terminateHITLDenied finalizes a run that was cancelled by a human
@@ -1389,6 +1837,100 @@ func (s *Supervisor) askHITL(ctx context.Context, sessionID, subtaskID string, h
 	if !hState.enabled() {
 		return nil
 	}
+	pattern := ""
+	if dm, ok := r.Detail.(map[string]any); ok {
+		if pat, ok := dm["pattern"].(string); ok {
+			pattern = pat
+		}
+	}
+	specID := subtaskSpecIDFromContext(ctx)
+	trigKey := hitlTriggerKey(specID, r.Action, pattern)
+	if hState.isApproved(trigKey) {
+		s.emit(sessionID, subtaskID, trajectory.HITLApproved, map[string]any{
+			"approver":  "async",
+			"action":    r.Action,
+			"recovered": true,
+		})
+		return nil
+	}
+
+	if hState.shouldSuspend() {
+		hState.mu.Lock()
+		if hState.suspended != nil {
+			existing := hState.suspended
+			hState.mu.Unlock()
+			return existing
+		}
+		actionID := uuid.NewString()
+		now := time.Now().UTC()
+		var (
+			deadlineTime time.Time
+			deadlineStr  string
+		)
+		if hState.deadline > 0 {
+			deadlineTime = now.Add(hState.deadline)
+			deadlineStr = deadlineTime.Format(time.RFC3339)
+		}
+		var detailRaw json.RawMessage
+		if r.Detail != nil {
+			if raw, merr := json.Marshal(r.Detail); merr == nil {
+				detailRaw = raw
+			}
+		}
+		pending := hitl.Pending{
+			ActionID:    actionID,
+			SessionID:   sessionID,
+			SubtaskID:   subtaskID,
+			Action:      r.Action,
+			Severity:    r.Severity,
+			Prompt:      r.PromptText,
+			Detail:      detailRaw,
+			RequestedAt: now.Format(time.RFC3339),
+			Deadline:    deadlineStr,
+			Options:     r.Options,
+		}
+		if werr := hitl.WritePending(hitl.SessionDir(hState.stateDir, sessionID), pending); werr != nil {
+			hState.mu.Unlock()
+			if cancelFn := runCancelFromContext(ctx); cancelFn != nil {
+				cancelFn(werr)
+			}
+			return werr
+		}
+		kind := hState.kind
+		if kind == "" {
+			kind = "dag"
+		}
+		suspErr := &ErrRunSuspended{
+			SessionID: sessionID,
+			ActionID:  actionID,
+			Kind:      kind,
+			Deadline:  deadlineTime,
+			Reason:    r.PromptText,
+		}
+		hState.suspended = suspErr
+		hState.suspendedTrigger = trigKey
+		hState.suspendedSubtaskID = subtaskID
+		hState.suspendedSpecID = specID
+		hState.mu.Unlock()
+
+		evPayload := map[string]any{
+			"action_id": actionID,
+			"action":    r.Action,
+			"severity":  r.Severity,
+			"prompt":    r.PromptText,
+			"detail":    r.Detail,
+			"suspended": true,
+		}
+		if deadlineStr != "" {
+			evPayload["deadline"] = deadlineStr
+		}
+		s.emit(sessionID, subtaskID, trajectory.HITLRequested, evPayload)
+		if cancelFn := runCancelFromContext(ctx); cancelFn != nil {
+			cancelFn(suspErr)
+		}
+		return suspErr
+	}
+
 	s.emit(sessionID, subtaskID, trajectory.HITLRequested, map[string]any{
 		"action":   r.Action,
 		"severity": r.Severity,
@@ -1694,6 +2236,9 @@ func (s *Supervisor) runRace(ctx context.Context, sessionID string, plan Plan, r
 	}
 	wg.Wait()
 
+	if susp := suspendedFromErrOrContext(nil, ctx); susp != nil {
+		return outcomes, anyFailed, false, susp
+	}
 	if winner != nil {
 		return []SubtaskOutcome{*winner}, false, false, nil
 	}
@@ -1776,6 +2321,9 @@ func (s *Supervisor) runFanout(ctx context.Context, sessionID string, plan Plan,
 	}
 	wg.Wait()
 
+	if susp := suspendedFromErrOrContext(nil, ctx); susp != nil {
+		return outcomes, anyFailed, false, susp
+	}
 	abortedByFailFast := anyFailed && req.FailFast && subCtx.Err() != nil
 	return outcomes, anyFailed, abortedByFailFast, nil
 }

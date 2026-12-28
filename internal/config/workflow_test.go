@@ -643,3 +643,42 @@ func TestValidate_IsolationRejectsUnknownValues(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadWorkflow_FallbackAndRedactPII(t *testing.T) {
+	path := writeTempWorkflow(t, `
+version: 2
+goal: resilient run
+defaults:
+  worker: claude
+fallback:
+  chains:
+    claude: [claude, openrouter, nebius]
+  cooldown_seconds: 30
+redact_pii: true
+`)
+	wf, err := LoadWorkflow(path)
+	if err != nil {
+		t.Fatalf("LoadWorkflow: %v", err)
+	}
+	if !wf.RedactPII {
+		t.Error("expected redact_pii=true")
+	}
+	if wf.Fallback.CooldownSeconds != 30 {
+		t.Errorf("cooldown_seconds = %d, want 30", wf.Fallback.CooldownSeconds)
+	}
+	if !equalSlices(wf.Fallback.Chains["claude"], []string{"claude", "openrouter", "nebius"}) {
+		t.Errorf("chains = %v", wf.Fallback.Chains)
+	}
+
+	badPath := writeTempWorkflow(t, `
+version: 2
+goal: bad cooldown
+defaults:
+  worker: claude
+fallback:
+  cooldown_seconds: -5
+`)
+	if _, err := LoadWorkflow(badPath); err == nil || !strings.Contains(err.Error(), "cooldown_seconds") {
+		t.Errorf("expected cooldown_seconds validation error, got %v", err)
+	}
+}

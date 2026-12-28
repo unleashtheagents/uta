@@ -21,10 +21,14 @@ import (
 type Nebius = OpenAICompatible
 
 // ModelPrice is the list price of one model in U.S. dollars per one million
-// tokens.
+// tokens. CacheReadUSDPerMtok and CacheWriteUSDPerMtok are optional; when zero,
+// cache reads default to 10% of InputUSDPerMtok (90% discount) and cache writes
+// default to 125% of InputUSDPerMtok (1.25x).
 type ModelPrice struct {
-	InputUSDPerMtok  float64
-	OutputUSDPerMtok float64
+	InputUSDPerMtok      float64
+	OutputUSDPerMtok     float64
+	CacheReadUSDPerMtok  float64
+	CacheWriteUSDPerMtok float64
 }
 
 // AnyModel is the key in OpenAIConfig.Prices that prices every model without
@@ -54,6 +58,8 @@ const (
 	OptTextToolCalls        = "TEXT_TOOL_CALLS"        // "0": never read tool calls out of an answer's text
 	OptPlannerTools         = "PLANNER_TOOLS"          // "1": grant RolePlanner read-only scout tools
 	OptBlackboard           = "BLACKBOARD"             // "0": disables whiteboard_write, whiteboard_read and memory_recall tools
+	OptZDR                  = "ZDR"                    // "1": request OpenRouter Zero Data Retention (provider.zdr: true)
+	OptPromptCache          = "PROMPT_CACHE"           // "1": attach Anthropic ephemeral cache_control on system prompts
 )
 
 // OpenAIConfig describes one OpenAI-compatible chat-completions endpoint
@@ -97,6 +103,13 @@ type OpenAIConfig struct {
 	// CompletionTokensParam sends the output cap as max_completion_tokens
 	// instead of max_tokens, which some model families require.
 	CompletionTokensParam bool
+	// ZDR enables OpenRouter Zero Data Retention routing ("provider": {"zdr": true})
+	// on OpenRouter chat completion payloads. Can also be enabled via UTA_ZDR=1.
+	ZDR bool
+	// PromptCache enables opt-in Anthropic ephemeral prompt caching
+	// (cache_control: {"type": "ephemeral"}) on system prompts for
+	// Anthropic-compatible requests. Can also be enabled via UTA_PROMPT_CACHE=1.
+	PromptCache bool
 	// Notes is shown by `uta providers`.
 	Notes string
 }
@@ -128,6 +141,10 @@ type chatProfile struct {
 
 	// price returns list prices in U.S. cents per one million tokens.
 	price func(model string) (inCents, outCents float64, ok bool)
+	// cachePrice optionally returns explicit cache-read and cache-write list
+	// prices in U.S. cents per one million tokens. Zero entries fall back to
+	// DefaultCacheReadMultiplier (0.10x) and DefaultCacheWriteMultiplier (1.25x).
+	cachePrice func(model string) (readCents, writeCents float64, ok bool)
 
 	// defaults are the profile's values for the Opt* settings; plainEnv
 	// lists settings that are also read from <prefix>_<KEY>.
@@ -144,6 +161,8 @@ type chatProfile struct {
 	sentinelMaxTokens int
 
 	completionTokensParam bool
+	zdr                   bool
+	promptCache           bool
 	notes                 string
 }
 
@@ -219,6 +238,8 @@ func NewOpenAICompatible(cfg OpenAIConfig) (*OpenAICompatible, error) {
 		sentinelRule:          "sentinel",
 		sentinelMaxTokens:     64,
 		completionTokensParam: cfg.CompletionTokensParam,
+		zdr:                   cfg.ZDR,
+		promptCache:           cfg.PromptCache,
 		notes:                 strings.TrimSpace(cfg.Notes),
 	}
 	if p.label == "" {
@@ -285,11 +306,17 @@ func NewOpenAICompatible(cfg OpenAIConfig) (*OpenAICompatible, error) {
 		return effort
 	}
 	p.sentinelOn = isOn(p.defaults[OptSentinel])
+	if isOn(p.defaults[OptZDR]) {
+		p.zdr = true
+	}
+	if isOn(p.defaults[OptPromptCache]) {
+		p.promptCache = true
+	}
 
 	if len(cfg.Prices) > 0 {
 		prices := make(map[string]ModelPrice, len(cfg.Prices))
 		for model, price := range cfg.Prices {
-			if price.InputUSDPerMtok < 0 || price.OutputUSDPerMtok < 0 {
+			if price.InputUSDPerMtok < 0 || price.OutputUSDPerMtok < 0 || price.CacheReadUSDPerMtok < 0 || price.CacheWriteUSDPerMtok < 0 {
 				return nil, fmt.Errorf("price for %q is negative", model)
 			}
 			prices[strings.ToLower(strings.TrimSpace(model))] = price
@@ -300,6 +327,13 @@ func NewOpenAICompatible(cfg OpenAIConfig) (*OpenAICompatible, error) {
 				price, ok = prices[AnyModel]
 			}
 			return price.InputUSDPerMtok * 100, price.OutputUSDPerMtok * 100, ok
+		}
+		p.cachePrice = func(model string) (float64, float64, bool) {
+			price, ok := prices[strings.ToLower(strings.TrimSpace(model))]
+			if !ok {
+				price, ok = prices[AnyModel]
+			}
+			return price.CacheReadUSDPerMtok * 100, price.CacheWriteUSDPerMtok * 100, ok
 		}
 	}
 	return &OpenAICompatible{profile: p}, nil
@@ -445,6 +479,88 @@ func (p *chatProfile) toolRounds(env []string) int {
 		return int(n)
 	}
 	return maxNebiusToolRounds
+}
+
+func isOpenRouterEndpoint(name, baseURL string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), "openrouter") ||
+		strings.Contains(strings.ToLower(strings.TrimSpace(baseURL)), "openrouter.ai")
+}
+
+func isAnthropicCompatibleRequest(name, baseURL, model string) bool {
+	lowName := strings.ToLower(strings.TrimSpace(name))
+	lowURL := strings.ToLower(strings.TrimSpace(baseURL))
+	lowModel := strings.ToLower(strings.TrimSpace(model))
+	return lowName == "anthropic" ||
+		strings.Contains(lowURL, "anthropic.com") ||
+		strings.Contains(lowModel, "claude") ||
+		strings.HasPrefix(lowModel, "anthropic/")
+}
+
+// zdrEnabled reports whether OpenRouter Zero Data Retention routing
+// ("provider": {"zdr": true}) should be attached to requests to baseURL.
+func (p *chatProfile) zdrEnabled(env []string, baseURL string) bool {
+	if !isOpenRouterEndpoint(p.name, baseURL) {
+		return false
+	}
+	if v := resolveEnvKey(env, "UTA_"+p.envPrefix+"_"+OptZDR); v != "" {
+		return isOn(v)
+	}
+	if v := resolveEnvKey(env, "UTA_ZDR"); v != "" {
+		return isOn(v)
+	}
+	if v := strings.TrimSpace(p.defaults[OptZDR]); v != "" {
+		return isOn(v)
+	}
+	return p.zdr
+}
+
+// promptCacheEnabled reports whether Anthropic ephemeral prompt caching
+// (cache_control: {"type": "ephemeral"}) should be attached to system prompts
+// on Anthropic-compatible requests.
+func (p *chatProfile) promptCacheEnabled(env []string, baseURL, model string) bool {
+	if !isAnthropicCompatibleRequest(p.name, baseURL, model) {
+		return false
+	}
+	if v := resolveEnvKey(env, "UTA_"+p.envPrefix+"_"+OptPromptCache); v != "" {
+		return isOn(v)
+	}
+	if v := resolveEnvKey(env, "UTA_PROMPT_CACHE"); v != "" {
+		return isOn(v)
+	}
+	if v := strings.TrimSpace(p.defaults[OptPromptCache]); v != "" {
+		return isOn(v)
+	}
+	return p.promptCache
+}
+
+// applyRequestOptions attaches OpenRouter ZDR and opt-in Anthropic prompt
+// caching markers to chatReq without mutating the caller's message slice.
+func (p *chatProfile) applyRequestOptions(chatReq *nebiusChatRequest, env []string, baseURL, model string) {
+	if chatReq == nil {
+		return
+	}
+	if p.zdrEnabled(env, baseURL) {
+		chatReq.Provider = &openRouterProviderPrefs{ZDR: true}
+	}
+	if p.promptCacheEnabled(env, baseURL, model) && len(chatReq.Messages) > 0 {
+		hasSystem := false
+		for _, m := range chatReq.Messages {
+			if m.Role == "system" && strings.TrimSpace(m.Content) != "" {
+				hasSystem = true
+				break
+			}
+		}
+		if hasSystem {
+			cloned := make([]nebiusChatMessage, len(chatReq.Messages))
+			copy(cloned, chatReq.Messages)
+			for i := range cloned {
+				if cloned[i].Role == "system" && strings.TrimSpace(cloned[i].Content) != "" {
+					cloned[i].cacheControl = &anthropicCacheControl{Type: "ephemeral"}
+				}
+			}
+			chatReq.Messages = cloned
+		}
+	}
 }
 
 // promptModelOverride inspects a prompt for an inline `[model:<spec>]` or

@@ -229,14 +229,17 @@ func (c *Claude) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	stdinErr := <-stdinErrCh
 
 	result := provider.RunResult{
-		Sandbox:        confined.Label(),
-		SessionID:      sessionID,
-		FinalText:      finalText,
-		RawOutput:      rawBuf.Bytes(),
-		ExitCode:       exit,
-		TokensIn:       usage.tokensIn,
-		TokensOut:      usage.tokensOut,
-		ApproxUSDCents: usage.usdCents,
+		Sandbox:          confined.Label(),
+		SessionID:        sessionID,
+		FinalText:        finalText,
+		RawOutput:        rawBuf.Bytes(),
+		ExitCode:         exit,
+		TokensIn:         usage.tokensIn,
+		TokensOut:        usage.tokensOut,
+		CacheReadTokens:  usage.cacheReadTokens,
+		CacheWriteTokens: usage.cacheWriteTokens,
+		ApproxUSDCents:   usage.usdCents,
+		ExactUSD:         usage.exactUSD,
 	}
 
 	if waitErr != nil {
@@ -289,10 +292,13 @@ func (c *Claude) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 // envelope's totals (claude emits them at end-of-stream) and fall back to
 // per-message usage blocks when the result envelope is missing.
 type claudeUsage struct {
-	tokensIn       int64
-	tokensOut      int64
-	usdCents       int64
-	gotResultTotal bool // result envelope has authoritative totals
+	tokensIn         int64
+	tokensOut        int64
+	cacheReadTokens  int64
+	cacheWriteTokens int64
+	usdCents         int64
+	exactUSD         float64
+	gotResultTotal   bool // result envelope has authoritative totals
 }
 
 // merge folds an incremental usage observation into the running total.
@@ -304,7 +310,10 @@ func (u *claudeUsage) merge(o claudeUsage) {
 	if o.gotResultTotal {
 		u.tokensIn = o.tokensIn
 		u.tokensOut = o.tokensOut
+		u.cacheReadTokens = o.cacheReadTokens
+		u.cacheWriteTokens = o.cacheWriteTokens
 		u.usdCents = o.usdCents
+		u.exactUSD = o.exactUSD
 		u.gotResultTotal = true
 		return
 	}
@@ -313,6 +322,8 @@ func (u *claudeUsage) merge(o claudeUsage) {
 	}
 	u.tokensIn += o.tokensIn
 	u.tokensOut += o.tokensOut
+	u.cacheReadTokens += o.cacheReadTokens
+	u.cacheWriteTokens += o.cacheWriteTokens
 }
 
 // parseClaudeLine decodes one stream-json line and emits the corresponding
@@ -358,8 +369,11 @@ func parseClaudeLine(line []byte, events chan<- provider.Event) (string, string,
 		if env.Usage != nil {
 			u.tokensIn = env.Usage.totalInputTokens()
 			u.tokensOut = int64(env.Usage.OutputTokens)
+			u.cacheReadTokens = int64(env.Usage.CacheReadInputTokens)
+			u.cacheWriteTokens = int64(env.Usage.CacheCreationInputTokens)
 		}
-		if env.TotalCostUSD != nil {
+		if env.TotalCostUSD != nil && *env.TotalCostUSD > 0 {
+			u.exactUSD = *env.TotalCostUSD
 			// 1¢ rounding: cap at 100,000,000 to stay int64-safe.
 			cents := *env.TotalCostUSD * 100
 			if cents > 0 {
@@ -410,8 +424,10 @@ func usageFromMessage(msg json.RawMessage) claudeUsage {
 		return claudeUsage{}
 	}
 	return claudeUsage{
-		tokensIn:  m.Usage.totalInputTokens(),
-		tokensOut: int64(m.Usage.OutputTokens),
+		tokensIn:         m.Usage.totalInputTokens(),
+		tokensOut:        int64(m.Usage.OutputTokens),
+		cacheReadTokens:  int64(m.Usage.CacheReadInputTokens),
+		cacheWriteTokens: int64(m.Usage.CacheCreationInputTokens),
 	}
 }
 

@@ -177,3 +177,237 @@ func TestString_DBURIPreservesContextAndIdempotent(t *testing.T) {
 		t.Fatalf("env groq = %q counts=%v", outGroq, resGroq.Counts)
 	}
 }
+
+func TestString_DoesNotRedactPIIByDefault(t *testing.T) {
+	in := "user alice@example.com ssn 123-45-6789 phone +14155552671 card " + fx("4532", "-", "0151", "-", "1283", "-", "0366")
+	out, res := String(in)
+	if out != in || res.Total() != 0 {
+		t.Fatalf("String() must remain secrets-only; got out=%q counts=%v", out, res.Counts)
+	}
+}
+
+func TestScanPII_SSN(t *testing.T) {
+	valid := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain", "ssn: 123-45-6789", "123-45-6789"},
+		{"min_area", "id=001-01-0001.", "001-01-0001"},
+		{"max_valid_area", "(899-99-9999)", "899-99-9999"},
+		{"quoted", `"665-12-3456"`, "665-12-3456"},
+		{"after_666", "667-12-3456", "667-12-3456"},
+	}
+	for _, tc := range valid {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			matches := ScanPII(tc.in)
+			if len(matches) != 1 || matches[0].Type != PIISSN || matches[0].Value != tc.want {
+				t.Fatalf("ScanPII(%q) = %+v, want single SSN %q", tc.in, matches, tc.want)
+			}
+			redacted := RedactPII(tc.in)
+			if strings.Contains(redacted, tc.want) || !strings.Contains(redacted, "[REDACTED:pii-ssn]") {
+				t.Fatalf("RedactPII(%q) = %q", tc.in, redacted)
+			}
+		})
+	}
+
+	invalid := []string{
+		"000-45-6789",     // invalid prefix 000
+		"666-45-6789",     // invalid prefix 666
+		"900-45-6789",     // invalid prefix 900-999
+		"987-65-4321",     // invalid prefix 900-999
+		"999-99-9999",     // invalid prefix 900-999
+		"123-00-6789",     // invalid group 00
+		"123-45-0000",     // invalid serial 0000
+		"1234-56-7890",    // wrong shape
+		"123-45-67890",    // trailing digit
+		"0123-45-6789",    // leading digit
+		"abc123-45-6789",  // glued to identifier
+		"123-45-6789-0",   // hyphenated continuation
+		"1.123-45-6789",   // dotted numeric prefix
+	}
+	for _, in := range invalid {
+		if m := ScanPII(in); len(m) != 0 {
+			t.Errorf("ScanPII(%q) = %+v, want no match", in, m)
+		}
+	}
+}
+
+func TestScanPII_CreditCardLuhn(t *testing.T) {
+	valid := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"visa_hyphen", "pay " + fx("4532", "-", "0151", "-", "1283", "-", "0366") + " ok", fx("4532", "-", "0151", "-", "1283", "-", "0366")},
+		{"visa_space", "Order 42 " + fx("4242", " ", "4242", " ", "4242", " ", "4242") + " paid", fx("4242", " ", "4242", " ", "4242", " ", "4242")},
+		{"visa_compact", "cc=" + fx("4111", "1111", "1111", "1111"), fx("4111", "1111", "1111", "1111")},
+		{"amex_15", "amex " + fx("3782", " ", "822463", " ", "10005"), fx("3782", " ", "822463", " ", "10005")},
+		{"mastercard_16", "mc " + fx("5500", "-", "0000", "-", "0000", "-", "0004"), fx("5500", "-", "0000", "-", "0000", "-", "0004")},
+		{"mastercard_2series", "mc2 " + fx("2223", " ", "0031", " ", "2200", " ", "3107"), fx("2223", " ", "0031", " ", "2200", " ", "3107")},
+		{"discover_16", "disc " + fx("6011", "-", "1111", "-", "1111", "-", "1117"), fx("6011", "-", "1111", "-", "1111", "-", "1117")},
+		{"visa_13", "v13 " + fx("4111", "1111", "1111", "9"), fx("4111", "1111", "1111", "9")},
+		{"card_19", "v19 " + fx("4111", "-", "1111", "-", "1111", "-", "1111", "-", "110"), fx("4111", "-", "1111", "-", "1111", "-", "1111", "-", "110")},
+	}
+	for _, tc := range valid {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			matches := ScanPII(tc.in)
+			if len(matches) != 1 || matches[0].Type != PIICreditCard || matches[0].Value != tc.want {
+				t.Fatalf("ScanPII(%q) = %+v, want credit-card %q", tc.in, matches, tc.want)
+			}
+		})
+	}
+
+	invalid := []string{
+		fx("4532", "-", "0151", "-", "1283", "-", "0367"), // fails Luhn
+		fx("4242", " ", "4242", " ", "4242", " ", "4243"), // fails Luhn
+		fx("3782", " ", "822463", " ", "10006"),           // fails Luhn
+		"0000-0000-0000-0000",                             // all zero
+		"1700000000008",                                   // 13-digit Unix ms timestamp (passes Luhn, starts with 1)
+		"1735409113000",                                   // Unix ms timestamp
+		"1700000000000000002",                             // 19-digit Unix ns timestamp
+		"2026-12-28 180513",                               // date + time
+		"2026-12-28-123456",                               // date-prefixed id
+		"41111111111111111111",                            // 20 digits (>19)
+		"4532 0151-1283 0366",                             // mixed separators
+	}
+	for _, in := range invalid {
+		if m := ScanPII(in); len(m) != 0 {
+			t.Errorf("ScanPII(%q) = %+v, want no match", in, m)
+		}
+	}
+}
+
+func TestScanPII_Email(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"contact alice@example.com for help", "alice@example.com"},
+		{"first.last+tag@sub.company.co.uk", "first.last+tag@sub.company.co.uk"},
+		{"mailto:ops@acme.io", "ops@acme.io"},
+		{"email=user1234567890@example.org.", "user1234567890@example.org"},
+	}
+	for _, tc := range valid {
+		matches := ScanPII(tc.in)
+		if len(matches) != 1 || matches[0].Type != PIIEmail || matches[0].Value != tc.want {
+			t.Errorf("ScanPII(%q) = %+v, want email %q", tc.in, matches, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"postgres://alice@db.internal:5432/app",
+		"https://user@example.com/path",
+		"user@localhost",
+		"user@127.0.0.1",
+		"@s4-fallback-gateway",
+		"a..b@example.com",
+	}
+	for _, in := range invalid {
+		if m := ScanPII(in); len(m) != 0 {
+			t.Errorf("ScanPII(%q) = %+v, want no match", in, m)
+		}
+	}
+}
+
+func TestScanPII_PhoneAndVersionStrings(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"call +14155552671 now", "+14155552671"},
+		{"tel:+442079460958", "+442079460958"},
+		{"uk: +44 20 7946 0958", "+44 20 7946 0958"},
+		{"de: +49-30-12345678", "+49-30-12345678"},
+		{"intl: +1 (415) 555-2671", "+1 (415) 555-2671"},
+		{"us paren: (415) 555-2671", "(415) 555-2671"},
+		{"us compact paren: (415)555-2671", "(415)555-2671"},
+		{"us dash: 415-555-2671.", "415-555-2671"},
+		{"us toll-free: 1-800-555-0199", "1-800-555-0199"},
+		{"us dot: 415.555.2671", "415.555.2671"},
+		{"us space: 415 555 2671", "415 555 2671"},
+		{"wrapped (+1 415 555 2671) ok", "+1 415 555 2671"},
+	}
+	for _, tc := range valid {
+		matches := ScanPII(tc.in)
+		if len(matches) != 1 || matches[0].Type != PIIPhone || matches[0].Value != tc.want {
+			t.Errorf("ScanPII(%q) = %+v, want phone %q", tc.in, matches, tc.want)
+		}
+	}
+
+	falsePositives := []string{
+		"version 1.2.3",
+		"v1.2.3",
+		"release 1.2.3.4",
+		"build 1.2.3.4000",
+		"ip 192.168.1.100 and 127.0.0.1 and 10.200.100.123",
+		"date 2026-12-28",
+		"ts 1700000000",
+		"port 8080",
+		"uuid 4f6c1a2b-3d4e-5f60-7182-93a4b5c6d7e8",
+		"blob:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+		"commit 5bac385f1c2d3e4a5b6c7d8e9f0a1b2c3d4e5f6a",
+		"mixed 415-555 2671",
+		"000-000-0000",
+	}
+	for _, in := range falsePositives {
+		if m := ScanPII(in); len(m) != 0 {
+			t.Errorf("false positive on %q: got %+v", in, m)
+		}
+	}
+}
+
+func TestRedactAll_CombinesSecretsAndOptInPII(t *testing.T) {
+	in := strings.Join([]string{
+		"DATABASE_URL=" + fx("postgres://", "alice", ":", "superPass987", "@db.internal:5432/uta"),
+		"key=" + fx("AKIA", "IOSFODNN7EXAMPLE"),
+		"email=alice@example.com",
+		"ssn=123-45-6789",
+		"phone=(415) 555-2671",
+		"card=" + fx("4532", "-", "0151", "-", "1283", "-", "0366"),
+		"version=1.2.3",
+	}, "\n")
+
+	// Opt-out (default): secrets redacted, PII preserved.
+	secOnly, secRes := RedactAll(in, false)
+	if strings.Contains(secOnly, "superPass987") || strings.Contains(secOnly, fx("AKIA", "IOSFODNN7")) {
+		t.Fatalf("secret survived RedactAll(false): %s", secOnly)
+	}
+	if !strings.Contains(secOnly, "alice@example.com") || !strings.Contains(secOnly, "123-45-6789") {
+		t.Fatalf("PII should survive RedactAll(false): %s", secOnly)
+	}
+	if secRes.Counts["db-uri"] != 1 || secRes.Counts["aws-key"] != 1 || secRes.Total() != 2 {
+		t.Fatalf("secOnly counts = %v", secRes.Counts)
+	}
+
+	// Opt-in PII: secrets AND PII redacted, DB URI host preserved, version preserved.
+	both, bothRes := RedactAll(in, true)
+	for _, leak := range []string{"superPass987", fx("AKIA", "IOSFODNN7"), "alice@example.com", "123-45-6789", "(415) 555-2671", "4532-0151"} {
+		if strings.Contains(both, leak) {
+			t.Errorf("leak %q survived RedactAll(true):\n%s", leak, both)
+		}
+	}
+	if !strings.Contains(both, "postgres://alice:[REDACTED:db-uri]@db.internal:5432/uta") {
+		t.Errorf("DB URI context damaged:\n%s", both)
+	}
+	if !strings.Contains(both, "version=1.2.3") {
+		t.Errorf("version string falsely redacted:\n%s", both)
+	}
+	for _, wantRule := range []string{"db-uri", "aws-key", "pii-email", "pii-ssn", "pii-phone", "pii-credit-card"} {
+		if bothRes.Counts[wantRule] != 1 {
+			t.Errorf("expected count 1 for %q, got counts=%v", wantRule, bothRes.Counts)
+		}
+	}
+
+	// Idempotent on second pass.
+	both2, res2 := RedactAll(both, true)
+	if both2 != both || res2.Total() != 0 {
+		t.Fatalf("RedactAll(true) not idempotent: out=%q counts=%v", both2, res2.Counts)
+	}
+
+	// Bytes wrapper matches string version.
+	bOut, bRes := RedactAllBytes([]byte(in), true)
+	if string(bOut) != both || bRes.Total() != bothRes.Total() {
+		t.Fatalf("RedactAllBytes mismatch: total=%d want=%d", bRes.Total(), bothRes.Total())
+	}
+}

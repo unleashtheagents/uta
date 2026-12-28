@@ -473,7 +473,7 @@ func (s *Server) handleHTTPPost(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			callCtx := withSession(r.Context(), st.sess)
-			if msg.Method == "tools/call" && len(msg.ID) > 0 && string(msg.ID) != "null" {
+			if (msg.Method == "tools/call" || msg.Method == "tasks/result") && len(msg.ID) > 0 && string(msg.ID) != "null" {
 				cctx, cancel := context.WithCancel(callCtx)
 				s.registerActive(msg.ID, cancel)
 				resp := s.handleWithSession(cctx, st.sess, msg)
@@ -530,7 +530,7 @@ func (s *Server) handleHTTPPost(w http.ResponseWriter, r *http.Request) {
 
 	callCtx, cancel := context.WithCancel(withSession(r.Context(), st.sess))
 	defer cancel()
-	if msg.Method == "tools/call" {
+	if msg.Method == "tools/call" || msg.Method == "tasks/result" {
 		s.registerActive(msg.ID, cancel)
 		defer s.removeActive(msg.ID)
 	}

@@ -85,8 +85,13 @@ deny_read:
   # what other agents keep to log in
   - "~/.claude"
   - "~/.claude.json"
+  - "~/.config/claude"
   - "~/.codex"
+  - "~/.config/codex"
   - "~/.gemini"
+  - "~/.config/gemini"
+  - "~/.antigravity"
+  - "~/.config/antigravity"
   # browsers
   - "~/Library/Cookies"
   - "~/Library/Application Support/Google/Chrome"
@@ -160,16 +165,47 @@ env:
 # list: a CLI reads them later, outside any sandbox, and they can name
 # programs to run (hooks, MCP servers). `systems` names the systems a
 # section was tried on; on any other the CLI runs as before.
+#
+# `keychain_unless_env` names environment variables that carry explicit API
+# keys or tokens for a provider. On macOS, when none of those variables is
+# set (an interactive OAuth login session), ~/Library/Keychains is granted
+# read/write access so the CLI can read and renew its login. When any listed
+# variable is non-empty (headless CI or API-key sessions), ~/Library/Keychains
+# remains hidden by the base deny_read rule so the user's Keychain is never
+# exposed.
 providers:
   claude:
-    systems: [darwin]
+    systems: [darwin, linux]
     network: full
+    # Interactive macOS OAuth sessions keep/renew credentials in
+    # ~/Library/Keychains; explicit API-key / OAuth-token env vars omit
+    # blanket Keychain RW access.
+    keychain_unless_env:
+      - "ANTHROPIC_API_KEY"
+      - "ANTHROPIC_AUTH_TOKEN"
+      - "CLAUDE_CODE_OAUTH_TOKEN"
     read:
       - "~/.claude"
       - "~/.claude.json"
-      # Where Claude Code keeps its login on macOS when you log in in a
-      # terminal. With a token in the environment it is not needed.
-      - "~/Library/Keychains"
+      - "~/.config/claude"
+      # XDG, Node/npm, Homebrew, and system read-only paths. Deeper deny_read
+      # rules (such as ~/.config/gh, ~/.config/gcloud, ~/.local/share/keyrings,
+      # ~/.npmrc, and other providers' config dirs) remain hidden.
+      - "~/.config"
+      - "~/.cache"
+      - "~/.local"
+      - "~/.nvm"
+      - "~/.npm"
+      - "~/.npm-global"
+      - "~/.volta"
+      - "~/.fnm"
+      - "/opt/homebrew"
+      - "/usr/local"
+      - "/home/linuxbrew"
+      - "/usr"
+      - "/lib"
+      - "/lib64"
+      - "/etc"
     write:
       - "~/.claude/projects" # conversations; --resume reads them
       - "~/.claude/sessions"
@@ -177,6 +213,8 @@ providers:
       - "~/.claude/shell-snapshots"
       - "~/.claude/file-history"
       - "~/.claude/todos"
+      - "~/.claude/plans"
+      - "~/.claude/tasks"
       - "~/.claude/debug"
       - "~/.claude/cache"
       - "~/.claude/state"
@@ -185,11 +223,10 @@ providers:
       - "~/.claude/paste-cache"
       - "~/.claude/history.jsonl"
       - "~/.claude/.credentials.json"
+      - "~/.cache/claude"
+      - "~/.cache/claude-cli-nodejs"
       - "~/.local/state/claude"
       - "~/Library/Caches/claude-cli-nodejs"
-      # A login that was renewed has to be stored, or the next start finds
-      # the old one, which no longer works.
-      - "~/Library/Keychains"
     env:
       keep: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
       set:
@@ -201,13 +238,25 @@ providers:
     seatbelt:
       - '(allow mach-lookup (global-name "com.apple.SecurityServer"))'
 
-  # The Antigravity CLI. Its login is in the macOS Keychain too.
+  # The Antigravity CLI. Its interactive OAuth login lives in the macOS
+  # Keychain on darwin (and under ~/.gemini/antigravity-cli on Linux).
   agy:
-    systems: [darwin]
+    systems: [darwin, linux]
     network: full
     read:
       - "~/.gemini"
       - "~/.antigravity"
+      - "~/.config/antigravity"
+      - "~/.config"
+      - "~/.cache"
+      - "~/.local"
+      - "/opt/homebrew"
+      - "/usr/local"
+      - "/home/linuxbrew"
+      - "/usr"
+      - "/lib"
+      - "/lib64"
+      - "/etc"
       - "~/Library/Keychains"
     write:
       - "~/.gemini/antigravity-cli/conversations"
@@ -228,7 +277,130 @@ providers:
       - "~/.gemini/antigravity-cli/jetski_state.pbtxt"
       - "~/.gemini/antigravity-cli/jetbox_summaries_proto.pb"
       - "~/.gemini/antigravity-cli/last_check.timestamp"
+      - "~/.gemini/antigravity-cli/oauth_creds.json"
+      - "~/.cache/antigravity"
+      - "~/.cache/antigravity-cli"
+      - "~/.local/state/antigravity"
+      - "~/.local/state/antigravity-cli"
       - "~/Library/Keychains"
+    seatbelt:
+      - '(allow mach-lookup (global-name "com.apple.SecurityServer"))'
+
+  # OpenAI Codex CLI (`codex exec`). Settings (~/.codex/config.toml, AGENTS.md,
+  # instructions.md, skills, rules) stay read-only so a sandboxed session
+  # cannot persist hooks, MCP servers, or approval-policy changes.
+  codex:
+    systems: [darwin, linux]
+    network: full
+    # Interactive macOS OAuth logins may use ~/Library/Keychains; when
+    # OPENAI_API_KEY or CODEX_API_KEY is set, Keychain RW access is omitted.
+    keychain_unless_env:
+      - "OPENAI_API_KEY"
+      - "CODEX_API_KEY"
+    read:
+      - "~/.codex"
+      - "~/.config/codex"
+      - "~/.config"
+      - "~/.cache"
+      - "~/.local"
+      # Node, npm, Homebrew, Rust, and system read-only paths.
+      # (~/.cargo/credentials* and ~/.npmrc remain hidden by deny_read.)
+      - "~/.nvm"
+      - "~/.npm"
+      - "~/.npm-global"
+      - "~/.volta"
+      - "~/.fnm"
+      - "~/.cargo/bin"
+      - "~/.cargo/registry"
+      - "~/.rustup"
+      - "/opt/homebrew"
+      - "/usr/local"
+      - "/home/linuxbrew"
+      - "/usr"
+      - "/lib"
+      - "/lib64"
+      - "/etc"
+    write:
+      - "~/.codex/sessions" # conversations; `codex exec resume` reads them
+      - "~/.codex/archived_sessions"
+      - "~/.codex/log"
+      - "~/.codex/tmp"
+      - "~/.codex/cache"
+      - "~/.codex/state"
+      - "~/.codex/sqlite"
+      - "~/.codex/state*.sqlite*"
+      - "~/.codex/shell_snapshots"
+      - "~/.codex/history.jsonl"
+      - "~/.codex/auth.json" # OAuth token refresh on Linux / file-backed logins
+      - "~/.codex/version.json"
+      - "~/.codex/models_cache.json"
+      - "~/.cache/codex"
+      - "~/.local/state/codex"
+      - "~/Library/Caches/codex"
+    env:
+      keep: ["OPENAI_API_KEY", "CODEX_API_KEY"]
+      set:
+        TMP: "{tmp}"
+        TEMP: "{tmp}"
+        NO_UPDATE_NOTIFIER: "1"
+    seatbelt:
+      - '(allow mach-lookup (global-name "com.apple.SecurityServer"))'
+
+  # Google Gemini CLI (`gemini`). Settings (~/.gemini/settings.json,
+  # ~/.config/gemini/settings.json, GEMINI.md, extensions, skills, policies)
+  # stay read-only so a sandboxed session cannot persist hooks or MCP servers.
+  gemini:
+    systems: [darwin, linux]
+    network: full
+    # Interactive macOS Google OAuth logins may use ~/Library/Keychains; when
+    # GEMINI_API_KEY or GOOGLE_API_KEY is set, Keychain RW access is omitted.
+    keychain_unless_env:
+      - "GEMINI_API_KEY"
+      - "GOOGLE_API_KEY"
+    read:
+      - "~/.gemini"
+      - "~/.config/gemini"
+      - "~/.config"
+      - "~/.cache"
+      - "~/.local"
+      # Node, npm, Homebrew, and system read-only paths (~/.npmrc stays hidden).
+      - "~/.nvm"
+      - "~/.npm"
+      - "~/.npm-global"
+      - "~/.volta"
+      - "~/.fnm"
+      - "/opt/homebrew"
+      - "/usr/local"
+      - "/home/linuxbrew"
+      - "/usr"
+      - "/lib"
+      - "/lib64"
+      - "/etc"
+    deny_read:
+      # Keep Antigravity CLI state under ~/.gemini isolated from gemini CLI.
+      - "~/.gemini/antigravity-cli"
+    write:
+      - "~/.gemini/tmp" # sessions and checkpoints; `-r <id>` reads them
+      - "~/.gemini/history"
+      - "~/.gemini/logs"
+      - "~/.gemini/cache"
+      - "~/.gemini/state"
+      - "~/.gemini/telemetry"
+      - "~/.gemini/oauth_creds.json" # OAuth token refresh on Linux / file-backed logins
+      - "~/.gemini/google_accounts.json"
+      - "~/.gemini/installation_id"
+      - "~/.gemini/state.json"
+      - "~/.cache/gemini"
+      - "~/.cache/gemini-cli"
+      - "~/.local/state/gemini"
+      - "~/.local/state/gemini-cli"
+      - "~/Library/Caches/gemini-cli-nodejs"
+    env:
+      keep: ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+      set:
+        TMP: "{tmp}"
+        TEMP: "{tmp}"
+        NO_UPDATE_NOTIFIER: "1"
     seatbelt:
       - '(allow mach-lookup (global-name "com.apple.SecurityServer"))'
 

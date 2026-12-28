@@ -22,34 +22,39 @@ import (
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
+type evalCmdOptions struct {
+	suiteFile    string
+	worker       string
+	format       string
+	baselinePath string
+	maxCostDelta float64
+	trials       int
+}
+
 func newEvalCmd() *cobra.Command {
-	var (
-		suiteFile string
-		worker    string
-		format    string
-	)
+	var opts evalCmdOptions
 	cmd := &cobra.Command{
 		Use:   "eval",
 		Short: "run a golden-goal eval suite and grade the outcomes",
 		Long: `Execute every case in an eval suite (YAML) through the real
 orchestrator and grade each against its assertions: contains /
 not_contains, min_chars, max_usd_cents, max_tokens, an expected
-terminal status, and an arbitrary shell gate (final answer on stdin
-and in $UTA_EVAL_ANSWER).
+terminal status, an LLM-as-Judge rubric (judge:), and an arbitrary
+sandboxed shell gate (final answer on stdin and in $UTA_EVAL_ANSWER).
 
 A suite can pin a worker matrix (workers: [claude, gemini]) — every
 case runs once per worker so provider regressions show up side by
-side. Sessions are recorded normally: every cell's session id appears
-in the report and is replayable via uta trajectory.
+side. Pass --trials k (or runs: k in YAML) to measure pass@k and
+pass^k consistency, and --baseline <report.json> to detect CI
+regressions and cost increases (--max-cost-delta).
 
-Exit codes: 0 all cells passed · 5 at least one failed.
+Exit codes: 0 all cells passed (and no baseline regression) · 5 failure or regression.
 
 Example suite: examples/evals/smoke.yaml. Run it:
 
   uta eval -f examples/evals/smoke.yaml`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			suite, err := eval.LoadSuite(suiteFile)
-			if err != nil {
+			if err := validateEvalCmdOptions(opts); err != nil {
 				return err
 			}
 			app, err := newApp(cmd.Context())
@@ -57,60 +62,134 @@ Example suite: examples/evals/smoke.yaml. Run it:
 				return err
 			}
 			defer app.Close()
-
-			fallback := worker
-			if fallback == "" {
-				dets := app.Registry.DetectAll(cmd.Context())
-				avail := availableProviders(app.Registry.Names(), dets)
-				if len(avail) == 0 {
-					return fmt.Errorf("no provider detected; run `uta setup` or pass --worker")
-				}
-				fallback = defaultWorker(avail)
-			}
-
-			ctx, cancel := signalContext(cmd.Context())
-			defer cancel()
-
-			runner := makeEvalRunner(app)
-			onProgress := func(cell eval.CellResult) {
-				icon := "PASS"
-				if !cell.Passed {
-					icon = "FAIL"
-				}
-				fmt.Fprintf(cmd.ErrOrStderr(), "[eval] %-4s %s · %s · %s\n",
-					icon, cell.Case, cell.Worker, cell.Elapsed.Round(time.Millisecond))
-				for _, ch := range cell.Checks {
-					if !ch.Passed {
-						fmt.Fprintf(cmd.ErrOrStderr(), "       ✗ %s — %s\n", ch.Name, ch.Detail)
-					}
-				}
-			}
-
-			report := eval.RunSuite(ctx, suite, fallback, runner, onProgress)
-
-			switch format {
-			case "json":
-				enc := json.NewEncoder(cmd.OutOrStdout())
-				enc.SetIndent("", "  ")
-				if err := enc.Encode(report); err != nil {
-					return err
-				}
-			case "", "pretty":
-				renderEvalReport(cmd, report)
-			default:
-				return fmt.Errorf("unknown format: %s", format)
-			}
-			if !report.AllPassed() {
-				return exitWith(5)
-			}
-			return nil
+			return runEvalWithApp(cmd, app, opts)
 		},
 	}
-	cmd.Flags().StringVarP(&suiteFile, "file", "f", "evals.yaml", "eval suite YAML")
-	cmd.Flags().StringVar(&worker, "worker", "", "fallback worker when neither suite nor case pins one")
-	cmd.Flags().StringVar(&format, "format", "pretty", "output format: pretty|json")
+	cmd.Flags().StringVarP(&opts.suiteFile, "file", "f", "evals.yaml", "eval suite YAML")
+	cmd.Flags().StringVar(&opts.worker, "worker", "", "fallback worker when neither suite nor case pins one")
+	cmd.Flags().StringVar(&opts.format, "format", "pretty", "output format: pretty|json|markdown")
+	cmd.Flags().StringVar(&opts.baselinePath, "baseline", "", "baseline report.json for CI regression diff")
+	cmd.Flags().Float64Var(&opts.maxCostDelta, "max-cost-delta", 0, "fail if total cost USD increases by more than this percentage vs --baseline (e.g. 15)")
+	cmd.Flags().IntVar(&opts.trials, "trials", 0, "number of trials per (case, worker) cell for pass@k/pass^k (0 = use suite runs or 1)")
 	cmd.AddCommand(newEvalExportCmd())
 	return cmd
+}
+
+func validateEvalCmdOptions(opts evalCmdOptions) error {
+	switch strings.ToLower(strings.TrimSpace(opts.format)) {
+	case "", "pretty", "json", "markdown", "md":
+	default:
+		return fmt.Errorf("unknown format: %s (want pretty, json, or markdown)", opts.format)
+	}
+	if opts.trials < 0 {
+		return fmt.Errorf("--trials must be >= 0 (got %d)", opts.trials)
+	}
+	if opts.maxCostDelta < 0 {
+		return fmt.Errorf("--max-cost-delta must be >= 0 (got %v)", opts.maxCostDelta)
+	}
+	return nil
+}
+
+func runEvalWithApp(cmd *cobra.Command, app *App, opts evalCmdOptions) error {
+	if err := validateEvalCmdOptions(opts); err != nil {
+		return err
+	}
+	suite, err := eval.LoadSuite(opts.suiteFile)
+	if err != nil {
+		return err
+	}
+
+	var baselineReport *eval.Report
+	if strings.TrimSpace(opts.baselinePath) != "" {
+		b, berr := eval.LoadReport(opts.baselinePath)
+		if berr != nil {
+			return berr
+		}
+		baselineReport = &b
+	}
+
+	fallback := opts.worker
+	if fallback == "" {
+		dets := app.Registry.DetectAll(cmd.Context())
+		avail := availableProviders(app.Registry.Names(), dets)
+		if len(avail) == 0 {
+			return fmt.Errorf("no provider detected; run `uta setup` or pass --worker")
+		}
+		fallback = defaultWorker(avail)
+	}
+
+	ctx, cancel := signalContext(cmd.Context())
+	defer cancel()
+
+	runner := makeEvalRunner(app)
+	onProgress := func(cell eval.CellResult) {
+		icon := "PASS"
+		if !cell.Passed {
+			icon = "FAIL"
+		}
+		if cell.Trials > 1 {
+			fmt.Fprintf(cmd.ErrOrStderr(), "[eval] %-4s %s · %s · %d/%d pass@%d=%.2f pass^%d=%.2f · %s\n",
+				icon, cell.Case, cell.Worker, cell.TrialsPassed, cell.Trials,
+				cell.Trials, cell.PassAtK, cell.Trials, cell.PassPowK,
+				cell.Elapsed.Round(time.Millisecond))
+		} else {
+			fmt.Fprintf(cmd.ErrOrStderr(), "[eval] %-4s %s · %s · %s\n",
+				icon, cell.Case, cell.Worker, cell.Elapsed.Round(time.Millisecond))
+		}
+		for _, ch := range cell.Checks {
+			if !ch.Passed {
+				fmt.Fprintf(cmd.ErrOrStderr(), "       ✗ %s — %s\n", ch.Name, ch.Detail)
+			}
+		}
+	}
+
+	report := eval.RunSuiteWithOptions(ctx, suite, fallback, runner, onProgress, eval.RunOptions{
+		Trials:       opts.trials,
+		Providers:    app.Registry,
+		JudgeWorkdir: app.EffectiveWorkdir(""),
+		JudgeEnv:     app.ProjectSubtaskEnv(),
+	})
+
+	var diff *eval.DiffResult
+	if baselineReport != nil {
+		d := eval.DiffReports(*baselineReport, *report, eval.DiffOptions{
+			MaxCostDeltaPct: opts.maxCostDelta,
+		})
+		diff = &d
+	}
+
+	switch strings.ToLower(strings.TrimSpace(opts.format)) {
+	case "json":
+		enc := json.NewEncoder(cmd.OutOrStdout())
+		enc.SetIndent("", "  ")
+		if diff != nil {
+			payload := struct {
+				*eval.Report
+				Diff *eval.DiffResult `json:"diff,omitempty"`
+			}{
+				Report: report,
+				Diff:   diff,
+			}
+			if err := enc.Encode(payload); err != nil {
+				return err
+			}
+		} else if err := enc.Encode(report); err != nil {
+			return err
+		}
+	case "markdown", "md":
+		if _, err := io.WriteString(cmd.OutOrStdout(), eval.FormatMarkdown(*report, diff)); err != nil {
+			return err
+		}
+	case "", "pretty":
+		renderEvalReport(cmd, report, diff)
+	default:
+		return fmt.Errorf("unknown format: %s", opts.format)
+	}
+
+	if !report.AllPassed() || (diff != nil && !diff.Passed) {
+		return exitWith(5)
+	}
+	return nil
 }
 
 func newEvalExportCmd() *cobra.Command {
@@ -306,8 +385,8 @@ func runEvalCell(
 	// subtask meta_json — one query covers every subtask of the
 	// session.
 	if res.SessionID != "" {
-		if in, outTok, cents, qerr := sessionUsage(app, res.SessionID); qerr == nil {
-			out.TokensIn, out.TokensOut, out.USDCents = in, outTok, cents
+		if in, outTok, cents, exactUSD, qerr := sessionUsage(app, res.SessionID); qerr == nil {
+			out.TokensIn, out.TokensOut, out.USDCents, out.ExactUSD = in, outTok, cents, exactUSD
 		}
 	}
 	return out
@@ -328,34 +407,60 @@ func makeEvalRunner(app *App) eval.RunFunc {
 	}
 }
 
-// sessionUsage sums the usage triplet across a session's subtasks.
-func sessionUsage(app *App, sessionID string) (in, out, cents int64, err error) {
+// sessionUsage sums the usage triplet and exact USD across a session's subtasks.
+func sessionUsage(app *App, sessionID string) (in, out, cents int64, exactUSD float64, err error) {
 	row := app.Store.DB.QueryRow(`
 		SELECT
 		  COALESCE(SUM(CAST(json_extract(meta_json, '$.tokens_in')  AS INTEGER)), 0),
 		  COALESCE(SUM(CAST(json_extract(meta_json, '$.tokens_out') AS INTEGER)), 0),
-		  COALESCE(SUM(CAST(json_extract(meta_json, '$.usd_cents')  AS INTEGER)), 0)
+		  COALESCE(SUM(CAST(json_extract(meta_json, '$.usd_cents')  AS INTEGER)), 0),
+		  COALESCE(SUM(CAST(json_extract(meta_json, '$.usd')        AS REAL)), 0)
 		FROM subtasks WHERE session_id = ?`, sessionID)
-	err = row.Scan(&in, &out, &cents)
-	return in, out, cents, err
+	err = row.Scan(&in, &out, &cents, &exactUSD)
+	return in, out, cents, exactUSD, err
 }
 
-func renderEvalReport(cmd *cobra.Command, rep *eval.Report) {
+func renderEvalReport(cmd *cobra.Command, rep *eval.Report, diff *eval.DiffResult) {
 	out := cmd.OutOrStdout()
-	fmt.Fprintf(out, "suite %q: %d passed, %d failed\n\n", rep.Suite, rep.Passed, rep.Failed)
+	fmt.Fprintf(out, "suite %q: %d passed, %d failed", rep.Suite, rep.Passed, rep.Failed)
+	if rep.Trials > 1 {
+		fmt.Fprintf(out, " (trials=%d, pass_rate=%.1f%%, pass@%d=%.1f%%, pass^%d=%.1f%%)",
+			rep.Trials, rep.PassRate*100, rep.Trials, rep.PassAtK*100, rep.Trials, rep.PassPowK*100)
+	}
+	fmt.Fprintf(out, " · p95=%.0fms · cost=$%.4f\n\n", rep.P95LatencyMs, rep.TotalCostUSD)
 	fmt.Fprintf(out, "%-6s  %-28s  %-12s  %-10s  %s\n", "RESULT", "CASE", "WORKER", "ELAPSED", "SESSION")
 	for _, cell := range rep.Cells {
 		result := "pass"
 		if !cell.Passed {
 			result = "FAIL"
 		}
-		fmt.Fprintf(out, "%-6s  %-28s  %-12s  %-10s  %s\n",
+		fmt.Fprintf(out, "%-6s  %-28s  %-12s  %-10s  %s",
 			result, truncateLine(cell.Case, 28), cell.Worker,
 			cell.Elapsed.Round(time.Millisecond), shortID(cell.SessionID))
+		if cell.Trials > 1 {
+			fmt.Fprintf(out, "  (%d/%d pass@%d=%.2f pass^%d=%.2f)",
+				cell.TrialsPassed, cell.Trials, cell.Trials, cell.PassAtK, cell.Trials, cell.PassPowK)
+		}
+		if cell.JudgeScore != nil {
+			fmt.Fprintf(out, "  score=%.2f", *cell.JudgeScore)
+		}
+		fmt.Fprintln(out)
 		for _, ch := range cell.Checks {
 			if !ch.Passed {
 				fmt.Fprintf(out, "        ✗ %s — %s\n", ch.Name, ch.Detail)
 			}
+		}
+	}
+	if diff != nil {
+		verdict := "PASS"
+		if !diff.Passed {
+			verdict = "REGRESSION"
+		}
+		fmt.Fprintf(out, "\nbaseline diff (%s): %d regressed, %d improved · cost %+.1f%% ($%.4f -> $%.4f) · p95 latency %+.1f%%\n",
+			verdict, diff.Regressions, diff.Improvements,
+			diff.CostDeltaPct, diff.BaselineCostUSD, diff.CurrentCostUSD, diff.LatencyDeltaPct)
+		for _, reason := range diff.Reasons {
+			fmt.Fprintf(out, "  ✗ %s\n", reason)
 		}
 	}
 }

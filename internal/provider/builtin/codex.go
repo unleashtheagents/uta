@@ -186,12 +186,13 @@ func (c *Codex) runHeadless(ctx context.Context, prompt, resumeID string, opts p
 	}()
 
 	var (
-		rawBuf    bytes.Buffer
-		rawMu     sync.Mutex
-		sessionID string
-		finalText strings.Builder
-		tokensIn  int64
-		tokensOut int64
+		rawBuf          bytes.Buffer
+		rawMu           sync.Mutex
+		sessionID       string
+		finalText       strings.Builder
+		tokensIn        int64
+		tokensOut       int64
+		cacheReadTokens int64
 	)
 	tee := io.TeeReader(stdout, &lockedWriter{mu: &rawMu, w: &rawBuf})
 	scanner := bufio.NewScanner(tee)
@@ -201,7 +202,7 @@ func (c *Codex) runHeadless(ctx context.Context, prompt, resumeID string, opts p
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		sid, text, inTok, outTok := parseCodexLine(line, events)
+		sid, text, inTok, outTok, cacheRead := parseCodexLineWithCache(line, events)
 		if sid != "" {
 			sessionID = sid
 		}
@@ -213,6 +214,7 @@ func (c *Codex) runHeadless(ctx context.Context, prompt, resumeID string, opts p
 		}
 		tokensIn += inTok
 		tokensOut += outTok
+		cacheReadTokens += cacheRead
 	}
 	scanErr := scanner.Err()
 	waitErr := cmd.Wait()
@@ -232,14 +234,15 @@ func (c *Codex) runHeadless(ctx context.Context, prompt, resumeID string, opts p
 	outRate := parseNonNegativeInt64Env("UTA_CODEX_OUTPUT_CENTS_PER_KTOK")
 
 	result := provider.RunResult{
-		Sandbox:        confined.Label(),
-		SessionID:      sessionID,
-		FinalText:      answer,
-		RawOutput:      rawBuf.Bytes(),
-		ExitCode:       exit,
-		TokensIn:       tokensIn,
-		TokensOut:      tokensOut,
-		ApproxUSDCents: estimateUSDCents(tokensIn, tokensOut, inRate, outRate),
+		Sandbox:         confined.Label(),
+		SessionID:       sessionID,
+		FinalText:       answer,
+		RawOutput:       rawBuf.Bytes(),
+		ExitCode:        exit,
+		TokensIn:        tokensIn,
+		TokensOut:       tokensOut,
+		CacheReadTokens: cacheReadTokens,
+		ApproxUSDCents:  estimateUSDCents(tokensIn, tokensOut, inRate, outRate),
 	}
 
 	if waitErr != nil {
@@ -270,6 +273,11 @@ func (c *Codex) runHeadless(ctx context.Context, prompt, resumeID string, opts p
 }
 
 func parseCodexLine(line []byte, events chan<- provider.Event) (sessionID, text string, tokensIn, tokensOut int64) {
+	sid, txt, inTok, outTok, _ := parseCodexLineWithCache(line, events)
+	return sid, txt, inTok, outTok
+}
+
+func parseCodexLineWithCache(line []byte, events chan<- provider.Event) (sessionID, text string, tokensIn, tokensOut, cacheReadTokens int64) {
 	var generic map[string]any
 	if err := json.Unmarshal(line, &generic); err != nil {
 		safeEmit(events, provider.Event{
@@ -277,7 +285,7 @@ func parseCodexLine(line []byte, events chan<- provider.Event) (sessionID, text 
 			Timestamp: time.Now(),
 			Payload:   json.RawMessage(line),
 		})
-		return "", "", 0, 0
+		return "", "", 0, 0, 0
 	}
 
 	t, _ := generic["type"].(string)
@@ -286,7 +294,7 @@ func parseCodexLine(line []byte, events chan<- provider.Event) (sessionID, text 
 		if tid, ok := pickString(generic, "thread_id", "session_id"); ok {
 			payload, _ := json.Marshal(map[string]string{"session_id": tid})
 			safeEmit(events, provider.Event{Kind: provider.EventSessionID, Timestamp: time.Now(), Payload: payload})
-			return tid, "", 0, 0
+			return tid, "", 0, 0, 0
 		}
 	case "item.started":
 		if item, ok := generic["item"].(map[string]any); ok {
@@ -310,7 +318,7 @@ func parseCodexLine(line []byte, events chan<- provider.Event) (sessionID, text 
 				if msg, ok := pickString(item, "text", "content"); ok {
 					payload, _ := json.Marshal(map[string]string{"text": msg})
 					safeEmit(events, provider.Event{Kind: provider.EventAssistantText, Timestamp: time.Now(), Payload: payload})
-					return "", msg, 0, 0
+					return "", msg, 0, 0, 0
 				}
 			case "command_execution", "file_change", "mcp_tool_call":
 				payload, _ := json.Marshal(item)
@@ -321,8 +329,12 @@ func parseCodexLine(line []byte, events chan<- provider.Event) (sessionID, text 
 		if u, ok := generic["usage"].(map[string]any); ok {
 			inF, _ := u["input_tokens"].(float64)
 			outF, _ := u["output_tokens"].(float64)
-			return "", "", int64(inF), int64(outF)
+			cachedF, _ := u["cached_input_tokens"].(float64)
+			if cachedF == 0 {
+				cachedF, _ = u["cache_read_input_tokens"].(float64)
+			}
+			return "", "", int64(inF), int64(outF), int64(cachedF)
 		}
 	}
-	return "", "", 0, 0
+	return "", "", 0, 0, 0
 }

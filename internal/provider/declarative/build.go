@@ -49,8 +49,10 @@ func OpenAIConfig(desc *config.ProviderDescriptor) builtin.OpenAIConfig {
 		cfg.Prices = make(map[string]builtin.ModelPrice, len(desc.Pricing))
 		for model, price := range desc.Pricing {
 			cfg.Prices[model] = builtin.ModelPrice{
-				InputUSDPerMtok:  price.InputUSDPerMtok,
-				OutputUSDPerMtok: price.OutputUSDPerMtok,
+				InputUSDPerMtok:      price.InputUSDPerMtok,
+				OutputUSDPerMtok:     price.OutputUSDPerMtok,
+				CacheReadUSDPerMtok:  price.CacheReadUSDPerMtok,
+				CacheWriteUSDPerMtok: price.CacheWriteUSDPerMtok,
 			}
 		}
 	}
@@ -81,6 +83,14 @@ func OpenAIConfig(desc *config.ProviderDescriptor) builtin.OpenAIConfig {
 	setBool(builtin.OptSentinel, o.Sentinel)
 	setBool(builtin.OptSentinelStrict, o.SentinelStrict)
 	setBool(builtin.OptTextToolCalls, o.TextToolCalls)
+	setBool(builtin.OptZDR, o.ZDR)
+	setBool(builtin.OptPromptCache, o.PromptCache)
+	if o.ZDR != nil {
+		cfg.ZDR = *o.ZDR
+	}
+	if o.PromptCache != nil {
+		cfg.PromptCache = *o.PromptCache
+	}
 	setInt(builtin.OptMaxTokens, o.MaxTokens)
 	setInt(builtin.OptMaxToolRounds, o.MaxToolRounds)
 	setInt(builtin.OptMaxRetries, o.MaxRetries)

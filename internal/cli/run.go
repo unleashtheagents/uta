@@ -21,6 +21,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/redact"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -55,9 +56,10 @@ func newRunCmd() *cobra.Command {
 		yes            bool
 		direct         bool
 		printAnswer    bool
-		printJSONL     bool
-		preApprove     []string
-		workdir        string
+		printJSONL      bool
+		preApprove      []string
+		fallbackWorkers []string
+		workdir         string
 		workflowFile   string
 		strategyFlag   string
 		maxWallSeconds int
@@ -96,6 +98,8 @@ func newRunCmd() *cobra.Command {
 			var workflowGoal string
 			var workflowEnv []string
 			var workflowIsolation *config.WorkflowIsolation
+			var workflowFallback config.FallbackConfig
+			var workflowRedactPII bool
 
 			if workflowFile != "" {
 				wf, err := config.LoadWorkflow(workflowFile)
@@ -104,6 +108,8 @@ func newRunCmd() *cobra.Command {
 				}
 				workflowGoal = wf.Goal
 				workflowIsolation = &wf.Defaults.Isolation
+				workflowFallback = wf.Fallback
+				workflowRedactPII = wf.RedactPII
 				if workerName == "" {
 					workerName = wf.Defaults.Worker
 				}
@@ -277,6 +283,16 @@ func newRunCmd() *cobra.Command {
 			bus := trajectory.NewBus()
 			defer bus.Shutdown()
 
+			// Project context: subtasks see the project's root + shared context
+			// dir as env vars, and the project root becomes the default workdir.
+			// Workflow-declared env comes first so the project-context vars,
+			// appended last, win on duplicate keys (later entries override
+			// earlier ones in os/exec's env handling).
+			subtaskEnv := append(workflowEnv, app.ProjectSubtaskEnv()...)
+			rtCfg := loadResolvedRuntimeConfig(app, workflowFallback, workflowRedactPII, subtaskEnv, cmd.ErrOrStderr())
+			subtaskEnv = applyRuntimeEnvFlags(subtaskEnv, rtCfg)
+			fallbackRouter := engine.NewFallbackRouter(app.Registry, rtCfg.Fallback, subtaskEnv)
+
 			noColor, _ := cmd.Flags().GetBool("no-color")
 
 			// Optional live JSONL pipe.
@@ -284,7 +300,7 @@ func newRunCmd() *cobra.Command {
 			if printJSONL {
 				liveDone = make(chan struct{})
 				ch := bus.Subscribe(256)
-				go streamJSONL(cmd.OutOrStdout(), ch, liveDone)
+				go streamJSONLWithOptions(cmd.OutOrStdout(), ch, liveDone, rtCfg.RedactPII)
 			}
 
 			// Friendly progress to stderr unless we're streaming JSONL or -y CI mode chose silence.
@@ -297,22 +313,18 @@ func newRunCmd() *cobra.Command {
 
 			recorder := trajectory.NewRecorder(app.Store)
 			deps := engine.Deps{
-				Store:    app.Store,
-				Blobs:    app.Blobs,
-				Recorder: recorder,
-				Bus:      bus,
-				Registry: app.Registry, Usage: app.Usage,
-				Memory:     memory.NewFromEnv(app.Store.DB),
-				Whiteboard: whiteboard.New(app.Store.DB),
+				Store:          app.Store,
+				Blobs:          app.Blobs,
+				Recorder:       recorder,
+				Bus:            bus,
+				Registry:       app.Registry,
+				Usage:          app.Usage,
+				FallbackRouter: fallbackRouter,
+				Memory:         memory.NewFromEnv(app.Store.DB),
+				Whiteboard:     whiteboard.New(app.Store.DB),
 			}
 			sup := engine.New(deps)
 
-			// Project context: subtasks see the project's root + shared context
-			// dir as env vars, and the project root becomes the default workdir.
-			// Workflow-declared env comes first so the project-context vars,
-			// appended last, win on duplicate keys (later entries override
-			// earlier ones in os/exec's env handling).
-			subtaskEnv := append(workflowEnv, app.ProjectSubtaskEnv()...)
 			if app.InProject() && workdir == "" {
 				workdir = app.ProjectRoot
 			}
@@ -361,6 +373,7 @@ func newRunCmd() *cobra.Command {
 				Strategy:             strategyFlag,
 				Env:                  subtaskEnv,
 				MaxWallSeconds:       maxWallSeconds,
+				FallbackWorkers:      config.ParseFallbackWorkers(strings.Join(fallbackWorkers, ",")),
 				PlannerScout:         plannerScout,
 				AvailableSpecialists: specialists,
 				Isolation:            isoFlags.resolve(cmd, app, workflowIsolation),
@@ -455,6 +468,7 @@ func newRunCmd() *cobra.Command {
 				maybeWriteRetrospective(ctx, cmd, app, recorder, bus, mode, req, result)
 			}
 
+			preamble.Close()
 			bus.Shutdown()
 			if liveDone != nil {
 				<-liveDone
@@ -483,17 +497,22 @@ func newRunCmd() *cobra.Command {
 				return runErr
 			}
 
+			finalAnswer := result.FinalAnswer
+			if (rtCfg.RedactPII || preamble.RuntimeConfig.RedactPII) && finalAnswer != "" {
+				finalAnswer, _ = redact.RedactAll(finalAnswer, true)
+			}
+
 			emitWarpAgentEvent(cmd.OutOrStdout(), warpAgentEvent{
 				Event:     "stop",
 				SessionID: result.SessionID,
 				Cwd:       workdir,
 				Query:     goal,
-				Response:  result.FinalAnswer,
+				Response:  finalAnswer,
 			})
 
 			if printAnswer || (!printJSONL) {
-				if result.FinalAnswer != "" {
-					printWrapped(cmd.OutOrStdout(), result.FinalAnswer)
+				if finalAnswer != "" {
+					printWrapped(cmd.OutOrStdout(), finalAnswer)
 				}
 			}
 			fmt.Fprintf(cmd.ErrOrStderr(), "\n[uta] session %s status=%s subtasks=%d duration=%s%s\n",
@@ -565,6 +584,7 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&printAnswer, "print", false, "print the final answer to stdout (default if no other --print* is set)")
 	cmd.Flags().BoolVar(&printJSONL, "print-jsonl", false, "stream every trajectory event to stdout as JSONL")
 	cmd.Flags().StringSliceVar(&preApprove, "pre-approve", nil, "comma-separated tools the worker may use without prompting (provider-specific)")
+	cmd.Flags().StringSliceVar(&fallbackWorkers, "fallback", nil, "comma-separated fallback worker chain on auth/quota/transport/429/5xx errors (overrides UTA_FALLBACK_WORKERS)")
 	cmd.Flags().StringVar(&workdir, "workdir", "", "working directory exposed to the worker (defaults to CWD)")
 	cmd.Flags().StringVarP(&workflowFile, "file", "f", "", "load a uta.yaml workflow file (flags can still override its fields)")
 	cmd.Flags().StringVar(&strategyFlag, "strategy", "", "orchestration strategy: fanout (parallel, default) or dag (with needs+gates). Auto-detected from workflow YAML if unset.")
@@ -727,9 +747,25 @@ func signalContext(parent context.Context) (context.Context, context.CancelFunc)
 }
 
 func streamJSONL(w io.Writer, ch <-chan trajectory.Event, done chan struct{}) {
+	streamJSONLWithOptions(w, ch, done, config.RedactPIIEnabled(false, nil))
+}
+
+func streamJSONLWithOptions(w io.Writer, ch <-chan trajectory.Event, done chan struct{}, redactPII bool) {
 	defer close(done)
 	enc := json.NewEncoder(w)
 	for ev := range ch {
+		if redactPII {
+			b, err := json.Marshal(ev)
+			if err == nil {
+				clean, _ := redact.RedactAll(string(b), true)
+				if _, werr := io.WriteString(w, clean+"\n"); werr != nil {
+					for range ch {
+					}
+					return
+				}
+				continue
+			}
+		}
 		if err := enc.Encode(ev); err != nil {
 			// Sink closed (e.g. broken pipe). Stop encoding but keep
 			// draining so the bus producer doesn't block.
@@ -875,6 +911,7 @@ func executeHandoffChain(
 			Env:                 baseReq.Env,
 			MaxWallSeconds:      baseReq.MaxWallSeconds,
 			TransportMaxRetries: baseReq.TransportMaxRetries,
+			FallbackWorkers:     append([]string(nil), baseReq.FallbackWorkers...),
 			HandoffFrom:         currentResult.SessionID,
 			HandoffTargetMode:   match.Handoff.TargetMode,
 			Surface:             baseReq.Surface,

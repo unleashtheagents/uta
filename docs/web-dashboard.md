@@ -95,13 +95,13 @@ unified backend search (`GET /api/search`):
 |---|---|---|---|
 | `01` | `#/overview` | **Overview** | Real `sessions_total` and Sentinel alert KPIs, active threads, 24h cost SVG sparkline, recent retrospectives, and quick jumps. |
 | `02` | `#/sessions` / `#/sessions/<id>` | **Sessions & Mission Inspector** | Filterable session list with ledger and `live` badges, **Cancel Run** for active runs, **Compare Runs**, **Export Snapshot** (offline `.html` Audit Snapshot), **Live Director Steer** bar for active sessions (`POST /api/sessions/steer`), **Fork Drawer** (`POST /api/sessions/fork` with `dry_run` preview & `execute`), plus tabs: **DAG** (live-patched SVG topological graph), **Waterfall**, **Transcript** (incremental O(1) SSE append), **Replay** scrubber, **Checkpoints**, and **Compare**. |
-| `03` | `#/approvals` | **Approvals (HITL)** | Live pending queue (`/api/hitl/pending` + SSE), severity badge, deadline countdown, formatted `detail` preview, `gate choose` radio options, optional deny reason, `A`/`D` keyboard triage, and recent decisions. |
+| `03` | `#/approvals` | **Approvals (HITL)** | Live concurrent pending queue (`/api/hitl/pending` + SSE; per-action pending files so sibling approvals never clobber each other), severity badge, deadline countdown, formatted `detail` preview, `gate choose` radio options, optional deny reason, `A`/`D` keyboard triage, durable `suspended_runs` auto-resume on approval, and recent decisions. |
 | `04` | `#/cost` | **Cost & Budgets** | `24h` / `7d` / `30d` window selector, stacked SVG bars by mode and provider, top spending sessions table, provider budget cap meters, and **30d burn projection alerts**. |
 | `05` | `#/memory` | **Memory & Whiteboard** | Bi-temporal institutional facts with Active / Historical / `As-Of` filters and search, inline Supersede modal + Forget action; Whiteboard key table with live JSON editor. |
 | `06` | `#/ledger` | **Ledger & Sentinel** | Hash-chain verification table sorting `broken`/`warning` sessions first, expandable `problems[]` drill-down, principal / per-session surface / Ed25519 signature details, and Sentinel alerts. |
 | `07` | `#/modes` | **Modes & Ideas** | Dynamic trait-dispatched MissionProfile panes rendered from `/api/dash` plus the project Ideas backlog. |
 | `08` | `#/providers` | **Providers & Skills** | Detected CLI, `kind: openai`, and `kind: acp` provider cards, Nebius × Nemotron 5-tier routing map, and discovered `AGENTS.md` / `SKILL.md` / hooks catalog. |
-| `09` | `#/protocols` | **Protocols (MCP / ACP / A2A)** | **Interactive MCP Tool Tester** (`POST /api/mcp/invoke` with `confirm: true` guard), **Interactive MCP Resource Reader** (`GET /api/mcp/resource`), MCP schema browser, copyable Zed / JetBrains / Neovim ACP config snippets, A2A Agent Card viewer, and **Interactive A2A JSON-RPC Tester** (`POST /api/a2a/rpc`). |
+| `09` | `#/protocols` | **Protocols (MCP / ACP / A2A)** | **Interactive MCP Tool Tester** (`POST /api/mcp/invoke` using MCP `ToolAnnotations` for `confirm: true` guards), **Interactive MCP Resource Reader** (`GET /api/mcp/resource`), MCP schema & SEP-1686 async `tasks/*` browser, copyable Zed / JetBrains / Neovim ACP config snippets, A2A Agent Card viewer (including `securitySchemes` when `UTA_WEB_TOKEN` is set), and **Interactive A2A JSON-RPC Tester** (`POST /api/a2a/rpc` with `message/send`, `message/stream` SSE, `tasks/get`, `tasks/resubscribe`, `tasks/cancel`). |
 | `10` | `#/worktrees` | **Worktrees & PRs** | Isolated worktree cards (branch, head, clean/dirty, file/± stats), client-side **Unified / Split** diff viewer with **inline diff line comments → Re-prompt Worker** (`POST /api/worktrees/{id}/review`), **Integrate** & **Discard** confirm drawers, plus GitHub PR list, thread viewer, and reply composer. |
 
 ---
@@ -186,38 +186,80 @@ utilization and a 24h→30d extrapolated run rate (`day_usd_cents * 30`):
   exceeds the monthly cap with `≤ 7` days to cap exhaustion (showing estimated
   `~Nd to cap`).
 
-### 5. Co-Hosted `/mcp`, A2A JSON-RPC (`POST /api/a2a/rpc`), AG-UI SSE & HITL Callback
+### 5. Co-Hosted `/mcp`, A2A Streaming & Persistence (`POST /api/a2a/rpc`), AG-UI SSE & Durable HITL
 
 - **Co-hosted Streamable HTTP MCP (`/mcp`)**: `uta serve --web` mounts the full
-  MCP `2025-11-25` Streamable HTTP handler on `/mcp` (plus RFC 9728
-  `GET /.well-known/oauth-protected-resource` when `UTA_WEB_TOKEN` is set).
-  Sessions started through `/mcp` seal `surface = "mcp"`, while Web UI launches
-  seal `surface = "web"` concurrently with zero interference (R5 per-session
-  surface sealing).
-- **A2A Agent Card & JSON-RPC 2.0 (`POST /api/a2a/rpc`)**:
-  `GET /.well-known/agent-card.json` (and `GET /api/a2a/card`) publishes `uta`'s
-  skills and MCP/ACP/AG-UI extension endpoints. `POST /api/a2a/rpc` implements
-  `message/send`, `tasks/get`, and `tasks/cancel`, requiring `"confirm": true`
-  before executing mutating tools (`uta_run`, `uta_mission_run`, `uta_audit`,
-  `uta_ideas_add`, `uta_whiteboard_set`). The **Interactive A2A JSON-RPC
-  Tester** in `#/protocols` lets operators construct, send, poll, and cancel
-  A2A tasks right in the browser.
+  MCP `2025-11-25` Streamable HTTP handler on `/mcp` (including canonical
+  **`ToolAnnotations`**, **SEP-1686 async `tasks/*`** via `params.task` +
+  `tasks/{get,result,list,cancel}`, and RFC 9728
+  `GET /.well-known/oauth-protected-resource` when `UTA_WEB_TOKEN` is set — see
+  [`docs/mcp-server.md`](mcp-server.md)). Both `/api/mcp/invoke` and A2A derive
+  mutating/read-only confirmation requirements dynamically from each tool's
+  `ToolAnnotations` (`readOnlyHint` / `destructiveHint`). Sessions started
+  through `/mcp` seal `surface = "mcp"`, while Web UI launches seal
+  `surface = "web"` concurrently with zero interference (R5 per-session surface
+  sealing).
+- **A2A Agent Card, `securitySchemes`, Streaming SSE & Resumable SQLite Tasks (`POST /api/a2a/rpc`)**:
+  - **Discovery (`GET /.well-known/agent-card.json` / `GET /api/a2a/card`):**
+    Publishes `uta`'s annotation-tagged skills, `capabilities.streaming: true`,
+    MCP/ACP/AG-UI extension endpoints, and — whenever `UTA_WEB_TOKEN` is set —
+    OpenAPI-style **`securitySchemes`** (`bearerAuth`: `type: "http"`,
+    `scheme: "bearer"`) and `security: [{"bearerAuth": []}]` (omitted cleanly in
+    open local mode).
+  - **JSON-RPC & SSE methods (`POST /api/a2a/rpc`):**
+    - `message/send` — synchronous JSON-RPC task execution.
+    - **`message/stream`** — returns `text/event-stream` SSE frames emitting
+      JSON-RPC `TaskStatusUpdateEvent` (`kind: "status-update"`, `working` →
+      `input-required` / `completed` / `failed` / `canceled`) and
+      `TaskArtifactUpdateEvent` (`kind: "artifact-update"`, `lastChunk: true`).
+    - `tasks/get` — fetches a task from memory, SQLite `a2a_tasks`, or stored
+      session fallback.
+    - **`tasks/resubscribe`** — attaches a live SSE stream to an active task,
+      replays artifacts + status for terminal or `input-required` tasks, or
+      falls back to persisted SQLite session status.
+    - `tasks/cancel` — cancels an active `working` or paused `input-required`
+      task.
+  - **Resumable `input-required` confirmation:** Invoking a mutating tool
+    without `"confirm": true` pauses the task in non-terminal
+    `input-required` state (cancelable via `tasks/cancel`). Sending a follow-up
+    `message/send` or `message/stream` referencing the same `taskId` with
+    `"confirmed": true` / `"confirm": true` (or approval text) resumes and
+    completes the task; rejection text cancels it.
+  - **Durable SQLite persistence (`0014_durability_and_a2a.sql` → `a2a_tasks`):**
+    When `Store` is configured, `web.NewServer` automatically persists A2A task
+    state through `a2a_tasks` (write-through on state transitions, read-through
+    on `tasks/get`, `tasks/resubscribe`, `tasks/cancel`, and `input-required`
+    resume), so paused tasks resume cleanly across `uta serve --web` restarts.
 - **AG-UI Compatible SSE (`GET /api/ag-ui/stream`)**: streams redacted
   trajectory events translated into AG-UI envelopes (`RUN_STARTED`,
   `TOOL_CALL_START`, `TOOL_CALL_END`, `TEXT_MESSAGE_CONTENT`, `RUN_FINISHED`,
   `RUN_ERROR`, `STATE_DELTA`), honoring `?session=<id>`, `?after_id=<n>`, and
   `Last-Event-ID`.
-- **HMAC-Signed HITL Callback (`POST /api/hitl/callback`) & Persistent Nonces (`0013_hitl_nonces.sql`):**
-  accepts `{"token": "<signed-token>"}` links emitted by `uta hitl notify --callback-base`,
-  verifying the HMAC-SHA256 signature against `UTA_HITL_WEBHOOK_SECRET` (min 16
-  bytes) and resolving the pending approval or denial (`401` on invalid/expired
-  token, `404` if no longer pending, `409` on replayed nonce, `503` when
-  `UTA_HITL_WEBHOOK_SECRET` is unset). Replay protection is persisted in SQLite
-  via migration `internal/store/migrations/0013_hitl_nonces.sql` (`hitl_nonces`
-  table indexed by `expires_at`): each callback prunes expired rows and
-  atomically claims the nonce with `INSERT OR IGNORE`, ensuring used nonces
-  remain rejected (`409`) across `uta serve --web` restarts (falling back to
-  in-memory `hitl.NonceCache` only when running without a SQLite store).
+- **Concurrent HITL, Configurable Callback TTL (`UTA_HITL_CALLBACK_TTL`), Persistent Nonces & Durable `suspended_runs` Auto-Resume:**
+  - **Concurrent pending gates:** Pending HITL prompts write per-action
+    `<actionID>.pending.json` files enumerated by `hitl.ListPending` and
+    resolved by `hitl.ReadPendingAction(sessionDir, actionID)` so concurrent
+    approvals in the same session never overwrite or shadow each other.
+  - **HMAC-Signed HITL Callback (`POST /api/hitl/callback`) & `UTA_HITL_CALLBACK_TTL`:**
+    Accepts `{"token": "<signed-token>"}` links emitted by
+    `uta hitl notify --callback-base`, verifying the HMAC-SHA256 signature
+    against `UTA_HITL_WEBHOOK_SECRET` (min 16 bytes) and resolving the pending
+    approval or denial (`401` on invalid/expired token, `404` if no longer
+    pending, `409` on replayed nonce, `503` when `UTA_HITL_WEBHOOK_SECRET` is
+    unset). Callback token lifetime defaults to `15m` and can be raised up to
+    `7d` for long-running async approvals via **`UTA_HITL_CALLBACK_TTL`**
+    (accepting Go durations like `24h` / `168h` or day suffix `7d`). Replay
+    protection persists in SQLite (`0013_hitl_nonces.sql` → `hitl_nonces`),
+    rejecting replayed nonces across restarts.
+  - **Durable zero-process `suspended_runs` auto-resume (`0014_durability_and_a2a.sql`):**
+    DAG and Reflector runs configured with `SuspendOnHITL` checkpoint state to
+    the SQLite `suspended_runs` table and exit cleanly (`ErrRunSuspended`)
+    without holding an idle worker process while waiting on a human. When the
+    matching `action_id` is approved or chosen via `POST /api/hitl/action` or
+    `POST /api/hitl/callback`, the web server looks up
+    `GetSuspendedRunByAction(actionID)` and asynchronously resumes the run
+    (`Supervisor.ResumeDAG` / `Supervisor.ResumeReflector`), returning
+    `"resumed": true` in the JSON response.
 
 ### 6. Inline Diff Line Comments → Re-Prompt Worktree Worker (`POST /api/worktrees/{id}/review`)
 
@@ -302,9 +344,9 @@ response:
 | `POST /api/runs` | Launch an asynchronous governed run or direct turn |
 | `POST /api/runs/{id}/cancel` | Cancel an active browser-launched run |
 | `POST /api/missions/check` | Static-check inline `.steer` source (`steer.Parse` + `Check`) |
-| `GET /api/hitl/pending` | Pending HITL tool approvals and `.steer` `gate human` / `gate choose` prompts |
-| `POST /api/hitl/action` | Approve, choose an option, or deny a pending HITL action |
-| `POST /api/hitl/callback` | Verify and apply an HMAC-signed HITL webhook callback token (`UTA_HITL_WEBHOOK_SECRET`, persistent `hitl_nonces` replay table from `0013_hitl_nonces.sql`) |
+| `GET /api/hitl/pending` | Concurrent pending HITL tool approvals and `.steer` `gate human` / `gate choose` prompts (`<actionID>.pending.json`) |
+| `POST /api/hitl/action` | Approve, choose an option, or deny a pending HITL action (auto-resumes matching `suspended_runs` row asynchronously with `"resumed": true`) |
+| `POST /api/hitl/callback` | Verify and apply an HMAC-signed HITL webhook callback token (`UTA_HITL_WEBHOOK_SECRET`, `UTA_HITL_CALLBACK_TTL` up to `7d`, persistent `hitl_nonces`, auto-resumes matching `suspended_runs` row) |
 | `GET /api/cost?window=24h\|7d\|30d` | Spend & token rollups by mode/provider, top sessions, and provider budget status |
 | `GET /api/ledger/verify` | SHA-256 ledger & Ed25519 signature verification (`?session=<id>` or all) |
 | `GET /api/memory/facts` | Bi-temporal institutional facts (active, historical, `as_of`, search) |
@@ -326,9 +368,9 @@ response:
 | `POST /api/mcp/invoke` | Interactive MCP tool invocation (`confirm: true` required for mutating tools) |
 | `GET /api/mcp/resource?uri=<uri>` | Interactive MCP resource reader (redacted) |
 | `GET /api/acp/config` | Copyable ACP snippets (`zed`, `jetbrains`, `neovim`) |
-| `GET /.well-known/agent-card.json` / `GET /api/a2a/card` | A2A Agent Card discovery document |
-| `POST /api/a2a/rpc` | A2A JSON-RPC 2.0 (`message/send`, `tasks/get`, `tasks/cancel`) |
-| `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Co-hosted MCP `2025-11-25` Streamable HTTP endpoint |
+| `GET /.well-known/agent-card.json` / `GET /api/a2a/card` | A2A Agent Card discovery document (includes `securitySchemes` when `UTA_WEB_TOKEN` is set) |
+| `POST /api/a2a/rpc` | A2A JSON-RPC 2.0 (`message/send`, `message/stream` SSE, `tasks/get`, `tasks/resubscribe` SSE, `tasks/cancel`; resumable `input-required` + SQLite `a2a_tasks` persistence) |
+| `POST /mcp`, `GET /mcp`, `DELETE /mcp` | Co-hosted MCP `2025-11-25` Streamable HTTP endpoint (`ToolAnnotations` + SEP-1686 async `tasks/*`) |
 | `GET /.well-known/oauth-protected-resource` | RFC 9728 OAuth Protected Resource Metadata (when `UTA_WEB_TOKEN` is set) |
 
 ---
@@ -362,11 +404,12 @@ response:
    `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Dynamic
    UI elements are built via `document.createElement` / `textContent` with zero
    inline `<script>` tags or `onclick=` attributes.
-5. **Egress secret redaction & OWASP ASI01 fencing:** All serialized trajectory
-   events, spans, checkpoints, diffs, search results (`/api/search`), PR
-   threads, memory facts, whiteboard entries, MCP outputs, A2A responses, error
-   payloads (`writeJSONError`), and AG-UI SSE envelopes pass through
-   `internal/redact`. Untrusted inline review comments submitted to
+5. **Egress secret & opt-in PII redaction + OWASP ASI01 fencing:** All serialized
+   trajectory events, spans, checkpoints, diffs, search results (`/api/search`),
+   PR threads, memory facts, whiteboard entries, MCP outputs, A2A responses,
+   error payloads (`writeJSONError`), and AG-UI SSE envelopes pass through
+   `internal/redact` (and additionally scrub validated PII when `UTA_REDACT_PII=1`
+   is set). Untrusted inline review comments submitted to
    `POST /api/worktrees/{id}/review` are both redacted and wrapped via
    `policy.FenceUntrusted`.
 

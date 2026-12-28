@@ -221,6 +221,20 @@ type OpenAICompatible struct {
 	mcpAnnounced map[string]bool
 }
 
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+}
+
+type nebiusContentPart struct {
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
+type openRouterProviderPrefs struct {
+	ZDR bool `json:"zdr,omitempty"`
+}
+
 type nebiusChatMessage struct {
 	Role       string           `json:"role"`
 	Content    string           `json:"content"`
@@ -231,6 +245,89 @@ type nebiusChatMessage struct {
 	// into the next request's history.
 	ReasoningContent string `json:"reasoning_content,omitempty"`
 	Reasoning        string `json:"reasoning,omitempty"`
+
+	// cacheControl is wire-only (Anthropic ephemeral prompt caching on system
+	// messages) and never persisted into session transcripts.
+	cacheControl *anthropicCacheControl
+}
+
+// MarshalJSON preserves the standard string "content" wire shape unless
+// Anthropic prompt-cache control is enabled for this message, in which case
+// "content" is serialized as a content-part array carrying cache_control.
+func (m nebiusChatMessage) MarshalJSON() ([]byte, error) {
+	if m.cacheControl == nil || m.Content == "" {
+		type plain nebiusChatMessage
+		return json.Marshal(plain(m))
+	}
+	wire := struct {
+		Role             string              `json:"role"`
+		Content          []nebiusContentPart `json:"content"`
+		ToolCalls        []nebiusToolCall    `json:"tool_calls,omitempty"`
+		ToolCallID       string              `json:"tool_call_id,omitempty"`
+		ReasoningContent string              `json:"reasoning_content,omitempty"`
+		Reasoning        string              `json:"reasoning,omitempty"`
+	}{
+		Role: m.Role,
+		Content: []nebiusContentPart{{
+			Type:         "text",
+			Text:         m.Content,
+			CacheControl: m.cacheControl,
+		}},
+		ToolCalls:        m.ToolCalls,
+		ToolCallID:       m.ToolCallID,
+		ReasoningContent: m.ReasoningContent,
+		Reasoning:        m.Reasoning,
+	}
+	return json.Marshal(wire)
+}
+
+// UnmarshalJSON accepts either a string "content" or an array of content parts.
+func (m *nebiusChatMessage) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Role             string           `json:"role"`
+		Content          json.RawMessage  `json:"content"`
+		ToolCalls        []nebiusToolCall `json:"tool_calls,omitempty"`
+		ToolCallID       string           `json:"tool_call_id,omitempty"`
+		ReasoningContent string           `json:"reasoning_content,omitempty"`
+		Reasoning        string           `json:"reasoning,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.Role = raw.Role
+	m.ToolCalls = raw.ToolCalls
+	m.ToolCallID = raw.ToolCallID
+	m.ReasoningContent = raw.ReasoningContent
+	m.Reasoning = raw.Reasoning
+	m.Content = ""
+	m.cacheControl = nil
+
+	trimmed := bytes.TrimSpace(raw.Content)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		return json.Unmarshal(trimmed, &m.Content)
+	}
+	if trimmed[0] == '[' {
+		var parts []nebiusContentPart
+		if err := json.Unmarshal(trimmed, &parts); err != nil {
+			return err
+		}
+		var b strings.Builder
+		for _, part := range parts {
+			if part.Text != "" {
+				b.WriteString(part.Text)
+			}
+			if part.CacheControl != nil && m.cacheControl == nil {
+				cc := *part.CacheControl
+				m.cacheControl = &cc
+			}
+		}
+		m.Content = b.String()
+		return nil
+	}
+	return nil
 }
 
 // thinking returns whichever reasoning field the server populated.
@@ -241,10 +338,12 @@ func (m nebiusChatMessage) thinking() string {
 	return m.Reasoning
 }
 
-// forHistory strips response-only fields so the message can be sent back.
+// forHistory strips response-only and wire-only fields so the message can be
+// sent back cleanly in conversation history.
 func (m nebiusChatMessage) forHistory() nebiusChatMessage {
 	m.ReasoningContent = ""
 	m.Reasoning = ""
+	m.cacheControl = nil
 	return m
 }
 
@@ -306,6 +405,8 @@ type nebiusChatRequest struct {
 	// under this name; set through chatProfile.capOutput, never together
 	// with MaxTokens.
 	MaxCompletionTokens int `json:"max_completion_tokens,omitempty"`
+	// Provider carries OpenRouter routing preferences (such as ZDR).
+	Provider *openRouterProviderPrefs `json:"provider,omitempty"`
 }
 
 type nebiusStreamOpts struct {
@@ -332,6 +433,54 @@ func nebiusRetryDelay(attempt int, retryAfter string) time.Duration {
 	return d
 }
 
+type nebiusChatUsage struct {
+	PromptTokens            int64 `json:"prompt_tokens"`
+	CompletionTokens        int64 `json:"completion_tokens"`
+	InputTokens             int64 `json:"input_tokens,omitempty"`
+	OutputTokens            int64 `json:"output_tokens,omitempty"`
+	TotalTokens             int64 `json:"total_tokens"`
+	CompletionTokensDetails struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+	PromptTokensDetails struct {
+		CachedTokens     int64 `json:"cached_tokens"`
+		CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
+	} `json:"prompt_tokens_details"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens,omitempty"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens,omitempty"`
+}
+
+func (u nebiusChatUsage) promptTokens() int64 {
+	if u.PromptTokens > 0 {
+		return u.PromptTokens
+	}
+	if u.InputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0 {
+		return u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+	}
+	return 0
+}
+
+func (u nebiusChatUsage) completionTokens() int64 {
+	if u.CompletionTokens > 0 {
+		return u.CompletionTokens
+	}
+	return u.OutputTokens
+}
+
+func (u nebiusChatUsage) cacheReadTokens() int64 {
+	if u.PromptTokensDetails.CachedTokens > 0 {
+		return u.PromptTokensDetails.CachedTokens
+	}
+	return u.CacheReadInputTokens
+}
+
+func (u nebiusChatUsage) cacheWriteTokens() int64 {
+	if u.PromptTokensDetails.CacheWriteTokens > 0 {
+		return u.PromptTokensDetails.CacheWriteTokens
+	}
+	return u.CacheCreationInputTokens
+}
+
 type nebiusChatResponse struct {
 	ID      string `json:"id"`
 	Model   string `json:"model"`
@@ -341,17 +490,7 @@ type nebiusChatResponse struct {
 		Delta        nebiusChatMessage `json:"delta"`
 		FinishReason string            `json:"finish_reason"`
 	} `json:"choices"`
-	Usage struct {
-		PromptTokens            int64 `json:"prompt_tokens"`
-		CompletionTokens        int64 `json:"completion_tokens"`
-		TotalTokens             int64 `json:"total_tokens"`
-		CompletionTokensDetails struct {
-			ReasoningTokens int64 `json:"reasoning_tokens"`
-		} `json:"completion_tokens_details"`
-		PromptTokensDetails struct {
-			CachedTokens int64 `json:"cached_tokens"`
-		} `json:"prompt_tokens_details"`
-	} `json:"usage"`
+	Usage nebiusChatUsage `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
@@ -623,7 +762,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			temperature = &t
 		}
 	}
-	var totalReasoningTokens, totalCachedTokens int64
+	var totalReasoningTokens, totalCachedTokens, totalCacheWriteTokens int64
 	reasoningRetried := false
 
 	maxRounds := p.toolRounds(opts.Env)
@@ -650,20 +789,23 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		if useStream {
 			chatReq.StreamOptions = &nebiusStreamOpts{IncludeUsage: true}
 		}
+		p.applyRequestOptions(&chatReq, opts.Env, baseURL, model)
 		reqBody, err := json.Marshal(chatReq)
 		if err != nil {
 			return provider.RunResult{ExitCode: 1}, fmt.Errorf("%s marshal request: %w", name, err)
 		}
 
 		var (
-			resp     *http.Response
-			rawBytes []byte
-			streamed bool
-			sseText  string
-			sseIn    int64
-			sseOut   int64
-			sseThink string
-			sseCalls []nebiusToolCall
+			resp          *http.Response
+			rawBytes      []byte
+			streamed      bool
+			sseText       string
+			sseIn         int64
+			sseOut        int64
+			sseCacheRead  int64
+			sseCacheWrite int64
+			sseThink      string
+			sseCalls      []nebiusToolCall
 		)
 		for attempt := 0; ; attempt++ {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
@@ -711,7 +853,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			if isSSE {
 				// Incremental: deltas reach the listener as they arrive.
 				var sseReason int64
-				sseText, sseThink, sseIn, sseOut, rawBytes, sseReason, sseCalls = parseNebiusSSEStream(resp.Body, model, events)
+				sseText, sseThink, sseIn, sseOut, sseCacheRead, sseCacheWrite, rawBytes, sseReason, sseCalls = parseNebiusSSEStream(resp.Body, model, events)
 				totalReasoningTokens += sseReason
 				_ = resp.Body.Close()
 				streamed = true
@@ -735,6 +877,8 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		if streamed {
 			totalTokensIn += sseIn
 			totalTokensOut += sseOut
+			totalCachedTokens += sseCacheRead
+			totalCacheWriteTokens += sseCacheWrite
 			assistantMsg = nebiusChatMessage{Role: "assistant", Content: sseText, ToolCalls: sseCalls, ReasoningContent: sseThink}
 		} else {
 			var parsed nebiusChatResponse
@@ -762,11 +906,12 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 				}
 			}
 
-			totalTokensIn += parsed.Usage.PromptTokens
-			totalTokensOut += parsed.Usage.CompletionTokens
+			totalTokensIn += parsed.Usage.promptTokens()
+			totalTokensOut += parsed.Usage.completionTokens()
 			roundReasoning = parsed.Usage.CompletionTokensDetails.ReasoningTokens
 			totalReasoningTokens += roundReasoning
-			totalCachedTokens += parsed.Usage.PromptTokensDetails.CachedTokens
+			totalCachedTokens += parsed.Usage.cacheReadTokens()
+			totalCacheWriteTokens += parsed.Usage.cacheWriteTokens()
 			if len(parsed.Choices) > 0 {
 				assistantMsg = parsed.Choices[0].Message
 			}
@@ -1034,10 +1179,16 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 	if totalTokensOut <= 0 {
 		totalTokensOut = estimateTokens(finalText)
 	}
-	usd, _ := p.estimateUSD(opts.Env, model, totalTokensIn, totalTokensOut)
+	usage := provider.Usage{
+		TokensIn:         totalTokensIn,
+		TokensOut:        totalTokensOut,
+		CacheReadTokens:  totalCachedTokens,
+		CacheWriteTokens: totalCacheWriteTokens,
+	}
+	usd, _ := p.estimateUSDWithUsage(opts.Env, model, usage)
 
 	if events != nil {
-		statPayload, _ := json.Marshal(map[string]any{
+		statMap := map[string]any{
 			"type":             "usage",
 			"provider":         name,
 			"model":            model,
@@ -1048,7 +1199,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			"cached_tokens":    totalCachedTokens,
 			"usd":              usd,
 			"text":             fmt.Sprintf("[%s usage] model=%s role=%s in=%d out=%d reasoning=%d cached=%d usd=%.6f", name, model, role, totalTokensIn, totalTokensOut, totalReasoningTokens, totalCachedTokens, usd),
-		})
+		}
+		if totalCacheWriteTokens > 0 {
+			statMap["cache_write_tokens"] = totalCacheWriteTokens
+		}
+		statPayload, _ := json.Marshal(statMap)
 		events <- provider.Event{
 			Kind:      provider.EventStdoutChunk,
 			Timestamp: time.Now(),
@@ -1057,14 +1212,16 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 	}
 
 	return provider.RunResult{
-		SessionID:      sessionID,
-		FinalText:      finalText,
-		RawOutput:      lastRawBytes,
-		ExitCode:       0,
-		TokensIn:       totalTokensIn,
-		TokensOut:      totalTokensOut,
-		ApproxUSDCents: p.estimateUSDCents(opts.Env, model, totalTokensIn, totalTokensOut),
-		ExactUSD:       usd,
+		SessionID:        sessionID,
+		FinalText:        finalText,
+		RawOutput:        lastRawBytes,
+		ExitCode:         0,
+		TokensIn:         totalTokensIn,
+		TokensOut:        totalTokensOut,
+		CacheReadTokens:  totalCachedTokens,
+		CacheWriteTokens: totalCacheWriteTokens,
+		ApproxUSDCents:   p.estimateUSDCentsWithUsage(opts.Env, model, usage),
+		ExactUSD:         usd,
 	}, nil
 }
 
@@ -1148,7 +1305,7 @@ func (n *OpenAICompatible) saveSessionHistory(sessionID string, history []nebius
 // returned as thinking; usage arrives on the final chunk when the request
 // asked for stream_options.include_usage. raw holds every byte read so the
 // caller can persist the exchange.
-func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Event) (finalText, thinking string, tokensIn, tokensOut int64, raw []byte, reasoningTokens int64, calls []nebiusToolCall) {
+func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Event) (finalText, thinking string, tokensIn, tokensOut, cacheReadTokens, cacheWriteTokens int64, raw []byte, reasoningTokens int64, calls []nebiusToolCall) {
 	var buf, think, rawBuf, pending strings.Builder
 	// Tool-call deltas arrive keyed by index: the first carries id, type and
 	// the function name, later ones append argument fragments.
@@ -1191,11 +1348,17 @@ func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Even
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			continue
 		}
-		if chunk.Usage.PromptTokens > 0 {
-			tokensIn = chunk.Usage.PromptTokens
+		if in := chunk.Usage.promptTokens(); in > 0 {
+			tokensIn = in
 		}
-		if chunk.Usage.CompletionTokens > 0 {
-			tokensOut = chunk.Usage.CompletionTokens
+		if out := chunk.Usage.completionTokens(); out > 0 {
+			tokensOut = out
+		}
+		if cr := chunk.Usage.cacheReadTokens(); cr > 0 {
+			cacheReadTokens = cr
+		}
+		if cw := chunk.Usage.cacheWriteTokens(); cw > 0 {
+			cacheWriteTokens = cw
 		}
 		if chunk.Usage.CompletionTokensDetails.ReasoningTokens > 0 {
 			reasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
@@ -1267,7 +1430,7 @@ func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Even
 		}
 		calls = append(calls, c)
 	}
-	return stripThinkTags(strings.TrimSpace(buf.String())), think.String(), tokensIn, tokensOut, []byte(rawBuf.String()), reasoningTokens, calls
+	return stripThinkTags(strings.TrimSpace(buf.String())), think.String(), tokensIn, tokensOut, cacheReadTokens, cacheWriteTokens, []byte(rawBuf.String()), reasoningTokens, calls
 }
 
 // nebiusSleep waits for the retry delay, reporting the retry on the event

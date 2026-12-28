@@ -103,8 +103,12 @@ roles:                                   # role-tier routing (90/10 economics)
 aliases:
   big: vendor/reasoner
 
-pricing:                                 # USD per 1M tokens
-  vendor/coder-large: {input_usd_per_mtok: 0.50, output_usd_per_mtok: 1.50}
+pricing:                                 # USD per 1M tokens (cache read/write optional; default 0.10x / 1.25x input)
+  vendor/coder-large:
+    input_usd_per_mtok: 0.50
+    output_usd_per_mtok: 1.50
+    cache_read_usd_per_mtok: 0.05
+    cache_write_usd_per_mtok: 0.625
   vendor/reasoner:    {input_usd_per_mtok: 3.00, output_usd_per_mtok: 15.00}
   "*":                {input_usd_per_mtok: 0.10, output_usd_per_mtok: 0.30}
 
@@ -113,6 +117,8 @@ options:
   max_tokens: 4096
   temperature: 0.2
   inject_rules: true
+  zdr: false                             # OpenRouter only: send provider.zdr=true
+  prompt_cache: false                    # Anthropic-compatible only: ephemeral system prompt caching
 ```
 
 ## 5. Model resolution order
@@ -145,8 +151,87 @@ Every option under `options:` can be overridden per run via
 | `sentinel_strict` | `SENTINEL_STRICT` | `false` | Hard-blocks `write_file` / `edit_file` on sentinel FAIL |
 | `text_tool_calls` | `TEXT_TOOL_CALLS` | `true` | Recovers JSON tool calls emitted as plain assistant text by local runtimes |
 | `service_tier` | `SERVICE_TIER` | unset | Forwarded in chat-completion payload |
+| `zdr` | `UTA_ZDR` | `false` | OpenRouter Zero Data Retention (`"provider": {"zdr": true}` on OpenRouter requests only) |
+| `prompt_cache` | `UTA_PROMPT_CACHE` | `false` | Opt-in Anthropic ephemeral system prompt caching (`cache_control: {"type": "ephemeral"}`) |
 
-## 7. Declarative Downstream ACP Agents (`kind: acp`)
+## 7. Resilient Provider Fallback, Prompt-Cache Billing, ZDR & PII Redaction
+
+### Ordered fallback chains & circuit breakers (`--fallback`, `UTA_FALLBACK_WORKERS`, `fallback.chains`)
+
+Configure ordered failover chains so infrastructure outages (`ErrAuth`,
+`ErrQuota`, `ErrTransport`, HTTP `429` and `5xx`) automatically fail over to
+secondary providers without failing the wave (semantic worker errors, budget
+exhaustion, and user cancellations never burn secondary providers or trip
+circuit breakers):
+
+```sh
+# Per-run CLI override on `uta run` (comma-separated, overrides UTA_FALLBACK_WORKERS)
+uta run -g "audit auth middleware" --worker claude --fallback openrouter,nebius
+
+# Environment-level ordered failover chain (comma-separated)
+export UTA_FALLBACK_WORKERS="claude,openrouter,nebius"
+export UTA_FALLBACK_COOLDOWN_SECONDS=60   # default: 60s
+```
+
+Or declare per-provider chains in `~/.uta/config.yaml`, `.uta/config.yaml`, or
+`uta.yaml`:
+
+```yaml
+fallback:
+  cooldown_seconds: 60          # base circuit-breaker open window (default 60)
+  max_cooldown_seconds: 600     # exponential backoff cap (default 600)
+  chains:
+    claude: [claude, openrouter, nebius]
+    "*": [nebius, openrouter]   # default fallback chain for other primaries
+```
+
+- **Per-provider circuit breaker (`internal/provider/fallback.go`):** Each
+  provider tracks `closed` → `open` → `half_open` state with a 60-second
+  default cooldown, exponential backoff capped at `max_cooldown_seconds` (10m
+  default), and single in-flight half-open probe recovery.
+- **Trajectory visibility:** Every live failover or circuit-open skip records a
+  `provider_failover` event in the session's SHA-256 ledger.
+
+### Prompt-cache billing & opt-in Anthropic caching
+
+- **Automatic cache-token extraction:** `uta` parses cached prompt token counts
+  from OpenAI / OpenRouter / Nebius JSON and SSE responses
+  (`usage.prompt_tokens_details.cached_tokens`, `cache_write_tokens`),
+  Anthropic / Claude (`cache_read_input_tokens`, `cache_creation_input_tokens`),
+  and Codex (`cached_input_tokens`).
+- **Cache-aware USD accounting:** Cache reads default to **10% of the model's
+  input price** (90% discount, `DefaultCacheReadMultiplier = 0.10`) and cache
+  writes default to **125% of input price** (`DefaultCacheWriteMultiplier =
+  1.25`), overridable per model via `pricing.<model>.cache_read_usd_per_mtok`
+  and `cache_write_usd_per_mtok`. When cache counts are zero, billing is
+  unchanged.
+- **Opt-in Anthropic system prompt caching:** Set `UTA_PROMPT_CACHE=1` or
+  `options.prompt_cache: true` to attach
+  `cache_control: {"type": "ephemeral"}` on system prompts for
+  Anthropic-compatible requests.
+
+### OpenRouter Zero Data Retention (`UTA_ZDR=1`)
+
+Set `UTA_ZDR=1` (or `options.zdr: true` on a descriptor / `zdr: true` in
+`~/.uta/config.yaml` or `.uta/config.yaml`) to include
+`"provider": {"zdr": true}` on OpenRouter chat-completion payloads — covering
+main turns, history compaction, and sentinel calls. Non-OpenRouter endpoints
+never receive the OpenRouter-specific `provider` field.
+
+### Opt-in PII redaction (`UTA_REDACT_PII=1`)
+
+`uta` scrubs credentials and secret shapes (`internal/redact`) by default on
+outward-facing surfaces. For regulated environments, enable opt-in PII
+scrubbing via `UTA_REDACT_PII=1` (or `redact_pii: true` in `~/.uta/config.yaml`,
+`.uta/config.yaml`, or `uta.yaml`) to also redact validated personally
+identifiable information:
+
+- US SSNs (`[REDACTED:pii-ssn]`, SSA prefix validated)
+- 13–19 digit credit cards (`[REDACTED:pii-credit-card]`, strictly Luhn-validated)
+- Email addresses (`[REDACTED:pii-email]`, excluding URI authorities such as `postgres://user@host`)
+- E.164, US, and international phone numbers (`[REDACTED:pii-phone]`, avoiding version strings, IPs, and dates)
+
+## 8. Declarative Downstream ACP Agents (`kind: acp`)
 
 While `uta serve --acp` lets IDEs (Zed, JetBrains, Neovim, VS Code) drive `uta`
 *upstream* as an AI Director (see [`mcp-server.md`](mcp-server.md)), any

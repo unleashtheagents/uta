@@ -141,7 +141,16 @@ type ProviderConfig struct {
 	// is not confined: rules that were never tried on a system are more
 	// likely to lock a CLI out of its own login than to protect anything.
 	Systems []string `yaml:"systems"`
-	Access  `yaml:",inline"`
+	// KeychainUnlessEnv lists environment variable names (e.g.
+	// ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY)
+	// that supply explicit API credentials for this provider. When none of
+	// the listed variables is set to a non-empty value in the command
+	// environment, ~/Library/Keychains is granted read/write access on macOS
+	// for interactive OAuth logins; when any listed variable is set, blanket
+	// Keychain access is omitted so CI/API-key sessions never expose user
+	// Keychain items.
+	KeychainUnlessEnv []string `yaml:"keychain_unless_env,omitempty"`
+	Access            `yaml:",inline"`
 }
 
 // Diagnosis is one known reason why commands cannot be confined on a
@@ -214,45 +223,68 @@ type access struct {
 	// Seatbelt holds lines for the macOS profile, as they are written.
 	Seatbelt []string
 
+	// keychainUnlessEnv holds conditional macOS Keychain bypass env vars
+	// copied from a provider section into resolved provider rules. targetOS
+	// records the OS the provider rules were resolved for (default runtime.GOOS).
+	keychainUnlessEnv []string
+	keychainOrigin    ruleOrigin
+	targetOS          string
+
 	// origin remembers for every path entry where it was written last.
 	origin map[string]ruleOrigin
 }
 
 // ProviderRules is what the rules add for one provider.
 type ProviderRules struct {
-	Confine bool
-	Systems []string
+	Confine           bool
+	Systems           []string
+	KeychainUnlessEnv []string
+	keychainOrigin    ruleOrigin
 	access
 }
 
-// here reports whether the section is for the system uta runs on.
-func (p *ProviderRules) here() bool {
+// forSystem reports whether the section applies to goos.
+func (p *ProviderRules) forSystem(goos string) bool {
 	if len(p.Systems) == 0 {
 		return true
 	}
 	for _, system := range p.Systems {
-		if strings.EqualFold(system, runtime.GOOS) {
+		if strings.EqualFold(system, goos) {
 			return true
 		}
 	}
 	return false
 }
 
+// here reports whether the section is for the system uta runs on.
+func (p *ProviderRules) here() bool {
+	return p.forSystem(runtime.GOOS)
+}
+
 // forProvider returns the rules for the CLI of a provider: the rules for
 // commands with the provider's section added. When the rules do not confine
 // the provider, rules is nil and why says why not.
 func (r *Rules) forProvider(name string) (rules *Rules, why string) {
+	return r.forProviderOn(name, runtime.GOOS)
+}
+
+func (r *Rules) forProviderOn(name, goos string) (rules *Rules, why string) {
 	p := r.Providers[name]
 	switch {
 	case p == nil:
 		return nil, fmt.Sprintf("the rules have no section for the provider %q (providers: in a rules file)", name)
 	case !p.Confine:
 		return nil, fmt.Sprintf("the rules say not to confine the provider %q (confine: false)", name)
-	case !p.here():
-		return nil, fmt.Sprintf("the rules for the provider %q are for %s, and this is %s", name, strings.Join(p.Systems, ", "), runtime.GOOS)
+	case !p.forSystem(goos):
+		return nil, fmt.Sprintf("the rules for the provider %q are for %s, and this is %s", name, strings.Join(p.Systems, ", "), goos)
 	}
 	out := *r
 	out.access = r.access.with(&p.access)
+	out.access.targetOS = goos
+	if len(p.KeychainUnlessEnv) > 0 {
+		out.access.keychainUnlessEnv = append([]string(nil), p.KeychainUnlessEnv...)
+		out.access.keychainOrigin = p.keychainOrigin
+	}
 	return &out, ""
 }
 
@@ -545,6 +577,13 @@ func (r *Rules) apply(cfg *Config, source string, layer int, untrusted bool) err
 				}
 			}
 		}
+		if pc.KeychainUnlessEnv != nil {
+			for _, envName := range pc.KeychainUnlessEnv {
+				if envName == "" || strings.ContainsAny(envName, "= \t\n\x00") {
+					return fmt.Errorf("providers.%s: keychain_unless_env: %q is not a variable name", name, envName)
+				}
+			}
+		}
 		p := r.Providers[name]
 		if untrusted {
 			if p == nil {
@@ -564,8 +603,11 @@ func (r *Rules) apply(cfg *Config, source string, layer int, untrusted bool) err
 					p.Confine = *pc.Confine
 				}
 			}
-			if len(pc.Systems) > 0 {
+			if pc.Systems != nil {
 				r.Warnings = appendUnique(r.Warnings, fmt.Sprintf("providers.%s: systems ignored", name))
+			}
+			if pc.KeychainUnlessEnv != nil {
+				r.Warnings = appendUnique(r.Warnings, fmt.Sprintf("providers.%s: keychain_unless_env ignored", name))
 			}
 			baseNet := p.Network
 			if baseNet == "" {
@@ -585,6 +627,17 @@ func (r *Rules) apply(cfg *Config, source string, layer int, untrusted bool) err
 		}
 		if pc.Systems != nil {
 			p.Systems = pc.Systems
+		}
+		if pc.KeychainUnlessEnv != nil {
+			if len(pc.KeychainUnlessEnv) == 0 {
+				p.KeychainUnlessEnv = nil
+				p.keychainOrigin = ruleOrigin{}
+			} else {
+				for _, envName := range pc.KeychainUnlessEnv {
+					p.KeychainUnlessEnv = appendUnique(p.KeychainUnlessEnv, envName)
+				}
+				p.keychainOrigin = ruleOrigin{source: source + ", providers." + name, layer: 2*layer + 1}
+			}
 		}
 		if err := p.access.add(&pc.Access, p.Network, source+", providers."+name, 2*layer+1, false, nil); err != nil {
 			return fmt.Errorf("providers.%s: %w", name, err)
@@ -897,7 +950,8 @@ version: 1
 #   - "!*.pem"
 
 # A provider that is a CLI of its own (docs/sandbox.md). uta has sections
-# for claude and agy on macOS; a section here adds to them or starts one.
+# for claude, agy, codex and gemini on macOS and Linux; a section here adds
+# to them or starts one.
 # providers:
 #   claude:
 #     confine: false              # run this CLI as before the sandbox

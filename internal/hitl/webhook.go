@@ -15,6 +15,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +42,15 @@ const (
 	// DefaultCallbackTTL is the default lifetime of signed callback tokens
 	// embedded in outgoing notifications.
 	DefaultCallbackTTL = 15 * time.Minute
+
+	// MaxCallbackTTL bounds configured callback token lifetimes (up to 7 days
+	// for long-running async HITL waits).
+	MaxCallbackTTL = 7 * 24 * time.Hour
+
+	// CallbackTTLEnv configures the default callback token lifetime when
+	// WebhookConfig.CallbackTTL / NotifyOptions.CallbackTTL is zero.
+	// Accepts Go duration syntax (e.g. "24h", "168h") as well as day suffix ("7d").
+	CallbackTTLEnv = "UTA_HITL_CALLBACK_TTL"
 
 	// DefaultWebhookTimeout bounds outbound webhook HTTP requests.
 	DefaultWebhookTimeout = 10 * time.Second
@@ -364,11 +375,56 @@ type webhookEnvelope struct {
 	Callbacks   *WebhookCallbacks `json:"callbacks,omitempty"`
 }
 
+// ResolveCallbackTTL resolves and validates the signed callback token TTL.
+// Precedence: explicit configured duration > UTA_HITL_CALLBACK_TTL env var >
+// DefaultCallbackTTL (15m). Rejects non-positive values and durations > 7d.
+func ResolveCallbackTTL(configured time.Duration) (time.Duration, error) {
+	if configured < 0 {
+		return 0, fmt.Errorf("hitl webhook: callback TTL %s must be positive", configured)
+	}
+	if configured > 0 {
+		if configured > MaxCallbackTTL {
+			return 0, fmt.Errorf("hitl webhook: callback TTL %s exceeds maximum %s", configured, MaxCallbackTTL)
+		}
+		return configured, nil
+	}
+	if raw := strings.TrimSpace(os.Getenv(CallbackTTLEnv)); raw != "" {
+		d, err := parseCallbackTTL(raw)
+		if err != nil {
+			return 0, fmt.Errorf("hitl webhook: invalid %s %q: %w", CallbackTTLEnv, raw, err)
+		}
+		if d <= 0 {
+			return 0, fmt.Errorf("hitl webhook: %s %q must be positive", CallbackTTLEnv, raw)
+		}
+		if d > MaxCallbackTTL {
+			return 0, fmt.Errorf("hitl webhook: %s %q exceeds maximum %s", CallbackTTLEnv, raw, MaxCallbackTTL)
+		}
+		return d, nil
+	}
+	return DefaultCallbackTTL, nil
+}
+
+func parseCallbackTTL(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if len(s) > 1 && (s[len(s)-1] == 'd' || s[len(s)-1] == 'D') {
+		days, err := strconv.ParseFloat(s[:len(s)-1], 64)
+		if err == nil {
+			return time.Duration(days * float64(24*time.Hour)), nil
+		}
+	}
+	return time.ParseDuration(s)
+}
+
 // FormatNotification formats a redacted notification payload for the given target
 // format ("webhook", "slack", "discord", or "ntfy").
 func FormatNotification(format string, p *Pending, opts NotifyOptions) (contentType string, body []byte, headers map[string]string, err error) {
 	if p == nil {
 		return "", nil, nil, errors.New("hitl webhook: pending request is nil")
+	}
+	if opts.CallbackTTL < 0 || opts.CallbackTTL > MaxCallbackTTL {
+		if _, ttlErr := ResolveCallbackTTL(opts.CallbackTTL); ttlErr != nil {
+			return "", nil, nil, ttlErr
+		}
 	}
 	if opts.Secret != "" {
 		if err := validateSecret(opts.Secret); err != nil {
@@ -470,9 +526,9 @@ func buildSignedCallbacks(p *Pending, opts NotifyOptions) (*WebhookCallbacks, er
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	ttl := opts.CallbackTTL
-	if ttl <= 0 {
-		ttl = DefaultCallbackTTL
+	ttl, err := ResolveCallbackTTL(opts.CallbackTTL)
+	if err != nil {
+		return nil, err
 	}
 	expiresAt := now.Add(ttl).Unix()
 	base, err := url.Parse(strings.TrimSpace(opts.CallbackBase))

@@ -5,14 +5,18 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/improve"
+	"github.com/unleashtheagents/uta/internal/otel"
 	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
@@ -65,23 +69,176 @@ type orchestrationPreambleConfig struct {
 
 // orchestrationPreambleResult holds the wired artifacts produced by
 // applyOrchestrationPreamble. Callers should `defer res.Close()` so any
-// temporary synthesized MCP config file is removed when the command exits.
+// temporary synthesized MCP config file is removed and any active live OTLP
+// stream exporter is flushed cleanly when the command exits.
 type orchestrationPreambleResult struct {
-	Mode          *profile.MissionProfile
-	EffectiveMode string
-	Surface       string
-	Vibe          string
-	HITL          hitl.Approver
-	ToolGate      provider.ToolGate
-	Sentinel      *sentinel.Sentinel
-	MCPConfigPath string
+	Mode           *profile.MissionProfile
+	EffectiveMode  string
+	Surface        string
+	Vibe           string
+	HITL           hitl.Approver
+	ToolGate       provider.ToolGate
+	Sentinel       *sentinel.Sentinel
+	RuntimeConfig  config.RuntimeConfig
+	FallbackRouter *provider.FallbackRouter
+	OTelExporter   *otel.StreamExporter
+	MCPConfigPath  string
+
+	closeOnce sync.Once
 }
 
-// Close cleans up temporary files materialized during preamble setup.
+// Close flushes any live OTLP stream exporter and cleans up temporary files
+// materialized during preamble setup. Idempotent and safe to call before
+// bus.Shutdown().
 func (r *orchestrationPreambleResult) Close() {
-	if r != nil && r.MCPConfigPath != "" {
-		_ = os.Remove(r.MCPConfigPath)
+	if r == nil {
+		return
 	}
+	r.closeOnce.Do(func() {
+		if r.OTelExporter != nil {
+			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = r.OTelExporter.Close(flushCtx)
+			cancel()
+		}
+		if r.MCPConfigPath != "" {
+			_ = os.Remove(r.MCPConfigPath)
+		}
+	})
+}
+
+// loadResolvedRuntimeConfig loads optional global (~/.uta/config.yaml) and
+// project (.uta/config.yaml) runtime configs, overlays workflow-level fallback
+// and PII settings, and resolves environment overrides (UTA_FALLBACK_WORKERS,
+// UTA_FALLBACK_COOLDOWN_SECONDS, UTA_ZDR, UTA_REDACT_PII).
+func loadResolvedRuntimeConfig(
+	app *App,
+	wfFallback config.FallbackConfig,
+	wfRedactPII bool,
+	env []string,
+	errw io.Writer,
+) config.RuntimeConfig {
+	if errw == nil {
+		errw = io.Discard
+	}
+	var base config.RuntimeConfig
+	loadOne := func(path string) {
+		if strings.TrimSpace(path) == "" {
+			return
+		}
+		if _, statErr := os.Stat(path); statErr != nil {
+			return
+		}
+		cfg, err := config.LoadRuntimeConfig(path)
+		if err != nil {
+			fmt.Fprintf(errw, "warn: runtime config %s: %v\n", path, err)
+			return
+		}
+		if cfg == nil {
+			return
+		}
+		base.Fallback = mergeFallbackConfigs(base.Fallback, cfg.Fallback)
+		if cfg.ZDR {
+			base.ZDR = true
+		}
+		if cfg.RedactPII {
+			base.RedactPII = true
+		}
+	}
+	if app != nil {
+		if strings.TrimSpace(app.GlobalHome) != "" {
+			loadOne(filepath.Join(app.GlobalHome, "config.yaml"))
+		}
+		if strings.TrimSpace(app.StateDir) != "" && app.StateDir != app.GlobalHome {
+			loadOne(filepath.Join(app.StateDir, "config.yaml"))
+		}
+	}
+	base.Fallback = mergeFallbackConfigs(base.Fallback, wfFallback)
+	if wfRedactPII {
+		base.RedactPII = true
+	}
+	return config.ResolveRuntimeConfig(&base, env)
+}
+
+func mergeFallbackConfigs(base, overlay config.FallbackConfig) config.FallbackConfig {
+	out := config.FallbackConfig{
+		CooldownSeconds:    base.CooldownSeconds,
+		MaxCooldownSeconds: base.MaxCooldownSeconds,
+	}
+	if len(base.Chains) > 0 {
+		out.Chains = make(map[string][]string, len(base.Chains))
+		for k, v := range base.Chains {
+			cp := make([]string, len(v))
+			copy(cp, v)
+			out.Chains[k] = cp
+		}
+	}
+	if len(overlay.Chains) > 0 {
+		if out.Chains == nil {
+			out.Chains = make(map[string][]string, len(overlay.Chains))
+		}
+		for k, v := range overlay.Chains {
+			cp := make([]string, len(v))
+			copy(cp, v)
+			out.Chains[k] = cp
+		}
+	}
+	if overlay.CooldownSeconds > 0 {
+		out.CooldownSeconds = overlay.CooldownSeconds
+	}
+	if overlay.MaxCooldownSeconds > 0 {
+		out.MaxCooldownSeconds = overlay.MaxCooldownSeconds
+	}
+	return out
+}
+
+func buildFallbackRouter(app *App, wfFallback config.FallbackConfig, env []string, errw io.Writer) *provider.FallbackRouter {
+	if app == nil || app.Registry == nil {
+		return nil
+	}
+	rtCfg := loadResolvedRuntimeConfig(app, wfFallback, false, env, errw)
+	return engine.NewFallbackRouter(app.Registry, rtCfg.Fallback, env)
+}
+
+func hasEnvKey(env []string, key string) bool {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyRuntimeEnvFlags propagates resolved ZDR and PII redaction settings from
+// runtime config onto provider env slices without clobbering explicit per-run
+// overrides.
+func applyRuntimeEnvFlags(env []string, rtCfg config.RuntimeConfig) []string {
+	out := env
+	if rtCfg.ZDR && !hasEnvKey(out, config.EnvZDR) {
+		out = append(append([]string(nil), out...), config.EnvZDR+"=1")
+	}
+	if rtCfg.RedactPII && !hasEnvKey(out, config.EnvRedactPII) {
+		out = append(append([]string(nil), out...), config.EnvRedactPII+"=1")
+	}
+	return out
+}
+
+// startOTelStreamExporter starts a live async OTLP/JSON StreamExporter on bus
+// when UTA_OTEL_PRESET or OTEL_EXPORTER_OTLP(_TRACES)_ENDPOINT is set. Returns
+// nil with zero goroutines when unset, and logs a clear warning to errw on
+// misconfigured presets without failing offline CLI usage.
+func startOTelStreamExporter(bus *trajectory.Bus, errw io.Writer) *otel.StreamExporter {
+	if bus == nil {
+		return nil
+	}
+	exp, err := otel.StartStreamExporterFromEnv(bus)
+	if err != nil {
+		if errw != nil {
+			fmt.Fprintln(errw, "warn: otel stream exporter:", err)
+		}
+		return nil
+	}
+	return exp
 }
 
 // preambleTarget adapts each engine/improve request struct to the unified
@@ -93,6 +250,8 @@ type preambleTarget interface {
 	setToolGate(g provider.ToolGate)
 	setVibe(vibe string)
 	setSurface(surface string)
+	envSlice() []string
+	setEnv(env []string)
 	preApproveList() []string
 	capabilityRules() (allowed, denied []string)
 	workdir() string
@@ -132,6 +291,8 @@ func (t *runPreambleTarget) setSurface(surface string) {
 	}
 }
 
+func (t *runPreambleTarget) envSlice() []string     { return t.req.Env }
+func (t *runPreambleTarget) setEnv(env []string)    { t.req.Env = env }
 func (t *runPreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
 
 func (t *runPreambleTarget) capabilityRules() (allowed, denied []string) {
@@ -176,6 +337,8 @@ func (t *resumePreambleTarget) setSurface(surface string) {
 	}
 }
 
+func (t *resumePreambleTarget) envSlice() []string     { return t.req.Env }
+func (t *resumePreambleTarget) setEnv(env []string)    { t.req.Env = env }
 func (t *resumePreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
 
 func (t *resumePreambleTarget) capabilityRules() (allowed, denied []string) {
@@ -222,6 +385,8 @@ func (t *improvePreambleTarget) setSurface(surface string) {
 	}
 }
 
+func (t *improvePreambleTarget) envSlice() []string     { return t.req.Env }
+func (t *improvePreambleTarget) setEnv(env []string)    { t.req.Env = env }
 func (t *improvePreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
 
 func (t *improvePreambleTarget) capabilityRules() (allowed, denied []string) {
@@ -280,6 +445,8 @@ func (t *auditPreambleTarget) setSurface(surface string) {
 	}
 }
 
+func (t *auditPreambleTarget) envSlice() []string     { return t.req.Env }
+func (t *auditPreambleTarget) setEnv(env []string)    { t.req.Env = env }
 func (t *auditPreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
 
 func (t *auditPreambleTarget) capabilityRules() (allowed, denied []string) {
@@ -354,6 +521,19 @@ func (t *missionPreambleTarget) setVibe(string) {}
 func (t *missionPreambleTarget) setSurface(surface string) {
 	if t.req != nil && t.req.Surface == "" && surface != "" {
 		t.req.Surface = surface
+	}
+}
+
+func (t *missionPreambleTarget) envSlice() []string {
+	if t.req == nil {
+		return nil
+	}
+	return t.req.Env
+}
+
+func (t *missionPreambleTarget) setEnv(env []string) {
+	if t.req != nil {
+		t.req.Env = env
 	}
 }
 
@@ -438,6 +618,19 @@ func (t *discussionPreambleTarget) setVibe(string) {}
 func (t *discussionPreambleTarget) setSurface(surface string) {
 	if t.req != nil && t.req.Surface == "" && surface != "" {
 		t.req.Surface = surface
+	}
+}
+
+func (t *discussionPreambleTarget) envSlice() []string {
+	if t.req == nil {
+		return nil
+	}
+	return t.req.Env
+}
+
+func (t *discussionPreambleTarget) setEnv(env []string) {
+	if t.req != nil {
+		t.req.Env = env
 	}
 }
 
@@ -601,8 +794,25 @@ func applyOrchestrationPreamble(
 		target.setVibe(vibe)
 	}
 
+	var targetEnv []string
+	if target != nil {
+		targetEnv = target.envSlice()
+	}
+	rtCfg := loadResolvedRuntimeConfig(cfg.App, config.FallbackConfig{}, false, targetEnv, errw)
+	if target != nil {
+		updatedEnv := applyRuntimeEnvFlags(targetEnv, rtCfg)
+		target.setEnv(updatedEnv)
+		targetEnv = updatedEnv
+	}
+	var fallbackRouter *provider.FallbackRouter
+	if cfg.App != nil && cfg.App.Registry != nil {
+		fallbackRouter = engine.NewFallbackRouter(cfg.App.Registry, rtCfg.Fallback, targetEnv)
+	}
+
 	var sent *sentinel.Sentinel
+	var otelExp *otel.StreamExporter
 	if cfg.Bus != nil {
+		otelExp = startOTelStreamExporter(cfg.Bus, errw)
 		sent = sentinel.NewSentinel(sentinel.Config{
 			BudgetWallClock: cfg.BudgetWallClock,
 			PublishOnBus:    cfg.Bus,
@@ -613,14 +823,17 @@ func applyOrchestrationPreamble(
 	}
 
 	return &orchestrationPreambleResult{
-		Mode:          mode,
-		EffectiveMode: effMode,
-		Surface:       surface,
-		Vibe:          vibe,
-		HITL:          hitlApprover,
-		ToolGate:      tg,
-		Sentinel:      sent,
-		MCPConfigPath: mcpConfigPath,
+		Mode:           mode,
+		EffectiveMode:  effMode,
+		Surface:        surface,
+		Vibe:           vibe,
+		HITL:           hitlApprover,
+		ToolGate:       tg,
+		Sentinel:       sent,
+		RuntimeConfig:  rtCfg,
+		FallbackRouter: fallbackRouter,
+		OTelExporter:   otelExp,
+		MCPConfigPath:  mcpConfigPath,
 	}, nil
 }
 

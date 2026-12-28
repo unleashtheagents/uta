@@ -76,7 +76,7 @@ func renderTranscript(msgs []nebiusChatMessage) string {
 
 // oneShot is a plain non-streaming chat completion used for side calls
 // (history compaction).
-func (p *chatProfile) oneShot(ctx context.Context, client *http.Client, apiKey, baseURL, model, system, user string, maxTokens int, effort string) (string, int64, int64, error) {
+func (p *chatProfile) oneShot(ctx context.Context, client *http.Client, apiKey, baseURL, model, system, user string, maxTokens int, effort string, env []string) (string, int64, int64, error) {
 	msgs := []nebiusChatMessage{}
 	if system != "" {
 		msgs = append(msgs, nebiusChatMessage{Role: "system", Content: system})
@@ -84,6 +84,7 @@ func (p *chatProfile) oneShot(ctx context.Context, client *http.Client, apiKey, 
 	msgs = append(msgs, nebiusChatMessage{Role: "user", Content: user})
 	chatReq := nebiusChatRequest{Model: model, Messages: msgs, ReasoningEffort: effort}
 	p.capOutput(&chatReq, maxTokens)
+	p.applyRequestOptions(&chatReq, env, baseURL, model)
 	body, err := json.Marshal(chatReq)
 	if err != nil {
 		return "", 0, 0, err
@@ -153,7 +154,7 @@ func (n *Nebius) compactHistory(ctx context.Context, client *http.Client, apiKey
 	summary, in, out, err := p.oneShot(compactCtx, client, apiKey, baseURL, model,
 		"You compact the earlier part of a conversation between a user and a coding agent so the agent can continue without it. Keep: the user's goals and constraints, decisions made, files and symbols touched, commands run and their outcomes, open questions, and anything the agent promised to do. Drop pleasantries and repeated tool output. Write dense prose or bullets, at most 600 words.",
 		"Conversation so far:\n\n"+renderTranscript(older)+"\n\nWrite the compacted summary.",
-		1200, p.offEffort)
+		1200, p.offEffort, opts.Env)
 	if err != nil || summary == "" {
 		if events != nil {
 			pl, _ := json.Marshal(map[string]any{"type": "history_compacted", "ok": false, "error": fmt.Sprint(err),

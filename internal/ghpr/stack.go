@@ -49,19 +49,46 @@ type WaveTask struct {
 	Needs []string
 }
 
+// WaveTaskSummary persists the outcome of one completed task inside a wave so
+// `uta pr stack resume` can inject upstream dependency outcomes into later
+// waves without re-executing already-completed waves.
+type WaveTaskSummary struct {
+	ID     string `json:"id"`
+	Title  string `json:"title,omitempty"`
+	Result string `json:"result,omitempty"`
+}
+
 // StackWave is one topological wave in a stacked PR workflow.
 type StackWave struct {
-	Index      int      `json:"index"`
-	Name       string   `json:"name"`
-	Branch     string   `json:"branch"`
-	BaseBranch string   `json:"base_branch"`
-	BaseOID    string   `json:"base_oid,omitempty"`
-	HeadOID    string   `json:"head_oid,omitempty"`
-	TaskIDs    []string `json:"task_ids"`
-	PRNumber   int      `json:"pr_number,omitempty"`
-	PRURL      string   `json:"pr_url,omitempty"`
-	PRState    string   `json:"pr_state,omitempty"`
-	SessionID  string   `json:"session_id,omitempty"`
+	Index         int                        `json:"index"`
+	Name          string                     `json:"name"`
+	Branch        string                     `json:"branch"`
+	BaseBranch    string                     `json:"base_branch"`
+	BaseOID       string                     `json:"base_oid,omitempty"`
+	HeadOID       string                     `json:"head_oid,omitempty"`
+	TaskIDs       []string                   `json:"task_ids"`
+	PRNumber      int                        `json:"pr_number,omitempty"`
+	PRURL         string                     `json:"pr_url,omitempty"`
+	PRState       string                     `json:"pr_state,omitempty"`
+	SessionID     string                     `json:"session_id,omitempty"`
+	Status        string                     `json:"status,omitempty"` // "" | "pending" | "committed" | "pushed" | "completed"
+	Pushed        bool                       `json:"pushed,omitempty"`
+	TaskSummaries map[string]WaveTaskSummary `json:"task_summaries,omitempty"`
+}
+
+// IsCompleted reports whether the wave has finished end-to-end (PR opened or
+// already merged/closed).
+func (w StackWave) IsCompleted() bool {
+	return strings.EqualFold(w.Status, "completed") ||
+		w.PRNumber > 0 ||
+		strings.TrimSpace(w.PRURL) != "" ||
+		strings.EqualFold(w.PRState, "MERGED") ||
+		strings.EqualFold(w.PRState, "CLOSED")
+}
+
+// IsPushed reports whether the wave's branch has already been pushed to origin.
+func (w StackWave) IsPushed() bool {
+	return w.Pushed || strings.EqualFold(w.Status, "pushed") || w.IsCompleted()
 }
 
 // Stack persists the branch chain and PR metadata for a stacked DAG workflow
@@ -70,11 +97,35 @@ type Stack struct {
 	ID         string      `json:"id"`
 	Goal       string      `json:"goal"`
 	Workflow   string      `json:"workflow,omitempty"`
+	Worker     string      `json:"worker,omitempty"`
+	PRTitle    string      `json:"pr_title,omitempty"`
+	VerifyCmd  string      `json:"verify_cmd,omitempty"`
+	Draft      bool        `json:"draft,omitempty"`
 	BaseBranch string      `json:"base_branch"`
 	BaseTip    string      `json:"base_tip,omitempty"`
 	CreatedAt  time.Time   `json:"created_at"`
 	UpdatedAt  time.Time   `json:"updated_at"`
 	Waves      []StackWave `json:"waves"`
+}
+
+// HasDirtyWorkingTree reports whether `git status --porcelain` output contains
+// any uncommitted user changes, ignoring untracked `.uta/` metadata files.
+func HasDirtyWorkingTree(statusPorcelain string) bool {
+	for _, raw := range strings.Split(statusPorcelain, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "?? ") {
+			path := strings.TrimSpace(strings.TrimPrefix(line, "?? "))
+			path = strings.Trim(path, `"`)
+			if path == ".uta" || strings.HasPrefix(path, ".uta/") {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // CreatePROpts configures gh pr create.
@@ -293,9 +344,24 @@ func SaveStack(workdir string, st *Stack) error {
 	data = append(data, '\n')
 
 	dst := StackPath(workdir, st.ID)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, st.ID+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp stack %s: %w", st.ID, err)
+	}
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
 		return fmt.Errorf("write stack %s: %w", st.ID, err)
+	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod stack %s: %w", st.ID, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close stack %s: %w", st.ID, err)
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
@@ -400,12 +466,13 @@ func CascadeRebase(ctx context.Context, workdir string, st *Stack, dryRun bool, 
 	}
 
 	origBranch := ""
+	persistPerWave := false
 	if !dryRun {
 		status, err := gitFn(ctx, workdir, "status", "--porcelain")
 		if err != nil {
 			return nil, fmt.Errorf("git status: %w", err)
 		}
-		if strings.TrimSpace(status) != "" {
+		if HasDirtyWorkingTree(status) {
 			return nil, errors.New("working tree has uncommitted changes; commit or stash them before rebasing stack")
 		}
 		b, err := gitFn(ctx, workdir, "rev-parse", "--abbrev-ref", "HEAD")
@@ -417,12 +484,20 @@ func CascadeRebase(ctx context.Context, workdir string, st *Stack, dryRun bool, 
 				_, _ = gitFn(ctx, workdir, "checkout", origBranch)
 			}
 		}()
+		if strings.TrimSpace(st.ID) != "" {
+			if _, statErr := os.Stat(StackPath(workdir, st.ID)); statErr == nil {
+				persistPerWave = true
+			}
+		}
 	}
 
 	parentBranch := st.BaseBranch
 	parentTip, err := gitFn(ctx, workdir, "rev-parse", "--verify", parentBranch)
 	if err != nil {
 		return nil, fmt.Errorf("resolve base branch %q: %w", parentBranch, err)
+	}
+	if !dryRun {
+		st.BaseTip = parentTip
 	}
 
 	var steps []CascadeStep
@@ -463,8 +538,14 @@ func CascadeRebase(ctx context.Context, workdir string, st *Stack, dryRun bool, 
 
 		if !needsRebase && !retargeted {
 			if !dryRun {
+				changed := w.HeadOID != headOID || w.BaseOID != parentTip
 				w.HeadOID = headOID
 				w.BaseOID = parentTip
+				if changed && persistPerWave {
+					if serr := SaveStack(workdir, st); serr != nil {
+						return steps, fmt.Errorf("persist stack after wave %d: %w", w.Index, serr)
+					}
+				}
 			}
 			parentBranch = w.Branch
 			parentTip = headOID
@@ -512,6 +593,11 @@ func CascadeRebase(ctx context.Context, workdir string, st *Stack, dryRun bool, 
 		w.BaseBranch = parentBranch
 		w.BaseOID = parentTip
 		w.HeadOID = newHeadOID
+		if persistPerWave {
+			if serr := SaveStack(workdir, st); serr != nil {
+				return steps, fmt.Errorf("persist stack after wave %d: %w", w.Index, serr)
+			}
+		}
 		steps = append(steps, CascadeStep{
 			WaveIndex:     w.Index,
 			Branch:        w.Branch,
@@ -533,6 +619,11 @@ func CascadeRebase(ctx context.Context, workdir string, st *Stack, dryRun bool, 
 		baseTip, berr := gitFn(ctx, workdir, "rev-parse", "--verify", st.BaseBranch)
 		if berr == nil {
 			st.BaseTip = baseTip
+		}
+		if persistPerWave {
+			if serr := SaveStack(workdir, st); serr != nil {
+				return steps, fmt.Errorf("persist stack after cascade: %w", serr)
+			}
 		}
 	}
 	return steps, nil

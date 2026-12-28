@@ -340,3 +340,179 @@ func TestGate_Async_WritesPendingPointer(t *testing.T) {
 		t.Fatalf("pending.json pointer never appeared in %s", sessionDir)
 	}
 }
+
+func TestListPending_ConcurrentRequestsInSameSession_IndependentApproveAndDeny(t *testing.T) {
+	dir := t.TempDir()
+	g := &Gate{
+		StateDir:   dir,
+		ForceAsync: true,
+		Stdin:      bytes.NewBufferString(""),
+		Stderr:     &bytes.Buffer{},
+		AsyncPoll:  15 * time.Millisecond,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	type res struct {
+		d   Decision
+		err error
+	}
+	ch1 := make(chan res, 1)
+	ch2 := make(chan res, 1)
+
+	go func() {
+		d, err := g.Request(ctx, Request{
+			SessionID:  "S-CONC",
+			SubtaskID:  "sub-1",
+			Action:     "tool_call",
+			Severity:   "high",
+			PromptText: "approve first action?",
+		})
+		ch1 <- res{d: d, err: err}
+	}()
+	go func() {
+		d, err := g.Request(ctx, Request{
+			SessionID:  "S-CONC",
+			SubtaskID:  "sub-2",
+			Action:     "budget_threshold",
+			Severity:   "medium",
+			PromptText: "approve second action?",
+		})
+		ch2 <- res{d: d, err: err}
+	}()
+
+	// Wait until ListPending observes BOTH concurrent pending actions in S-CONC.
+	deadline := time.Now().Add(2 * time.Second)
+	var listed []*Pending
+	for time.Now().Before(deadline) {
+		p, err := ListPending(dir)
+		if err != nil {
+			t.Fatalf("ListPending: %v", err)
+		}
+		if len(p) == 2 {
+			listed = p
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(listed) != 2 {
+		t.Fatalf("expected 2 concurrent pending requests in S-CONC, got %d: %+v", len(listed), listed)
+	}
+
+	var firstAction, secondAction *Pending
+	for _, p := range listed {
+		if p.SessionID != "S-CONC" {
+			t.Fatalf("unexpected session %q", p.SessionID)
+		}
+		switch p.SubtaskID {
+		case "sub-1":
+			firstAction = p
+		case "sub-2":
+			secondAction = p
+		}
+	}
+	if firstAction == nil || secondAction == nil || firstAction.ActionID == secondAction.ActionID {
+		t.Fatalf("expected two distinct pending actions, got %+v", listed)
+	}
+
+	sessionDir := SessionDir(dir, "S-CONC")
+	got1, err := ReadPendingAction(sessionDir, firstAction.ActionID)
+	if err != nil || got1 == nil || got1.Prompt != "approve first action?" {
+		t.Fatalf("ReadPendingAction(first) = (%+v, %v)", got1, err)
+	}
+	got2, err := ReadPendingAction(sessionDir, secondAction.ActionID)
+	if err != nil || got2 == nil || got2.Prompt != "approve second action?" {
+		t.Fatalf("ReadPendingAction(second) = (%+v, %v)", got2, err)
+	}
+
+	// Approve action 1 first; action 2 must remain discoverable via ListPending and ReadPending.
+	if err := WriteApproval(sessionDir, firstAction.ActionID); err != nil {
+		t.Fatalf("WriteApproval(first): %v", err)
+	}
+	r1 := <-ch1
+	if r1.err != nil || !r1.d.Approved || r1.d.ActionID != firstAction.ActionID {
+		t.Fatalf("first action result = %+v, want approved", r1)
+	}
+
+	// Wait briefly for action 1 defer cleanup, then verify action 2 is still visible.
+	remDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(remDeadline) {
+		p, err := ListPending(dir)
+		if err == nil && len(p) == 1 && p[0].ActionID == secondAction.ActionID {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rem, err := ListPending(dir)
+	if err != nil || len(rem) != 1 || rem[0].ActionID != secondAction.ActionID {
+		t.Fatalf("remaining ListPending = (%+v, %v), want only secondAction %s", rem, err, secondAction.ActionID)
+	}
+	newest, err := ReadPending(sessionDir)
+	if err != nil || newest == nil || newest.ActionID != secondAction.ActionID {
+		t.Fatalf("ReadPending after first completed = (%+v, %v), want %s", newest, err, secondAction.ActionID)
+	}
+
+	// Deny action 2 independently with a reason.
+	if err := WriteDenial(sessionDir, secondAction.ActionID, "budget too high"); err != nil {
+		t.Fatalf("WriteDenial(second): %v", err)
+	}
+	r2 := <-ch2
+	if r2.err != nil || r2.d.Approved || r2.d.ActionID != secondAction.ActionID || !strings.Contains(r2.d.Reason, "budget too high") {
+		t.Fatalf("second action result = %+v, want denied with reason", r2)
+	}
+}
+
+func TestReadPending_NewestPerActionAndLegacyFallback(t *testing.T) {
+	stateDir := t.TempDir()
+	sessionDir := SessionDir(stateDir, "S-ORDER")
+
+	older := Pending{
+		ActionID:    "act-older",
+		SessionID:   "S-ORDER",
+		Action:      "tool_call",
+		Prompt:      "older",
+		RequestedAt: "2026-01-01T10:00:00Z",
+	}
+	newer := Pending{
+		ActionID:    "act-newer",
+		SessionID:   "S-ORDER",
+		Action:      "tool_call",
+		Prompt:      "newer",
+		RequestedAt: "2026-01-01T10:05:00Z",
+	}
+	if err := WritePending(sessionDir, newer); err != nil {
+		t.Fatalf("WritePending(newer): %v", err)
+	}
+	// Write older second so pending.json pointer gets overwritten with older —
+	// ReadPending must still pick newer by RequestedAt, and ListPending must return both.
+	if err := WritePending(sessionDir, older); err != nil {
+		t.Fatalf("WritePending(older): %v", err)
+	}
+
+	got, err := ReadPending(sessionDir)
+	if err != nil || got == nil || got.ActionID != "act-newer" {
+		t.Fatalf("ReadPending = (%+v, %v), want act-newer", got, err)
+	}
+
+	// Also plant a stale legacy pending.json pointing to a removed action;
+	// ListPending must ignore legacy pending.json whenever per-action files exist.
+	staleBody, _ := json.Marshal(Pending{ActionID: "act-stale-legacy", SessionID: "S-ORDER", Action: "x"})
+	if err := os.WriteFile(filepath.Join(sessionDir, "pending.json"), staleBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	all, err := ListPending(stateDir)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ListPending = (%+v, %v), want 2 per-action entries", all, err)
+	}
+	if all[0].ActionID != "act-older" || all[1].ActionID != "act-newer" {
+		t.Errorf("unexpected order/entries: %+v", all)
+	}
+
+	// ReadPendingAction rejects traversal and returns (nil, nil) for missing action.
+	if _, err := ReadPendingAction(sessionDir, "../escape"); err == nil {
+		t.Error("expected error on path traversal actionID")
+	}
+	if missing, err := ReadPendingAction(sessionDir, "does-not-exist"); err != nil || missing != nil {
+		t.Errorf("ReadPendingAction(missing) = (%+v, %v), want (nil, nil)", missing, err)
+	}
+}

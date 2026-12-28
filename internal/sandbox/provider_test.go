@@ -64,6 +64,8 @@ func TestProviderSectionErrors(t *testing.T) {
 		"empty name":            "providers: {'': {read: [x]}}\n",
 		"name with spaces":      "providers: {' cli': {read: [x]}}\n",
 		"empty system":          "providers: {cli: {systems: ['']}}\n",
+		"empty keychain env":    "providers: {cli: {keychain_unless_env: ['']}}\n",
+		"bad keychain env":      "providers: {cli: {keychain_unless_env: ['A=B']}}\n",
 		"mode is not for one":   "providers: {cli: {mode: off}}\n",
 		"profile line, no (":    "seatbelt: ['allow default']\n",
 		"profile line, open":    "seatbelt: ['(allow file-read* (subpath \"/x\")']\n",
@@ -335,78 +337,418 @@ func TestProviderStatusAndExplain(t *testing.T) {
 	}
 }
 
-// The sections uta comes with, checked as rules: what each CLI may write is
-// its state and not its settings, which it reads later outside the sandbox
-// and which can name programs to run.
+// The sections uta comes with, checked as rules on both darwin and linux:
+// what each CLI may write is its state and not its settings, which it reads
+// later outside the sandbox and which can name programs to run.
 func TestBuiltInProviderSections(t *testing.T) {
-	home := tree(t, ".claude/settings.json", ".claude/projects/p/s.jsonl", ".claude/plugins/x", ".claude.json",
+	home := tree(t,
+		".claude/settings.json", ".claude/projects/p/s.jsonl", ".claude/plugins/x", ".claude/.credentials.json", ".claude.json",
+		".config/claude/config.json",
+		".codex/config.toml", ".codex/AGENTS.md", ".codex/instructions.md", ".codex/skills/s/SKILL.md", ".codex/rules/r.rules",
+		".codex/sessions/2026/rollout.jsonl", ".codex/auth.json", ".codex/state_5.sqlite", ".codex/log/codex.log",
+		".config/codex/config.toml",
+		".gemini/settings.json", ".gemini/GEMINI.md", ".gemini/extensions/e/ext.json", ".gemini/skills/s/SKILL.md",
+		".gemini/tmp/proj/chats/session.json", ".gemini/oauth_creds.json", ".gemini/history/h",
+		".config/gemini/settings.json",
 		".gemini/antigravity-cli/settings.json", ".gemini/antigravity-cli/bin/agentapi", ".gemini/antigravity-cli/conversations/c",
-		".gemini/settings.json", ".ssh/id", "Library/Keychains/login.keychain-db")
-	work := tree(t, "a.txt")
-	scope := Scope{Workdir: work, UserHome: home, UTAHome: filepath.Join(home, ".uta")}
+		".gemini/antigravity-cli/oauth_creds.json", ".antigravity/config.json", ".config/antigravity/config.json",
+		".config/gh/hosts.yml", ".config/gcloud/credentials.db", ".local/share/keyrings/login.keyring",
+		".cargo/credentials.toml", ".cargo/bin/codex", ".npmrc",
+		".ssh/id", "Library/Keychains/login.keychain-db")
+	work := tree(t, "a.txt", ".git/hooks/pre-commit", ".git/config")
+	tmpDir := tree(t, "tmp/")
+	cacheDir := filepath.Join(home, ".uta", "sandbox-cache")
+	scope := Scope{Workdir: work, UserHome: home, UTAHome: filepath.Join(home, ".uta"), Tmp: tmpDir, Cache: cacheDir}
 	at := func(rel string) string { return filepath.Join(home, filepath.FromSlash(rel)) }
 
-	for name, c := range map[string]struct {
-		writable, readOnly []string
-	}{
+	type providerExpect struct {
+		writable         []string
+		darwinWritable   []string
+		readOnly         []string
+		hidden           []string
+		keepEnv          []string
+		dropEnv          []string
+		wantKeychainCond bool
+	}
+
+	cases := map[string]providerExpect{
 		"claude": {
-			writable: []string{".claude/projects/p/s.jsonl", ".claude/projects/new/x", ".claude/todos/t.json", "Library/Keychains/login.keychain-db"},
-			readOnly: []string{".claude/settings.json", ".claude/settings.local.json", ".claude/plugins/x", ".claude/skills/s/SKILL.md", ".claude/CLAUDE.md", ".claude.json", ".claude.json.tmp.1.x"},
+			writable: []string{
+				".claude/projects/p/s.jsonl", ".claude/projects/new/x", ".claude/todos/t.json",
+				".claude/.credentials.json", ".cache/claude/c", ".cache/claude-cli-nodejs/c", ".local/state/claude/s",
+			},
+			darwinWritable: []string{"Library/Keychains/login.keychain-db"},
+			readOnly: []string{
+				".claude/settings.json", ".claude/settings.local.json", ".claude/plugins/x",
+				".claude/skills/s/SKILL.md", ".claude/CLAUDE.md", ".claude.json", ".claude.json.tmp.1.x",
+				".config/claude/config.json",
+			},
+			hidden: []string{
+				".ssh/id", ".uta/credentials.env", ".config/gh/hosts.yml", ".config/gcloud/credentials.db",
+				".local/share/keyrings/login.keyring", ".npmrc", ".cargo/credentials.toml",
+				".codex/auth.json", ".config/codex/config.toml", ".gemini/settings.json",
+				".config/gemini/settings.json", ".antigravity/config.json",
+			},
+			keepEnv:          []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"},
+			dropEnv:          []string{"OPENAI_API_KEY", "GEMINI_API_KEY", "AWS_SECRET_ACCESS_KEY"},
+			wantKeychainCond: true,
 		},
 		"agy": {
-			writable: []string{".gemini/antigravity-cli/conversations/c", ".gemini/antigravity-cli/history.jsonl", "Library/Keychains/login.keychain-db"},
-			readOnly: []string{".gemini/antigravity-cli/settings.json", ".gemini/antigravity-cli/bin/agentapi", ".gemini/antigravity-cli/mcp/x", ".gemini/settings.json", ".gemini/GEMINI.md"},
+			writable: []string{
+				".gemini/antigravity-cli/conversations/c", ".gemini/antigravity-cli/history.jsonl",
+				".gemini/antigravity-cli/oauth_creds.json", ".cache/antigravity/c", ".local/state/antigravity/s",
+			},
+			darwinWritable: []string{"Library/Keychains/login.keychain-db"},
+			readOnly: []string{
+				".gemini/antigravity-cli/settings.json", ".gemini/antigravity-cli/bin/agentapi",
+				".gemini/antigravity-cli/mcp/x", ".gemini/settings.json", ".gemini/GEMINI.md",
+				".antigravity/config.json", ".config/antigravity/config.json",
+			},
+			hidden: []string{
+				".ssh/id", ".uta/credentials.env", ".config/gh/hosts.yml", ".local/share/keyrings/login.keyring",
+				".claude/settings.json", ".codex/auth.json", ".config/codex/config.toml", ".config/gemini/settings.json",
+			},
+			dropEnv: []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY"},
 		},
-	} {
+		"codex": {
+			writable: []string{
+				".codex/sessions/2026/rollout.jsonl", ".codex/sessions/new/s.jsonl",
+				".codex/log/codex.log", ".codex/auth.json", ".codex/state_5.sqlite",
+				".codex/history.jsonl", ".cache/codex/c", ".local/state/codex/s",
+			},
+			darwinWritable: []string{"Library/Keychains/login.keychain-db"},
+			readOnly: []string{
+				".codex/config.toml", ".codex/AGENTS.md", ".codex/instructions.md",
+				".codex/skills/s/SKILL.md", ".codex/rules/r.rules", ".config/codex/config.toml",
+				".cargo/bin/codex",
+			},
+			hidden: []string{
+				".ssh/id", ".uta/credentials.env", ".config/gh/hosts.yml", ".config/gcloud/credentials.db",
+				".local/share/keyrings/login.keyring", ".npmrc", ".cargo/credentials.toml",
+				".claude/settings.json", ".config/claude/config.json",
+				".gemini/settings.json", ".config/gemini/settings.json", ".antigravity/config.json",
+			},
+			keepEnv:          []string{"OPENAI_API_KEY", "CODEX_API_KEY"},
+			dropEnv:          []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY", "AWS_SECRET_ACCESS_KEY"},
+			wantKeychainCond: true,
+		},
+		"gemini": {
+			writable: []string{
+				".gemini/tmp/proj/chats/session.json", ".gemini/tmp/new/x",
+				".gemini/history/h", ".gemini/logs/l", ".gemini/oauth_creds.json",
+				".gemini/google_accounts.json", ".cache/gemini/c", ".local/state/gemini/s",
+			},
+			darwinWritable: []string{"Library/Keychains/login.keychain-db"},
+			readOnly: []string{
+				".gemini/settings.json", ".gemini/GEMINI.md", ".gemini/extensions/e/ext.json",
+				".gemini/skills/s/SKILL.md", ".config/gemini/settings.json",
+			},
+			hidden: []string{
+				".ssh/id", ".uta/credentials.env", ".config/gh/hosts.yml", ".config/gcloud/credentials.db",
+				".local/share/keyrings/login.keyring", ".npmrc", ".cargo/credentials.toml",
+				".claude/settings.json", ".config/claude/config.json",
+				".codex/auth.json", ".config/codex/config.toml",
+				".antigravity/config.json", ".gemini/antigravity-cli/settings.json",
+			},
+			keepEnv:          []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"},
+			dropEnv:          []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY"},
+			wantKeychainCond: true,
+		},
+	}
+
+	for name, c := range cases {
 		r := DefaultRules()
 		section := r.Providers[name]
 		if section == nil {
 			t.Fatalf("no built-in section for %s", name)
 		}
-		if len(section.Systems) == 0 {
-			t.Errorf("%s: the section names no system; it must name the ones it was tried on", name)
+		if !contains(section.Systems, "darwin") || !contains(section.Systems, "linux") {
+			t.Errorf("%s: systems = %v, want both darwin and linux", name, section.Systems)
 		}
-		// Checked as rules on any system: the test is about what they say.
-		section.Systems = []string{runtime.GOOS}
-		own, why := r.forProvider(name)
-		if own == nil {
-			t.Fatal(name, why)
+		if own, why := r.forProviderOn(name, "windows"); own != nil || !strings.Contains(why, "windows") {
+			t.Errorf("%s on windows: got (%v, %q), want nil with reason", name, own, why)
 		}
-		p := own.resolve(scope, nil)
-		if p.Network != NetworkFull {
-			t.Errorf("%s: network = %s; the CLI has to reach its service", name, p.Network)
-		}
-		for _, rel := range c.writable {
-			if !p.Writable(p.Resolve(at(rel))) {
-				t.Errorf("%s: cannot write its own %s", name, rel)
-			}
-		}
-		for _, rel := range c.readOnly {
-			target := p.Resolve(at(rel))
-			if !p.Readable(target) || p.Writable(target) {
-				t.Errorf("%s: %s must be readable and not writable: read=%v write=%v", name, rel, p.Readable(target), p.Writable(target))
-			}
-		}
-		// The rules for commands still hold for the CLI.
-		for _, target := range []string{at(".ssh/id"), at(".uta/credentials.env")} {
-			if p.Readable(p.Resolve(target)) {
-				t.Errorf("%s: can read %s", name, target)
-			}
-		}
-		for _, target := range []string{filepath.Join(work, ".uta", "permissions.yaml"), at("elsewhere.txt")} {
-			if p.Writable(p.Resolve(target)) {
-				t.Errorf("%s: can write %s", name, target)
-			}
-		}
-		if !p.Writable(filepath.Join(work, "new.txt")) {
-			t.Errorf("%s: cannot write the working directory", name)
+
+		for _, goos := range []string{"darwin", "linux"} {
+			t.Run(name+"/"+goos, func(t *testing.T) {
+				own, why := r.forProviderOn(name, goos)
+				if own == nil {
+					t.Fatalf("forProviderOn(%s, %s) failed: %s", name, goos, why)
+				}
+				// Interactive OAuth session (no API-key env vars set).
+				p := own.resolve(scope, nil)
+				if p.Network != NetworkFull {
+					t.Errorf("%s/%s: network = %s; the CLI has to reach its service", name, goos, p.Network)
+				}
+				for _, rel := range c.writable {
+					if !p.Writable(p.Resolve(at(rel))) {
+						t.Errorf("%s/%s: cannot write its own %s", name, goos, rel)
+					}
+				}
+				for _, rel := range c.darwinWritable {
+					target := p.Resolve(at(rel))
+					if goos == "darwin" {
+						if !p.Writable(target) {
+							t.Errorf("%s/%s: interactive OAuth session cannot write %s", name, goos, rel)
+						}
+					} else if c.wantKeychainCond && (p.Readable(target) || p.Writable(target)) {
+						t.Errorf("%s/%s: macOS Keychain path %s must stay hidden on linux", name, goos, rel)
+					}
+				}
+				for _, rel := range c.readOnly {
+					target := p.Resolve(at(rel))
+					if !p.Readable(target) || p.Writable(target) {
+						t.Errorf("%s/%s: %s must be readable and not writable: read=%v write=%v", name, goos, rel, p.Readable(target), p.Writable(target))
+					}
+				}
+				for _, rel := range c.hidden {
+					if p.Readable(p.Resolve(at(rel))) {
+						t.Errorf("%s/%s: can read hidden %s", name, goos, rel)
+					}
+				}
+				for _, target := range []string{
+					filepath.Join(work, ".uta", "permissions.yaml"),
+					filepath.Join(work, ".git", "hooks", "pre-commit"),
+					filepath.Join(work, ".git", "config"),
+					at("elsewhere.txt"),
+				} {
+					if p.Writable(p.Resolve(target)) {
+						t.Errorf("%s/%s: can write %s", name, goos, target)
+					}
+				}
+				if !p.Writable(filepath.Join(work, "new.txt")) {
+					t.Errorf("%s/%s: cannot write the working directory", name, goos)
+				}
+				if !p.Writable(filepath.Join(tmpDir, "scratch")) || !p.Writable(filepath.Join(cacheDir, "xdg", "x")) {
+					t.Errorf("%s/%s: cannot write private tmp or cache", name, goos)
+				}
+
+				// Verify provider keeps its own API keys and drops other providers' secrets.
+				var sampleEnv []string
+				for _, k := range c.keepEnv {
+					sampleEnv = append(sampleEnv, k+"=secret-"+k)
+				}
+				for _, k := range c.dropEnv {
+					sampleEnv = append(sampleEnv, k+"=secret-"+k)
+				}
+				pWithEnv := own.resolve(scope, sampleEnv)
+				envMap := map[string]string{}
+				for _, kv := range pWithEnv.Env {
+					k, v, _ := strings.Cut(kv, "=")
+					envMap[k] = v
+				}
+				for _, k := range c.keepEnv {
+					if envMap[k] != "secret-"+k {
+						t.Errorf("%s/%s: dropped its own key %s", name, goos, k)
+					}
+				}
+				for _, k := range c.dropEnv {
+					if _, leaked := envMap[k]; leaked {
+						t.Errorf("%s/%s: leaked unrelated secret %s", name, goos, k)
+					}
+				}
+				if envMap["TMPDIR"] != tmpDir {
+					t.Errorf("%s/%s: TMPDIR = %q, want %q", name, goos, envMap["TMPDIR"], tmpDir)
+				}
+				if envMap["XDG_CACHE_HOME"] != filepath.Join(cacheDir, "xdg") {
+					t.Errorf("%s/%s: XDG_CACHE_HOME = %q", name, goos, envMap["XDG_CACHE_HOME"])
+				}
+			})
 		}
 	}
-	// A command is given none of it.
+
+	// An ordinary command is given none of the providers' credential dirs.
 	commands := DefaultRules().resolve(scope, nil)
-	for _, rel := range []string{".claude/settings.json", ".gemini/settings.json", "Library/Keychains/login.keychain-db"} {
+	for _, rel := range []string{
+		".claude/settings.json", ".config/claude/config.json",
+		".codex/auth.json", ".config/codex/config.toml",
+		".gemini/settings.json", ".config/gemini/settings.json",
+		".antigravity/config.json", ".config/antigravity/config.json",
+		"Library/Keychains/login.keychain-db",
+	} {
 		if commands.Readable(at(rel)) {
 			t.Errorf("a command can read %s", rel)
 		}
+	}
+}
+
+// Keychain access on macOS is omitted whenever an explicit provider API-key
+// or token env var is set (CI / API-key sessions), and preserved when absent
+// (interactive OAuth login sessions).
+func TestProviderKeychainTightening(t *testing.T) {
+	home := tree(t, "Library/Keychains/login.keychain-db")
+	work := tree(t, "a.txt")
+	scope := Scope{Workdir: work, UserHome: home, UTAHome: filepath.Join(home, ".uta"), Tmp: tree(t, "t/")}
+	keychainDir := filepath.Join(home, "Library", "Keychains")
+	keychainDB := filepath.Join(keychainDir, "login.keychain-db")
+
+	for _, tc := range []struct {
+		provider   string
+		envVars    []string
+		unrelated  string
+	}{
+		{"claude", []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}, "OPENAI_API_KEY"},
+		{"codex", []string{"OPENAI_API_KEY", "CODEX_API_KEY"}, "ANTHROPIC_API_KEY"},
+		{"gemini", []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}, "OPENAI_API_KEY"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			own, why := DefaultRules().forProviderOn(tc.provider, "darwin")
+			if own == nil {
+				t.Fatalf("forProviderOn(%s, darwin): %s", tc.provider, why)
+			}
+
+			// 1. No API-key env var -> Keychain RW preserved for interactive OAuth.
+			oauthPol := own.resolve(scope, []string{"PATH=/usr/bin"})
+			if !oauthPol.Readable(keychainDB) || !oauthPol.Writable(keychainDB) {
+				t.Errorf("interactive OAuth: expected Keychain RW, got read=%v write=%v",
+					oauthPol.Readable(keychainDB), oauthPol.Writable(keychainDB))
+			}
+			oauthProf := seatbeltProfile(oauthPol)
+			wantAllowR := "(allow file-read* (subpath " + seatbeltQuote(keychainDir) + "))"
+			wantAllowW := "(allow file-write* (subpath " + seatbeltQuote(keychainDir) + "))"
+			if !strings.Contains(oauthProf, wantAllowR) || !strings.Contains(oauthProf, wantAllowW) {
+				t.Errorf("interactive OAuth seatbelt profile missing Keychain RW:\n%s", oauthProf)
+			}
+			if exp := oauthPol.Explain(keychainDB); !exp.Write.Allowed || exp.Write.Rule == nil || exp.Write.Rule.Source != "built-in rules, providers."+tc.provider {
+				t.Errorf("interactive OAuth explain = %+v", exp.Write)
+			}
+
+			// 2. Empty / whitespace env var or unrelated key does NOT drop Keychain.
+			for _, base := range [][]string{
+				{tc.envVars[0] + "="},
+				{tc.envVars[0] + "=   "},
+				{tc.envVars[0] + "=sk-first", tc.envVars[0] + "="},
+				{tc.unrelated + "=sk-other"},
+			} {
+				pol := own.resolve(scope, base)
+				if !pol.Readable(keychainDB) || !pol.Writable(keychainDB) {
+					t.Errorf("base %v should preserve Keychain RW, got read=%v write=%v",
+						base, pol.Readable(keychainDB), pol.Writable(keychainDB))
+				}
+			}
+
+			// 3. Each explicit API-key / token env var omits Keychain RW completely.
+			for _, envVar := range tc.envVars {
+				apiPol := own.resolve(scope, []string{envVar + "=sk-test-token"})
+				if apiPol.Readable(keychainDB) || apiPol.Writable(keychainDB) {
+					t.Errorf("%s set: Keychain must be denied, got read=%v write=%v",
+						envVar, apiPol.Readable(keychainDB), apiPol.Writable(keychainDB))
+				}
+				apiProf := seatbeltProfile(apiPol)
+				wantDenyR := "(deny file-read* (subpath " + seatbeltQuote(keychainDir) + "))"
+				wantDenyW := "(deny file-write* (subpath " + seatbeltQuote(keychainDir) + "))"
+				if !strings.Contains(apiProf, wantDenyR) || !strings.Contains(apiProf, wantDenyW) {
+					t.Errorf("%s set: seatbelt profile must deny Keychain:\n%s", envVar, apiProf)
+				}
+				if strings.Contains(apiProf, wantAllowW) {
+					t.Errorf("%s set: seatbelt profile still allows Keychain write:\n%s", envVar, apiProf)
+				}
+				exp := apiPol.Explain(keychainDB)
+				if exp.Read.Allowed || exp.Write.Allowed || exp.Read.Rule == nil || exp.Read.Rule.Source != "built-in rules" {
+					t.Errorf("%s set: explain = %+v, want denied by built-in rules", envVar, exp)
+				}
+			}
+		})
+	}
+
+	// Trusted user overrides work in both directions:
+	// - deny_read closes Keychain even without API key
+	// - explicit read/write opens Keychain even with API key
+	// - keychain_unless_env: [] disables conditional Keychain
+	denyRules, _ := mustRules(t, "providers: {claude: {deny_read: ['~/Library/Keychains']}}\n").forProviderOn("claude", "darwin")
+	if denyPol := denyRules.resolve(scope, nil); denyPol.Readable(keychainDB) || denyPol.Writable(keychainDB) {
+		t.Error("trusted user deny_read ~/Library/Keychains did not close conditional Keychain")
+	}
+	allowRules, _ := mustRules(t, "providers: {claude: {read: ['~/Library/Keychains'], write: ['~/Library/Keychains']}}\n").forProviderOn("claude", "darwin")
+	if allowPol := allowRules.resolve(scope, []string{"ANTHROPIC_API_KEY=sk-test"}); !allowPol.Readable(keychainDB) || !allowPol.Writable(keychainDB) {
+		t.Error("trusted user explicit read/write ~/Library/Keychains did not override API-key omission")
+	}
+	clearRules, _ := mustRules(t, "providers: {claude: {keychain_unless_env: []}}\n").forProviderOn("claude", "darwin")
+	if clearPol := clearRules.resolve(scope, nil); clearPol.Readable(keychainDB) || clearPol.Writable(keychainDB) {
+		t.Error("trusted user keychain_unless_env: [] did not disable conditional Keychain")
+	}
+}
+
+func TestSandboxProviderKeychainEnvIntegration(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("end-to-end macOS Keychain integration via Sandbox.Provider/StatusFor/ExplainFor runs on darwin")
+	}
+	home := tree(t, "Library/Keychains/login.keychain-db")
+	work := tree(t, "a.txt")
+	t.Setenv("HOME", home)
+	for _, k := range []string{
+		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+		"OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+	} {
+		t.Setenv(k, "")
+	}
+
+	fakeBackend(t, backend{name: backendSeatbelt, bin: seatbeltPath})
+	selfTestMu.Lock()
+	selfTestDone[seatbeltPath] = nil
+	selfTestMu.Unlock()
+	t.Cleanup(func() { selfTestMu.Lock(); delete(selfTestDone, seatbeltPath); selfTestMu.Unlock() })
+
+	sb := New(Options{UTAHome: tree(t, "x")})
+	defer sb.Close()
+	keychainDir := filepath.Join(home, "Library", "Keychains")
+	keychainDB := filepath.Join(keychainDir, "login.keychain-db")
+
+	for _, tc := range []struct {
+		provider string
+		apiKey   string
+	}{
+		{"claude", "ANTHROPIC_API_KEY"},
+		{"codex", "OPENAI_API_KEY"},
+		{"gemini", "GEMINI_API_KEY"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			// Without API key: StatusFor / ExplainFor / Provider allow Keychain RW.
+			stOAuth, err := sb.StatusFor(tc.provider, work, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !contains(stOAuth.Writable, keychainDir) {
+				t.Errorf("without %s: StatusFor.Writable missing Keychains: %v", tc.apiKey, stOAuth.Writable)
+			}
+			expOAuth, err := sb.ExplainFor(tc.provider, work, nil, keychainDB)
+			if err != nil || !expOAuth[0].Write.Allowed {
+				t.Errorf("without %s: ExplainFor = %+v, %v", tc.apiKey, expOAuth, err)
+			}
+			cmdOAuth, err := sb.Provider(context.Background(), tc.provider, work, nil, tc.provider)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cmdOAuth.Release()
+			if !strings.Contains(strings.Join(cmdOAuth.Args, " "), "(allow file-write* (subpath "+seatbeltQuote(keychainDir)+"))") {
+				t.Errorf("without %s: Provider seatbelt args missing Keychain write allow", tc.apiKey)
+			}
+
+			// With API key: StatusFor / ExplainFor / Provider hide Keychain.
+			env := []string{tc.apiKey + "=sk-ci-key"}
+			stAPI, err := sb.StatusFor(tc.provider, work, env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if contains(stAPI.Writable, keychainDir) || !contains(stAPI.Hidden, keychainDir) {
+				t.Errorf("with %s: expected Keychains hidden (not writable), writable=%v hidden=%v", tc.apiKey, stAPI.Writable, stAPI.Hidden)
+			}
+			expAPI, err := sb.ExplainFor(tc.provider, work, env, keychainDB)
+			if err != nil || expAPI[0].Read.Allowed || expAPI[0].Write.Allowed {
+				t.Errorf("with %s: ExplainFor = %+v, %v", tc.apiKey, expAPI, err)
+			}
+			cmdAPI, err := sb.Provider(context.Background(), tc.provider, work, env, tc.provider)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cmdAPI.Release()
+			joinedArgs := strings.Join(cmdAPI.Args, " ")
+			if strings.Contains(joinedArgs, "(allow file-write* (subpath "+seatbeltQuote(keychainDir)+"))") {
+				t.Errorf("with %s: Provider seatbelt args still allow Keychain write", tc.apiKey)
+			}
+			if !strings.Contains(joinedArgs, "(deny file-read* (subpath "+seatbeltQuote(keychainDir)+"))") {
+				t.Errorf("with %s: Provider seatbelt args missing Keychain read deny", tc.apiKey)
+			}
+		})
 	}
 }

@@ -721,3 +721,98 @@ func TestRealNetworkHosts(t *testing.T) {
 		t.Errorf("the note does not name the refused host: %q", hint)
 	}
 }
+
+// Real OS sandbox smoke test for all 4 built-in CLI providers (claude, agy,
+// codex, gemini) on Seatbelt (macOS) and bubblewrap (Linux), including macOS
+// Keychain omission when an explicit API-key env var is set.
+func TestRealBuiltInProvidersConfined(t *testing.T) {
+	e := newReal(t, Options{}, "a.txt", ".git/hooks/pre-commit")
+	for name, content := range map[string]string{
+		".claude/settings.json":                 "claude-settings\n",
+		".claude/projects/s.jsonl":              "claude-session\n",
+		".codex/config.toml":                    "codex-config\n",
+		".codex/sessions/s.jsonl":               "codex-session\n",
+		".gemini/settings.json":                 "gemini-settings\n",
+		".gemini/tmp/s.json":                    "gemini-session\n",
+		".gemini/antigravity-cli/settings.json": "agy-settings\n",
+		".gemini/antigravity-cli/conversations/c": "agy-session\n",
+		"Library/Keychains/login.keychain-db":   "keychain-secret\n",
+	} {
+		full := filepath.Join(e.home, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, k := range []string{
+		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+		"OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+	} {
+		t.Setenv(k, "")
+	}
+
+	runAs := func(t *testing.T, provider string, env []string, script string) (string, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		c, err := e.sb.Provider(ctx, provider, e.work, env, "/bin/sh", "-c", script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Release()
+		if c.Confined == "" {
+			t.Fatalf("%s: expected confined command, got unconfined", provider)
+		}
+		out, err := c.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+
+	for _, tc := range []struct {
+		provider    string
+		settingsRel string
+		stateRel    string
+		apiKeyEnv   string
+	}{
+		{"claude", ".claude/settings.json", ".claude/projects/s.jsonl", "ANTHROPIC_API_KEY"},
+		{"agy", ".gemini/antigravity-cli/settings.json", ".gemini/antigravity-cli/conversations/c", ""},
+		{"codex", ".codex/config.toml", ".codex/sessions/s.jsonl", "OPENAI_API_KEY"},
+		{"gemini", ".gemini/settings.json", ".gemini/tmp/s.json", "GEMINI_API_KEY"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			settings := filepath.Join(e.home, filepath.FromSlash(tc.settingsRel))
+			state := filepath.Join(e.home, filepath.FromSlash(tc.stateRel))
+			keychain := filepath.Join(e.home, "Library", "Keychains", "login.keychain-db")
+
+			// Can read its own settings and write its own state & workdir.
+			if out, err := runAs(t, tc.provider, nil, `cat `+settings+` && echo ok >> `+state+` && echo ok > `+tc.provider+`.out`); err != nil || !strings.Contains(out, "-") {
+				t.Errorf("allowed access failed: %q %v", out, err)
+			}
+			// Cannot modify its own settings, .git/hooks, or read ~/.ssh.
+			for desc, script := range map[string]string{
+				"write settings": `echo evil >> ` + settings,
+				"write hook":     `echo evil >> .git/hooks/pre-commit`,
+				"read ssh":       `cat ` + filepath.Join(e.home, ".ssh", "id_test"),
+			} {
+				if out, err := runAs(t, tc.provider, nil, script); err == nil {
+					t.Errorf("%s succeeded unexpectedly: %q", desc, out)
+				}
+			}
+
+			// On macOS, check conditional Keychain tightening with real Seatbelt.
+			if runtime.GOOS == "darwin" && tc.apiKeyEnv != "" {
+				if out, err := runAs(t, tc.provider, nil, `cat `+keychain+` && echo oauth >> `+keychain); err != nil || !strings.Contains(out, "keychain-secret") {
+					t.Errorf("interactive OAuth session could not access Keychain: %q %v", out, err)
+				}
+				apiEnv := []string{tc.apiKeyEnv + "=sk-ci-token"}
+				if out, err := runAs(t, tc.provider, apiEnv, `cat `+keychain); err == nil || strings.Contains(out, "keychain-secret") {
+					t.Errorf("API-key session read Keychain: %q %v", out, err)
+				}
+				if out, err := runAs(t, tc.provider, apiEnv, `echo pwn >> `+keychain); err == nil {
+					t.Errorf("API-key session wrote Keychain: %q", out)
+				}
+			}
+		})
+	}
+}

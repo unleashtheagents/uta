@@ -79,7 +79,7 @@ uta optimize --mode dev --dry-run --json
 | Flag | Default | Purpose |
 |---|---|---|
 | `--mode <name>` | `default` | Target `MissionProfile` mode to analyze and evolve (`default`, `dev`, `ops`, `audit`, `research`, or custom; also inherits root `--mode`). |
-| `-f, --file <evals.yaml>` | none | Optional `uta eval` YAML suite used to benchmark baseline vs. candidate profiles on real tasks. |
+| `-f, --file <evals.yaml>` | none | Optional [`uta eval`](eval.md) YAML suite used to benchmark baseline vs. candidate profiles on real tasks (`--trials`, `judge:`, sandboxed `gate:`, `--baseline`). |
 | `--worker <provider>` | auto-detected | Provider used for live reflective synthesis and optional eval grading. |
 | `--limit <N>` | `20` | Maximum number of recent SQLite sessions to mine for trajectory signals. |
 | `--dry-run` | `false` | Use deterministic offline reflection, skip live provider calls, and preview the proposed patch without writing disk (mutually exclusive with `--apply`). |

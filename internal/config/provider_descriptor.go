@@ -110,9 +110,14 @@ type ProviderDescriptorAPI struct {
 
 // ProviderDescriptorPrice is a model's list price in U.S. dollars per one
 // million tokens. With prices set, runs report cost and --budget-usd holds.
+// CacheReadUSDPerMtok and CacheWriteUSDPerMtok are optional; when zero, cache
+// reads default to 10% of InputUSDPerMtok (90% off) and cache writes default
+// to 125% of InputUSDPerMtok (1.25x).
 type ProviderDescriptorPrice struct {
-	InputUSDPerMtok  float64 `yaml:"input_usd_per_mtok"`
-	OutputUSDPerMtok float64 `yaml:"output_usd_per_mtok"`
+	InputUSDPerMtok      float64 `yaml:"input_usd_per_mtok"`
+	OutputUSDPerMtok     float64 `yaml:"output_usd_per_mtok"`
+	CacheReadUSDPerMtok  float64 `yaml:"cache_read_usd_per_mtok,omitempty"`
+	CacheWriteUSDPerMtok float64 `yaml:"cache_write_usd_per_mtok,omitempty"`
 }
 
 // ProviderDescriptorOptions are per-provider defaults of the agent loop.
@@ -133,6 +138,8 @@ type ProviderDescriptorOptions struct {
 	Sentinel             *bool    `yaml:"sentinel"`               // screen write/run tool calls with the sentinel role's model
 	SentinelStrict       *bool    `yaml:"sentinel_strict"`        // a FAIL blocks file writes too, not only commands
 	TextToolCalls        *bool    `yaml:"text_tool_calls"`        // false: never run tool calls a model wrote as plain text
+	ZDR                  *bool    `yaml:"zdr,omitempty"`          // true: include OpenRouter provider.zdr=true
+	PromptCache          *bool    `yaml:"prompt_cache,omitempty"` // true: enable Anthropic ephemeral system prompt caching
 }
 
 // ProviderRoles are the orchestration roles a `roles:` map may assign a
@@ -345,7 +352,7 @@ func (d *ProviderDescriptor) validateOpenAI() error {
 		if strings.TrimSpace(model) == "" {
 			return errors.New("pricing: empty model id (use \"*\" to price every other model)")
 		}
-		if price.InputUSDPerMtok < 0 || price.OutputUSDPerMtok < 0 {
+		if price.InputUSDPerMtok < 0 || price.OutputUSDPerMtok < 0 || price.CacheReadUSDPerMtok < 0 || price.CacheWriteUSDPerMtok < 0 {
 			return fmt.Errorf("pricing.%s: prices cannot be negative", model)
 		}
 	}

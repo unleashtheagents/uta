@@ -15,33 +15,86 @@ running.
     bound strictly to `127.0.0.1`.
   - `uta serve --web [--port 8080]` — co-hosts the same `/mcp` Streamable HTTP
     handler alongside the 10-view Web Control Plane and A2A endpoints.
-- **Capabilities advertised**: `tools`, `resources` (static + URI templates),
-  `prompts`, and bidirectional **`elicitation/create`** (both **Form mode** and
-  MCP `2025-11-25` **URL mode**).
+- **Capabilities advertised**: `tools` (with MCP `2025-11-25` **`ToolAnnotations`**
+  and optional `ToolIcon`), `resources` (static + URI templates), `prompts`,
+  **SEP-1686 `tasks`** (`list`, `cancel`, `requests.tools.call`), and
+  bidirectional **`elicitation/create`** (both **Form mode** and MCP
+  `2025-11-25` **URL mode**).
 - **Per-session audit surface (R5)**: sessions created by MCP tools stamp
   `surface = "mcp"` per session in the SHA-256 ledger — even when co-hosted
   inside `uta serve --web` concurrently with browser sessions (`surface = "web"`).
 
 ---
 
-## Tool Catalog (14 Tools)
+## Tool Catalog (14 Tools) & MCP `2025-11-25` `ToolAnnotations`
 
-| Tool | Mutates? | Purpose |
+Every registered built-in `uta_*` tool carries canonical MCP `2025-11-25`
+`annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`,
+`openWorldHint`, applied automatically via `mcp.DefaultToolAnnotations` when
+`Tool.Annotations` is nil) plus optional `icons` (`ToolIcon`: `src`,
+`mimeType`, `sizes`). Both external MCP hosts and `uta`'s embedded Web Control
+Plane (`/api/mcp/invoke` and A2A `POST /api/a2a/rpc`) read `tool.Annotations`
+dynamically to distinguish read-only queries from side-effecting calls
+requiring explicit confirmation.
+
+| Tool | `readOnlyHint` | `destructiveHint` | `openWorldHint` | Purpose |
+|---|---|---|---|---|
+| `uta_providers_list` | `true` | `false` | `false` | List detected agent CLIs, `kind: openai`, and `kind: acp` providers with capabilities and versions |
+| `uta_ideas_list` | `true` | `false` | `false` | Scan the project's improvement backlog (severity-sorted) |
+| `uta_ideas_add` | `false` | `false` | `false` | Push a new idea to the backlog |
+| `uta_ideas_show` | `true` | `false` | `false` | Fetch one idea by ID |
+| `uta_sessions_list` | `true` | `false` | `false` | List recent orchestration runs (secret-scrubbed) |
+| `uta_trajectory_get` | `true` | `false` | `false` | Replay the full redacted event timeline for one session |
+| `uta_audit` | `false` | `false` | `true` | Run one Reflector audit pass over a directory (audit-only, no auto-fix) |
+| `uta_run` | `false` | `true` | `true` | Execute an orchestrated goal through the Supervisor (governed by `ToolGate`, `Sentinel`, `Usage`, and HITL/elicitation) |
+| `uta_mission_check` | `true` | `false` | `false` | Parse + static-check inline `.steer` source (`policy`, refinements, budgets; zero spend) |
+| `uta_mission_run` | `false` | `true` | `true` | Execute inline `.steer` source bounded by its linear budget (supports `resume_session`) |
+| `uta_improve_pick` | `true` | `false` | `false` | Inspect the next actionable idea the improve loop would select |
+| `uta_whiteboard_set` | `false` | `false` | `false` | Post a structured JSON note to the inter-agent whiteboard |
+| `uta_whiteboard_get` | `true` | `false` | `false` | Read the latest note for one key on the whiteboard |
+| `uta_whiteboard_list` | `true` | `false` | `false` | List the latest note per distinct key on the whiteboard |
+
+Read-only built-in tools also set `idempotentHint: true`; mutating tools set
+`idempotentHint: false`.
+
+---
+
+## Async Tasks (SEP-1686: `tools/call` + `tasks/*`)
+
+Long-running tools such as `uta_run`, `uta_mission_run`, and `uta_audit` can
+execute asynchronously using **MCP SEP-1686** (`io.modelcontextprotocol/tasks`),
+advertised in `initialize` under `capabilities.tasks` (`list`, `cancel`,
+`requests.tools.call`):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "uta_run",
+    "arguments": {"goal": "add unit tests for internal/paths"},
+    "task": {"ttl": 300000}
+  }
+}
+```
+
+Supplying `params.task` returns a `CreateTaskResult` immediately
+(`{"task": {"taskId": "...", "status": "working", "createdAt": "...", "lastUpdatedAt": "...", "ttl": 300000, "pollInterval": 500}}`)
+and runs the tool handler in a detached background context so execution
+outlives individual Streamable HTTP `POST /mcp` requests.
+
+| Method | Params | Behavior |
 |---|---|---|
-| `uta_providers_list` | no | List detected agent CLIs, `kind: openai`, and `kind: acp` providers with capabilities and versions |
-| `uta_ideas_list` | no | Scan the project's improvement backlog (severity-sorted) |
-| `uta_ideas_add` | yes | Push a new idea to the backlog |
-| `uta_ideas_show` | no | Fetch one idea by ID |
-| `uta_sessions_list` | no | List recent orchestration runs (secret-scrubbed) |
-| `uta_trajectory_get` | no | Replay the full redacted event timeline for one session |
-| `uta_audit` | yes | Run one Reflector audit pass over a directory (audit-only, no auto-fix) |
-| `uta_run` | yes | Execute an orchestrated goal through the Supervisor (governed by `ToolGate`, `Sentinel`, `Usage`, and HITL/elicitation) |
-| `uta_mission_check` | no | Parse + static-check inline `.steer` source (`policy`, refinements, budgets; zero spend) |
-| `uta_mission_run` | yes | Execute inline `.steer` source bounded by its linear budget (supports `resume_session`) |
-| `uta_improve_pick` | no | Inspect the next actionable idea the improve loop would select |
-| `uta_whiteboard_set` | yes | Post a structured JSON note to the inter-agent whiteboard |
-| `uta_whiteboard_get` | no | Read the latest note for one key on the whiteboard |
-| `uta_whiteboard_list` | no | List the latest note per distinct key on the whiteboard |
+| `tasks/get` | `{"taskId": "<id>"}` | Return current task descriptor (`working`, `input_required`, `completed`, `failed`, `cancelled`) and timestamps. |
+| `tasks/result` | `{"taskId": "<id>"}` | Block until the task reaches a terminal state (dispatched concurrently over stdio so polling/cancellation stays responsive) and return its `ToolResult` tagged with `_meta["io.modelcontextprotocol/related-task"]`. |
+| `tasks/list` | `{"cursor"?: "<opaque>"}` | Return a cursor-paginated page of tracked tasks (`tasks`, `nextCursor`; default page size `50`). |
+| `tasks/cancel` | `{"taskId": "<id>"}` | Cancel an active (`working` / `input_required`) task, abort its handler context, and transition it to `cancelled`. |
+
+Lifecycle bounds (configurable via `Server.ConfigureTasks`): default TTL
+**5 minutes** (capped at **1 hour**), bounded capacity of **256 tasks**
+(evicting oldest terminal tasks first so active tasks are preserved),
+**500 ms** default `pollInterval`, and automatic panic recovery.
 
 ---
 

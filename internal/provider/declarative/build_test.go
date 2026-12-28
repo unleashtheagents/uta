@@ -123,3 +123,32 @@ func TestOpenAIConfig_MapsEveryOption(t *testing.T) {
 		t.Errorf("a bare descriptor produced options %v", got)
 	}
 }
+
+func TestOpenAIConfig_MapsZDRPromptCacheAndCachePricing(t *testing.T) {
+	d := &config.ProviderDescriptor{
+		Name: "openrouter", Kind: config.ProviderKindOpenAI, Model: "anthropic/claude-sonnet-4.5",
+		Pricing: map[string]config.ProviderDescriptorPrice{
+			"anthropic/claude-sonnet-4.5": {
+				InputUSDPerMtok:      3.0,
+				OutputUSDPerMtok:     15.0,
+				CacheReadUSDPerMtok:  0.30,
+				CacheWriteUSDPerMtok: 3.75,
+			},
+		},
+	}
+	d.API.BaseURL = "https://openrouter.ai/api/v1"
+	d.Options.ZDR = ptr(true)
+	d.Options.PromptCache = ptr(true)
+
+	cfg := OpenAIConfig(d)
+	if !cfg.ZDR || !cfg.PromptCache {
+		t.Fatalf("ZDR=%v PromptCache=%v, want true/true", cfg.ZDR, cfg.PromptCache)
+	}
+	if cfg.Options[builtin.OptZDR] != "1" || cfg.Options[builtin.OptPromptCache] != "1" {
+		t.Fatalf("Options = %v", cfg.Options)
+	}
+	p := cfg.Prices["anthropic/claude-sonnet-4.5"]
+	if p.CacheReadUSDPerMtok != 0.30 || p.CacheWriteUSDPerMtok != 3.75 {
+		t.Fatalf("cache prices = %+v", p)
+	}
+}

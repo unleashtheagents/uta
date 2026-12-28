@@ -33,6 +33,33 @@ func PresetNames() []string {
 	return []string{"arize", "braintrust", "langfuse", "otlp"}
 }
 
+// ResolveFromEnv checks whether live OTLP streaming is configured via
+// UTA_OTEL_PRESET or OTEL_EXPORTER_OTLP(_TRACES)_ENDPOINT. Returns
+// (cfg, true, nil) when configured, (zero, false, nil) when telemetry
+// streaming is unset, or an actionable error when a preset is misconfigured.
+func ResolveFromEnv(lookupEnv func(string) string) (PresetConfig, bool, error) {
+	if lookupEnv == nil {
+		lookupEnv = os.Getenv
+	}
+	get := func(k string) string { return strings.TrimSpace(lookupEnv(k)) }
+
+	if preset := get("UTA_OTEL_PRESET"); preset != "" {
+		cfg, err := ResolvePreset(preset, lookupEnv)
+		if err != nil {
+			return PresetConfig{}, false, err
+		}
+		return cfg, true, nil
+	}
+	if get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") != "" || get("OTEL_EXPORTER_OTLP_ENDPOINT") != "" {
+		cfg, err := ResolvePreset("otlp", lookupEnv)
+		if err != nil {
+			return PresetConfig{}, false, err
+		}
+		return cfg, true, nil
+	}
+	return PresetConfig{}, false, nil
+}
+
 // ResolvePreset builds an OTLP/HTTP endpoint and auth header map for the named
 // backend preset using lookupEnv (defaults to os.Getenv when nil). Missing
 // credentials for authenticated vendor presets produce an actionable error

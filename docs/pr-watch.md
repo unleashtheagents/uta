@@ -79,6 +79,50 @@ otherwise pass a number, a URL or a branch.
 Exit status: 0 when the checks pass (or the pull request has none), 6 when
 they still fail, 8 when they did not finish within `--timeout`.
 
+## Stacked PRs & Crash Recovery (`uta pr --stack`, `uta pr stack resume`)
+
+For multi-wave DAG workflows, `uta pr --stack` turns each topological wave into
+its own chained branch and GitHub pull request (`wave 1 -> main`,
+`wave 2 -> wave 1`, …), persisting stack state under
+`.uta/pr-stacks/<stack-id>.json`:
+
+```sh
+# Create a stacked PR chain from a workflow DAG
+uta pr --stack -f examples/workflows/wordlab.yaml --verify 'go test ./...'
+
+# Inspect wave branches, sync state, and PR statuses
+uta pr stack status
+
+# Cascade git rebase --onto across downstream waves after an upstream update
+uta pr stack sync --dry-run
+uta pr stack sync
+
+# Resume an interrupted stack from the first incomplete wave
+uta pr stack resume <stack-id>
+```
+
+### Per-wave durability & resume safety
+
+- **Incremental persistence:** `.uta/pr-stacks/<stack-id>.json` is saved before
+  wave execution and updated after every committed, pushed, and PR-created wave
+  (recording `status` in `pending` / `committed` / `pushed` / `completed`,
+  `head_oid`, `pushed`, `pr_number`, `pr_url`, and upstream `task_summaries`).
+  `uta pr stack sync` (`CascadeRebase`) also saves after every rebased wave so
+  a conflict on wave `K` preserves progress on waves `1..K-1`.
+- **Zero wasted tokens on resume:** `uta pr stack resume <stack-id>` skips
+  waves already marked `completed`, restores upstream task summaries into
+  downstream prompts, and skips re-running agents for waves already recorded as
+  `committed` or `pushed` (proceeding straight to push / PR creation when the
+  local branch head matches the recorded `head_oid`).
+- **Branch & working-tree guards:** Resume refuses to run on a dirty working
+  tree, refuses to overwrite a pending wave's local branch that already has
+  unrecorded commits ahead of its base, and refuses to clobber a recorded
+  committed/pushed branch whose local `HEAD` diverged from `head_oid`.
+- **Resume flags:** Supports `--workdir`, `-f`/`--file` (defaults to the
+  workflow recorded in the stack), `--worker`, `--title`, `--verify`,
+  `--verify-retries`, `--draft`, `--dry-run`, `--pre-approve`,
+  `--subtask-timeout`, `--timeout`, plus isolation and verify-guard flags.
+
 ## Limits
 
 - It needs the GitHub CLI (`gh`), signed in for the repository.

@@ -4,7 +4,8 @@
 // Supported methods:
 //   - initialize / notifications/initialized
 //   - ping / shutdown / notifications/cancelled
-//   - tools/list, tools/call
+//   - tools/list, tools/call (sync and SEP-1686 task-augmented async)
+//   - tasks/get, tasks/result, tasks/list, tasks/cancel (SEP-1686)
 //   - resources/list, resources/templates/list, resources/read
 //   - prompts/list, prompts/get
 //   - elicitation/create (bidirectional server-to-client request)
@@ -12,6 +13,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -60,19 +62,146 @@ const (
 	CodeResourceNotFound = -32002
 )
 
+// ToolAnnotations describes behavioral hints for a tool per MCP 2025-11-25.
+// Hint fields are pointers so omitted hints remain distinct from explicit false.
+type ToolAnnotations struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    *bool  `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool  `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool  `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool  `json:"openWorldHint,omitempty"`
+}
+
+// ToolIcon describes an icon associated with a tool per MCP 2025-11-25.
+type ToolIcon struct {
+	Src      string   `json:"src"`
+	MimeType string   `json:"mimeType,omitempty"`
+	Sizes    []string `json:"sizes,omitempty"`
+}
+
+// BoolPtr returns a pointer to v for constructing ToolAnnotations hints.
+func BoolPtr(v bool) *bool { return &v }
+
+func cloneToolAnnotations(in *ToolAnnotations) *ToolAnnotations {
+	if in == nil {
+		return nil
+	}
+	out := &ToolAnnotations{Title: in.Title}
+	if in.ReadOnlyHint != nil {
+		out.ReadOnlyHint = BoolPtr(*in.ReadOnlyHint)
+	}
+	if in.DestructiveHint != nil {
+		out.DestructiveHint = BoolPtr(*in.DestructiveHint)
+	}
+	if in.IdempotentHint != nil {
+		out.IdempotentHint = BoolPtr(*in.IdempotentHint)
+	}
+	if in.OpenWorldHint != nil {
+		out.OpenWorldHint = BoolPtr(*in.OpenWorldHint)
+	}
+	return out
+}
+
+func cloneToolIcons(in []ToolIcon) []ToolIcon {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ToolIcon, len(in))
+	for i, ic := range in {
+		out[i] = ToolIcon{
+			Src:      ic.Src,
+			MimeType: ic.MimeType,
+		}
+		if len(ic.Sizes) > 0 {
+			out[i].Sizes = append([]string(nil), ic.Sizes...)
+		}
+	}
+	return out
+}
+
+func readOnlyToolAnnotations(title string) *ToolAnnotations {
+	return &ToolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    BoolPtr(true),
+		DestructiveHint: BoolPtr(false),
+		IdempotentHint:  BoolPtr(true),
+		OpenWorldHint:   BoolPtr(false),
+	}
+}
+
+func mutatingToolAnnotations(title string, destructive, idempotent, openWorld bool) *ToolAnnotations {
+	return &ToolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    BoolPtr(false),
+		DestructiveHint: BoolPtr(destructive),
+		IdempotentHint:  BoolPtr(idempotent),
+		OpenWorldHint:   BoolPtr(openWorld),
+	}
+}
+
+// DefaultToolAnnotations returns the canonical MCP 2025-11-25 ToolAnnotations
+// for a built-in uta_* tool, or nil if name is not a built-in uta tool.
+// RegisterTool applies these defaults automatically when Tool.Annotations is nil.
+func DefaultToolAnnotations(name string) *ToolAnnotations {
+	switch strings.TrimSpace(name) {
+	// Read-only built-in tools
+	case "uta_providers_list":
+		return readOnlyToolAnnotations("List Providers")
+	case "uta_sessions_list":
+		return readOnlyToolAnnotations("List Sessions")
+	case "uta_trajectory_get":
+		return readOnlyToolAnnotations("Get Session Trajectory")
+	case "uta_ideas_list":
+		return readOnlyToolAnnotations("List Backlog Ideas")
+	case "uta_ideas_show":
+		return readOnlyToolAnnotations("Show Backlog Idea")
+	case "uta_mission_check":
+		return readOnlyToolAnnotations("Check Steer Mission")
+	case "uta_whiteboard_get":
+		return readOnlyToolAnnotations("Get Whiteboard Entry")
+	case "uta_whiteboard_list":
+		return readOnlyToolAnnotations("List Whiteboard Entries")
+	case "uta_whiteboard_read":
+		return readOnlyToolAnnotations("Read Whiteboard")
+	case "uta_improve_pick":
+		return readOnlyToolAnnotations("Pick Next Improvement Idea")
+
+	// Mutating built-in tools
+	case "uta_run":
+		return mutatingToolAnnotations("Run Supervisor Goal", true, false, true)
+	case "uta_mission_run":
+		return mutatingToolAnnotations("Run Steer Mission", true, false, true)
+	case "uta_audit":
+		return mutatingToolAnnotations("Run Reflector Audit", false, false, true)
+	case "uta_ideas_add":
+		return mutatingToolAnnotations("Add Backlog Idea", false, false, false)
+	case "uta_whiteboard_set", "uta_whiteboard_write":
+		return mutatingToolAnnotations("Write Whiteboard Entry", false, false, false)
+	default:
+		if strings.HasPrefix(strings.TrimSpace(name), "uta_improve_") {
+			return mutatingToolAnnotations("Run Improvement Action", true, false, true)
+		}
+		return nil
+	}
+}
+
 // Tool is one capability advertised to clients.
 type Tool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Title       string           `json:"title,omitempty"`
+	Description string           `json:"description"`
+	InputSchema json.RawMessage  `json:"inputSchema"`
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
+	Icons       []ToolIcon       `json:"icons,omitempty"`
 }
 
 // ToolResult is what a Handler returns. Content is the structured payload
 // MCP clients render to the user / model; IsError flags execution failures
 // distinct from protocol-level errors.
 type ToolResult struct {
-	Content []Content `json:"content"`
-	IsError bool      `json:"isError,omitempty"`
+	Content []Content      `json:"content"`
+	IsError bool           `json:"isError,omitempty"`
+	Meta    map[string]any `json:"_meta,omitempty"`
 }
 
 // Content is one chunk inside a ToolResult or PromptMessage.
@@ -127,6 +256,9 @@ type Server struct {
 
 	httpMu       sync.Mutex
 	httpSessions map[string]*httpSessionState
+
+	tasksMu sync.Mutex
+	tasks   *taskManager
 }
 
 // NewServer constructs an empty server. The advertised name and version
@@ -142,11 +274,13 @@ func NewServer(name, version string) *Server {
 		active:           map[string]context.CancelFunc{},
 		pendingClient:    map[string]chan *Message{},
 		httpSessions:     map[string]*httpSessionState{},
+		tasks:            newTaskManager(TaskManagerOptions{}),
 	}
 }
 
 // RegisterTool adds a tool to the registry. Re-registering the same name
-// replaces the previous handler.
+// replaces the previous handler. Built-in uta_* tools automatically receive
+// canonical MCP 2025-11-25 ToolAnnotations when t.Annotations is nil.
 func (s *Server) RegisterTool(t Tool, h Handler) error {
 	if strings.TrimSpace(t.Name) == "" {
 		return errors.New("tool name is required")
@@ -157,6 +291,12 @@ func (s *Server) RegisterTool(t Tool, h Handler) error {
 	if len(t.InputSchema) == 0 {
 		t.InputSchema = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":true}`)
 	}
+	if t.Annotations == nil {
+		t.Annotations = DefaultToolAnnotations(t.Name)
+	} else {
+		t.Annotations = cloneToolAnnotations(t.Annotations)
+	}
+	t.Icons = cloneToolIcons(t.Icons)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	replaced := false
@@ -256,14 +396,14 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			s.deliverClientResponse(&msg)
 			continue
 		}
-		if msg.Method == "tools/call" && len(msg.ID) > 0 && string(msg.ID) != "null" {
+		if (msg.Method == "tools/call" || msg.Method == "tasks/result") && len(msg.ID) > 0 && string(msg.ID) != "null" {
 			callCtx, cancel := context.WithCancel(withSession(ctx, stdioSess))
 			s.registerActive(msg.ID, cancel)
 			wg.Add(1)
 			go func(m Message) {
 				defer wg.Done()
 				defer s.removeActive(m.ID)
-				write(s.toolsCallResponse(callCtx, m.ID, m.Params))
+				write(s.handleWithSession(callCtx, stdioSess, m))
 			}(msg)
 			continue
 		}
@@ -309,6 +449,18 @@ func (s *Server) handleWithSession(ctx context.Context, sess *mcpSession, msg Me
 
 	case "tools/call":
 		return s.toolsCallResponse(ctx, msg.ID, msg.Params)
+
+	case "tasks/get":
+		return s.tasksGetResponse(msg.ID, msg.Params)
+
+	case "tasks/result":
+		return s.tasksResultResponse(ctx, msg.ID, msg.Params)
+
+	case "tasks/list":
+		return s.tasksListResponse(msg.ID, msg.Params)
+
+	case "tasks/cancel":
+		return s.tasksCancelResponse(msg.ID, msg.Params)
 
 	case "resources/list":
 		return s.resourcesListResponse(ctx, msg.ID)
@@ -434,6 +586,15 @@ func (s *Server) initializeResponseForSession(sess *mcpSession, id, paramsRaw js
 			"prompts": map[string]any{
 				"listChanged": false,
 			},
+			"tasks": map[string]any{
+				"list":   map[string]any{},
+				"cancel": map[string]any{},
+				"requests": map[string]any{
+					"tools": map[string]any{
+						"call": map[string]any{},
+					},
+				},
+			},
 		},
 	}
 	result.ServerInfo.Name = s.name
@@ -466,6 +627,7 @@ func (s *Server) toolsListResponse(id json.RawMessage) *Message {
 type toolCallParams struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
+	Task      json.RawMessage `json:"task,omitempty"`
 }
 
 func (s *Server) toolsCallResponse(ctx context.Context, id, paramsRaw json.RawMessage) (resp *Message) {
@@ -479,15 +641,18 @@ func (s *Server) toolsCallResponse(ctx context.Context, id, paramsRaw json.RawMe
 	if !ok {
 		return errorResponse(id, CodeMethodNotFound, "unknown tool: "+p.Name)
 	}
+	args := p.Arguments
+	if len(args) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	if taskRaw := bytes.TrimSpace(p.Task); len(taskRaw) > 0 && !bytes.Equal(taskRaw, []byte("null")) {
+		return s.startToolTask(ctx, id, p.Name, handler, args, taskRaw)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			resp = errorResponse(id, CodeInternalError, fmt.Sprintf("tool panicked: %v", r))
 		}
 	}()
-	args := p.Arguments
-	if len(args) == 0 {
-		args = json.RawMessage(`{}`)
-	}
 	res := handler(ctx, args)
 	b, err := json.Marshal(res)
 	if err != nil {

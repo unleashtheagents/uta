@@ -118,6 +118,7 @@ func (n *Nebius) sentinelCheck(ctx context.Context, client *http.Client, apiKey,
 		ReasoningEffort: p.offEffort,
 	}
 	p.capOutput(&chatReq, p.sentinelMaxTokens)
+	p.applyRequestOptions(&chatReq, opts.Env, baseURL, model)
 	reqBody, err := json.Marshal(chatReq)
 	if err != nil {
 		v.Reason = "marshal: " + err.Error()

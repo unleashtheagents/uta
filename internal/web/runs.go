@@ -278,14 +278,15 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 		wbStore = whiteboard.New(s.deps.Store.DB)
 	}
 	sup := engine.New(engine.Deps{
-		Store:      s.deps.Store,
-		Blobs:      s.deps.Blobs,
-		Recorder:   rec,
-		Bus:        bus,
-		Registry:   s.deps.Registry,
-		Memory:     memStore,
-		Whiteboard: wbStore,
-		Usage:      s.resolveUsageGuard(),
+		Store:          s.deps.Store,
+		Blobs:          s.deps.Blobs,
+		Recorder:       rec,
+		Bus:            bus,
+		Registry:       s.deps.Registry,
+		Memory:         memStore,
+		Whiteboard:     wbStore,
+		Usage:          s.resolveUsageGuard(),
+		FallbackRouter: s.deps.FallbackRouter,
 	})
 
 	runCtx, cancelRun := context.WithCancel(s.ctx)

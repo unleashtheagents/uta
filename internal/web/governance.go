@@ -3,9 +3,11 @@ package web
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"sort"
@@ -13,14 +15,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/improve"
 	"github.com/unleashtheagents/uta/internal/limits"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/otel"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/redact"
 	"github.com/unleashtheagents/uta/internal/skills"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/store"
+	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
@@ -370,6 +376,191 @@ func hitlPendingDigest(pending []*hitl.Pending) string {
 	return strings.Join(keys, ";")
 }
 
+// findPendingHITLAction looks up one specific pending action by direct
+// per-action file read (hitl.ReadPendingAction) so concurrent HITL gates in
+// the same session never clobber or hide each other, falling back to
+// hitl.ListPending for legacy pending.json-only layouts.
+func findPendingHITLAction(stateDir, sessionID, actionID string) (*hitl.Pending, error) {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil, nil
+	}
+	sessionDir := hitl.SessionDir(stateDir, sessionID)
+	p, err := hitl.ReadPendingAction(sessionDir, actionID)
+	if err != nil {
+		return nil, err
+	}
+	if p != nil {
+		if strings.TrimSpace(p.SessionID) == "" {
+			p.SessionID = sessionID
+		}
+		if p.SessionID == sessionID {
+			return p, nil
+		}
+	}
+	pendingList, err := listPendingNonNil(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range pendingList {
+		if item != nil && item.SessionID == sessionID && item.ActionID == actionID {
+			return item, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *Server) maybeAutoResumeSuspended(sessionID, actionID string) bool {
+	if s == nil || s.deps.Store == nil || strings.TrimSpace(actionID) == "" {
+		return false
+	}
+	if s.ctx.Err() != nil {
+		return false
+	}
+	sr, err := s.deps.Store.GetSuspendedRunByAction(actionID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			fmt.Fprintf(s.errOut(), "warn: lookup suspended run for action %s: %v\n", actionID, err)
+		}
+		return false
+	}
+	if sessionID != "" && sr.SessionID != sessionID {
+		return false
+	}
+	canBuiltIn := s.deps.Registry != nil && s.deps.Blobs != nil && (sr.Kind == "dag" || sr.Kind == "reflector")
+	if s.deps.ResumeSuspended == nil && !canBuiltIn {
+		return false
+	}
+
+	s.resumeMu.Lock()
+	if _, already := s.resuming[sr.SessionID]; already {
+		s.resumeMu.Unlock()
+		return false
+	}
+	if !s.activeRuns.AcquireSlot() {
+		s.resumeMu.Unlock()
+		fmt.Fprintf(s.errOut(), "warn: hitl auto-resume skipped for session %s: maximum concurrent runs reached\n", sr.SessionID)
+		return false
+	}
+	s.resuming[sr.SessionID] = struct{}{}
+	s.resumeWG.Add(1)
+	s.resumeMu.Unlock()
+
+	go func(run store.SuspendedRun) {
+		runCtx, cancelRun := context.WithCancel(s.ctx)
+		defer func() {
+			cancelRun()
+			s.activeRuns.Unregister(run.SessionID)
+			s.activeRuns.ReleaseSlot()
+			s.resumeMu.Lock()
+			delete(s.resuming, run.SessionID)
+			s.resumeMu.Unlock()
+			s.hub.Notify()
+			s.resumeWG.Done()
+		}()
+
+		s.activeRuns.Register(&ActiveRun{
+			SessionID: run.SessionID,
+			Goal:      fmt.Sprintf("resuming suspended %s run", run.Kind),
+			StartedAt: time.Now().UTC(),
+			cancel:    cancelRun,
+		})
+		s.hub.Notify()
+
+		var rerr error
+		if s.deps.ResumeSuspended != nil {
+			rerr = s.deps.ResumeSuspended(runCtx, run)
+		} else {
+			rerr = s.defaultResumeSuspended(runCtx, run)
+		}
+		if rerr != nil {
+			var susp *engine.ErrRunSuspended
+			if !errors.As(rerr, &susp) && !errors.Is(rerr, context.Canceled) {
+				fmt.Fprintf(s.errOut(), "warn: hitl auto-resume (%s %s): %v\n", run.Kind, run.SessionID, rerr)
+			}
+		}
+	}(sr)
+	return true
+}
+
+func (s *Server) defaultResumeSuspended(ctx context.Context, run store.SuspendedRun) error {
+	bus := trajectory.NewBus()
+	otelExp, oerr := otel.StartStreamExporterFromEnv(bus)
+	if oerr != nil {
+		fmt.Fprintln(s.errOut(), "warn: otel stream exporter:", oerr)
+	}
+	subCh := bus.Subscribe(64)
+	subDone := make(chan struct{})
+	go func() {
+		defer close(subDone)
+		for range subCh {
+			s.hub.Notify()
+		}
+	}()
+	defer func() {
+		if otelExp != nil {
+			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = otelExp.Close(flushCtx)
+			cancel()
+		}
+		bus.Shutdown()
+		<-subDone
+	}()
+
+	rec := trajectory.NewRecorder(s.deps.Store)
+	var memStore *memory.Store
+	var wbStore *whiteboard.Store
+	if s.deps.Store != nil && s.deps.Store.DB != nil {
+		memStore = memory.NewFromEnv(s.deps.Store.DB)
+		wbStore = whiteboard.New(s.deps.Store.DB)
+	}
+	sup := engine.New(engine.Deps{
+		Store:          s.deps.Store,
+		Blobs:          s.deps.Blobs,
+		Recorder:       rec,
+		Bus:            bus,
+		Registry:       s.deps.Registry,
+		Memory:         memStore,
+		Whiteboard:     wbStore,
+		Usage:          s.resolveUsageGuard(),
+		FallbackRouter: s.deps.FallbackRouter,
+	})
+
+	var stateMeta struct {
+		Workdir string `json:"workdir"`
+	}
+	_ = json.Unmarshal([]byte(run.StateJSON), &stateMeta)
+	fallbackWorkdir := ""
+	if strings.TrimSpace(stateMeta.Workdir) == "" {
+		fallbackWorkdir = s.workdir()
+	}
+
+	gate := &hitl.Gate{StateDir: s.deps.StateDir, ForceAsync: true, Stderr: io.Discard}
+	switch run.Kind {
+	case "dag":
+		_, err := sup.ResumeDAG(ctx, run.SessionID, &engine.RunRequest{
+			Workdir:       fallbackWorkdir,
+			Env:           s.deps.SubtaskEnv,
+			Surface:       principal.SurfaceWeb,
+			HITL:          gate,
+			HITLStateDir:  s.deps.StateDir,
+			SuspendOnHITL: true,
+		})
+		return err
+	case "reflector":
+		_, err := sup.ResumeReflector(ctx, run.SessionID, &engine.ReflectorRequest{
+			Workdir:       fallbackWorkdir,
+			Env:           s.deps.SubtaskEnv,
+			Surface:       principal.SurfaceWeb,
+			HITL:          gate,
+			HITLStateDir:  s.deps.StateDir,
+			SuspendOnHITL: true,
+		})
+		return err
+	default:
+		return fmt.Errorf("unsupported suspended run kind %q", run.Kind)
+	}
+}
+
 func (s *Server) handleHITLPending(w http.ResponseWriter, _ *http.Request) {
 	pending, err := listPendingNonNil(s.deps.StateDir)
 	if err != nil {
@@ -412,17 +603,10 @@ func (s *Server) handleHITLAction(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid session_id or action_id")
 		return
 	}
-	pendingList, err := listPendingNonNil(s.deps.StateDir)
+	matched, err := findPendingHITLAction(s.deps.StateDir, req.SessionID, req.ActionID)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	var matched *hitl.Pending
-	for _, p := range pendingList {
-		if p != nil && p.SessionID == req.SessionID && p.ActionID == req.ActionID {
-			matched = p
-			break
-		}
 	}
 	if matched == nil {
 		writeJSONError(w, http.StatusNotFound, "pending HITL action not found")
@@ -432,6 +616,7 @@ func (s *Server) handleHITLAction(w http.ResponseWriter, r *http.Request) {
 	sessionDir := hitl.SessionDir(s.deps.StateDir, req.SessionID)
 	chosenOption := ""
 	actionLabel := "approved"
+	resumed := false
 	if isDeny {
 		actionLabel = "denied"
 		reason := strings.TrimSpace(req.Reason)
@@ -464,6 +649,7 @@ func (s *Server) handleHITLAction(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		resumed = s.maybeAutoResumeSuspended(req.SessionID, req.ActionID)
 	}
 	s.hub.Notify()
 	resp := map[string]any{
@@ -474,6 +660,9 @@ func (s *Server) handleHITLAction(w http.ResponseWriter, r *http.Request) {
 	}
 	if chosenOption != "" {
 		resp["option"] = chosenOption
+	}
+	if resumed {
+		resp["resumed"] = true
 	}
 	writeJSONRedacted(w, http.StatusOK, resp)
 }
@@ -517,17 +706,10 @@ func (s *Server) handleHITLCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pendingList, err := listPendingNonNil(s.deps.StateDir)
+	matched, err := findPendingHITLAction(s.deps.StateDir, action.SessionID, action.ActionID)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	var matched *hitl.Pending
-	for _, p := range pendingList {
-		if p != nil && p.SessionID == action.SessionID && p.ActionID == action.ActionID {
-			matched = p
-			break
-		}
 	}
 	if matched == nil {
 		writeJSONError(w, http.StatusNotFound, "pending HITL action not found")
@@ -546,6 +728,7 @@ func (s *Server) handleHITLCallback(w http.ResponseWriter, r *http.Request) {
 
 	sessionDir := hitl.SessionDir(s.deps.StateDir, action.SessionID)
 	chosenOption := ""
+	resumed := false
 	if action.Decision == "deny" {
 		reason := strings.TrimSpace(action.Reason)
 		if reason == "" {
@@ -571,6 +754,7 @@ func (s *Server) handleHITLCallback(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		resumed = s.maybeAutoResumeSuspended(action.SessionID, action.ActionID)
 	}
 
 	s.hub.Notify()
@@ -582,6 +766,9 @@ func (s *Server) handleHITLCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if chosenOption != "" {
 		resp["option"] = chosenOption
+	}
+	if resumed {
+		resp["resumed"] = true
 	}
 	writeJSONRedacted(w, http.StatusOK, resp)
 }

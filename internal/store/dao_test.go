@@ -803,3 +803,218 @@ func TestFileCheckpoints_InsertListAndLatest(t *testing.T) {
 		t.Fatalf("LatestCheckpointSession = %q, %v; want cp-s1", latest, err)
 	}
 }
+
+func TestSuspendedRuns_CRUDAndActionLookup(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	dl := now.Add(24 * time.Hour)
+
+	// Validation checks.
+	if err := s.SaveSuspendedRun(SuspendedRun{Kind: "dag", ActionID: "a1"}); err == nil {
+		t.Error("expected error on missing session_id")
+	}
+	if err := s.SaveSuspendedRun(SuspendedRun{SessionID: "s1", Kind: "invalid", ActionID: "a1"}); err == nil {
+		t.Error("expected error on invalid kind")
+	}
+	if err := s.SaveSuspendedRun(SuspendedRun{SessionID: "s1", Kind: "dag"}); err == nil {
+		t.Error("expected error on missing action_id")
+	}
+
+	// Save a DAG run with deadline and a Reflector run without deadline.
+	if err := s.SaveSuspendedRun(SuspendedRun{
+		SessionID:  "sess-dag-1",
+		Kind:       "dag",
+		ActionID:   "act-dag-1",
+		StateJSON:  `{"wave":2}`,
+		DeadlineAt: &dl,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}); err != nil {
+		t.Fatalf("SaveSuspendedRun(dag): %v", err)
+	}
+	if err := s.SaveSuspendedRun(SuspendedRun{
+		SessionID: "sess-ref-1",
+		Kind:      "reflector",
+		ActionID:  "act-ref-1",
+		StateJSON: `{"iteration":2}`,
+		CreatedAt: now.Add(time.Minute),
+		UpdatedAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("SaveSuspendedRun(reflector): %v", err)
+	}
+
+	got, err := s.GetSuspendedRun("sess-dag-1")
+	if err != nil {
+		t.Fatalf("GetSuspendedRun: %v", err)
+	}
+	if got.Kind != "dag" || got.ActionID != "act-dag-1" || got.StateJSON != `{"wave":2}` || got.DeadlineAt == nil || !got.DeadlineAt.Equal(dl) {
+		t.Fatalf("GetSuspendedRun mismatch: %+v", got)
+	}
+
+	byAct, err := s.GetSuspendedRunByAction("act-ref-1")
+	if err != nil {
+		t.Fatalf("GetSuspendedRunByAction: %v", err)
+	}
+	if byAct.SessionID != "sess-ref-1" || byAct.Kind != "reflector" || byAct.DeadlineAt != nil {
+		t.Fatalf("GetSuspendedRunByAction mismatch: %+v", byAct)
+	}
+
+	// Upsert updates state_json and action_id while preserving created_at.
+	later := now.Add(5 * time.Minute)
+	if err := s.SaveSuspendedRun(SuspendedRun{
+		SessionID: "sess-dag-1",
+		Kind:      "dag",
+		ActionID:  "act-dag-2",
+		StateJSON: `{"wave":3}`,
+		CreatedAt: later,
+		UpdatedAt: later,
+	}); err != nil {
+		t.Fatalf("SaveSuspendedRun(upsert): %v", err)
+	}
+	updated, err := s.GetSuspendedRun("sess-dag-1")
+	if err != nil || updated.ActionID != "act-dag-2" || updated.StateJSON != `{"wave":3}` || !updated.CreatedAt.Equal(now) {
+		t.Fatalf("upserted run = (%+v, %v)", updated, err)
+	}
+
+	// List all (newest first) and filtered by kind.
+	all, err := s.ListSuspendedRuns("", 0, 0)
+	if err != nil || len(all) != 2 || all[0].SessionID != "sess-dag-1" || all[1].SessionID != "sess-ref-1" {
+		t.Fatalf("ListSuspendedRuns(all) = (%+v, %v)", all, err)
+	}
+	onlyRef, err := s.ListSuspendedRuns("reflector", 10, 0)
+	if err != nil || len(onlyRef) != 1 || onlyRef[0].SessionID != "sess-ref-1" {
+		t.Fatalf("ListSuspendedRuns(reflector) = (%+v, %v)", onlyRef, err)
+	}
+
+	// Delete is idempotent.
+	if err := s.DeleteSuspendedRun("sess-dag-1"); err != nil {
+		t.Fatalf("DeleteSuspendedRun: %v", err)
+	}
+	if err := s.DeleteSuspendedRun("sess-dag-1"); err != nil {
+		t.Fatalf("DeleteSuspendedRun(second): %v", err)
+	}
+	if _, err := s.GetSuspendedRun("sess-dag-1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected ErrNoRows after delete, got %v", err)
+	}
+}
+
+func TestNodeCache_PutGetExpiryAndPrune(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	if err := s.PutNodeCache(NodeCacheEntry{CacheKey: "", OutputBlobID: "b1", ExpiresAt: now.Add(time.Hour)}); err == nil {
+		t.Error("expected error on empty cache_key")
+	}
+	if err := s.PutNodeCache(NodeCacheEntry{CacheKey: "k1", OutputBlobID: "", ExpiresAt: now.Add(time.Hour)}); err == nil {
+		t.Error("expected error on empty output_blob_id")
+	}
+	if err := s.PutNodeCache(NodeCacheEntry{CacheKey: "k1", OutputBlobID: "b1"}); err == nil {
+		t.Error("expected error on zero expires_at")
+	}
+
+	if err := s.PutNodeCache(NodeCacheEntry{
+		CacheKey:     "sha256:fresh",
+		OutputBlobID: "/blobs/fresh.txt",
+		Provider:     "claude",
+		Model:        "sonnet",
+		ExpiresAt:    now.Add(30 * time.Minute),
+		CreatedAt:    now,
+	}); err != nil {
+		t.Fatalf("PutNodeCache(fresh): %v", err)
+	}
+	if err := s.PutNodeCache(NodeCacheEntry{
+		CacheKey:     "sha256:expired",
+		OutputBlobID: "/blobs/old.txt",
+		Provider:     "codex",
+		ExpiresAt:    now.Add(-time.Minute),
+		CreatedAt:    now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("PutNodeCache(expired): %v", err)
+	}
+
+	// Hit on fresh entry.
+	got, hit, err := s.GetNodeCache("sha256:fresh", now)
+	if err != nil || !hit || got.OutputBlobID != "/blobs/fresh.txt" || got.Provider != "claude" || got.Model != "sonnet" {
+		t.Fatalf("GetNodeCache(fresh) = (%+v, %v, %v)", got, hit, err)
+	}
+	// Miss on expired entry.
+	if _, hit, err := s.GetNodeCache("sha256:expired", now); err != nil || hit {
+		t.Fatalf("GetNodeCache(expired) = (hit=%v, err=%v), want miss", hit, err)
+	}
+	// Miss on unknown key.
+	if _, hit, err := s.GetNodeCache("sha256:missing", now); err != nil || hit {
+		t.Fatalf("GetNodeCache(missing) = (hit=%v, err=%v), want miss", hit, err)
+	}
+
+	// Prune removes expired entry while preserving fresh entry.
+	pruned, err := s.PruneNodeCache(now)
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneNodeCache = (%d, %v), want (1, nil)", pruned, err)
+	}
+	if _, hit, err := s.GetNodeCache("sha256:fresh", now); err != nil || !hit {
+		t.Fatalf("fresh entry should remain after prune: hit=%v err=%v", hit, err)
+	}
+}
+
+func TestA2ATasks_CRUDFilterAndPagination(t *testing.T) {
+	s := newTestStore(t)
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	if err := s.SaveA2ATask(A2ATaskRow{State: "working"}); err == nil {
+		t.Error("expected error on missing task_id")
+	}
+	if err := s.SaveA2ATask(A2ATaskRow{TaskID: "t1"}); err == nil {
+		t.Error("expected error on missing state")
+	}
+
+	rows := []A2ATaskRow{
+		{TaskID: "t1", ContextID: "ctx-a", State: "working", PayloadJSON: `{"id":"t1","status":{"state":"working"}}`, UpdatedAt: t0},
+		{TaskID: "t2", ContextID: "ctx-a", State: "completed", PayloadJSON: `{"id":"t2","status":{"state":"completed"}}`, UpdatedAt: t0.Add(time.Minute)},
+		{TaskID: "t3", ContextID: "ctx-b", State: "completed", PayloadJSON: `{"id":"t3","status":{"state":"completed"}}`, UpdatedAt: t0.Add(2 * time.Minute)},
+	}
+	for _, r := range rows {
+		if err := s.SaveA2ATask(r); err != nil {
+			t.Fatalf("SaveA2ATask(%s): %v", r.TaskID, err)
+		}
+	}
+
+	got, err := s.GetA2ATask("t2")
+	if err != nil || got.ContextID != "ctx-a" || got.State != "completed" || got.PayloadJSON != rows[1].PayloadJSON {
+		t.Fatalf("GetA2ATask(t2) = (%+v, %v)", got, err)
+	}
+
+	// Update state via SaveA2ATask upsert.
+	if err := s.SaveA2ATask(A2ATaskRow{
+		TaskID:      "t1",
+		ContextID:   "ctx-a",
+		State:       "canceled",
+		PayloadJSON: `{"id":"t1","status":{"state":"canceled"}}`,
+		UpdatedAt:   t0.Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("SaveA2ATask(update t1): %v", err)
+	}
+
+	// List all ordered newest-first -> t1, t3, t2.
+	all, err := s.ListA2ATasks("", "", 0, 0)
+	if err != nil || len(all) != 3 || all[0].TaskID != "t1" || all[1].TaskID != "t3" || all[2].TaskID != "t2" {
+		t.Fatalf("ListA2ATasks(all) = (%+v, %v)", all, err)
+	}
+	// Filter by contextID.
+	ctxA, err := s.ListA2ATasks("ctx-a", "", 0, 0)
+	if err != nil || len(ctxA) != 2 || ctxA[0].TaskID != "t1" || ctxA[1].TaskID != "t2" {
+		t.Fatalf("ListA2ATasks(ctx-a) = (%+v, %v)", ctxA, err)
+	}
+	// Filter by state + limit.
+	completed, err := s.ListA2ATasks("", "completed", 1, 0)
+	if err != nil || len(completed) != 1 || completed[0].TaskID != "t3" {
+		t.Fatalf("ListA2ATasks(completed, 1) = (%+v, %v)", completed, err)
+	}
+
+	// Delete and verify gone.
+	if err := s.DeleteA2ATask("t2"); err != nil {
+		t.Fatalf("DeleteA2ATask(t2): %v", err)
+	}
+	if _, err := s.GetA2ATask("t2"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected ErrNoRows after delete, got %v", err)
+	}
+}

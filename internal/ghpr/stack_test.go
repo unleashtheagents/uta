@@ -385,3 +385,138 @@ func TestCascadeRebase_ConflictAbortsCleanly(t *testing.T) {
 		t.Errorf("branch not restored after conflict: %q", cur)
 	}
 }
+
+func TestCascadeRebase_PersistsEarlierWavesOnLaterConflict(t *testing.T) {
+	dir, git := initTestStackRepo(t)
+
+	writeRepoFile(t, dir, ".gitignore", ".uta/\n")
+	writeRepoFile(t, dir, "shared.txt", "initial\n")
+	git("add", "-A")
+	git("commit", "-q", "-m", "init")
+	m0 := git("rev-parse", "HEAD")
+
+	st, err := PlanWaves("partial-persist", "main", []WaveTask{
+		{ID: "w1"},
+		{ID: "w2", Needs: []string{"w1"}},
+		{ID: "w3", Needs: []string{"w2"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wave 1 on main.
+	git("checkout", "-q", "-B", st.Waves[0].Branch, "main")
+	writeRepoFile(t, dir, "w1.txt", "v1\n")
+	git("add", "-A")
+	git("commit", "-q", "-m", "w1")
+	w1a := git("rev-parse", "HEAD")
+	st.Waves[0].BaseOID = m0
+	st.Waves[0].HeadOID = w1a
+
+	// Wave 2 on Wave 1 (disjoint file -> rebases cleanly).
+	git("checkout", "-q", "-B", st.Waves[1].Branch, st.Waves[0].Branch)
+	writeRepoFile(t, dir, "w2.txt", "w2\n")
+	git("add", "-A")
+	git("commit", "-q", "-m", "w2")
+	w2a := git("rev-parse", "HEAD")
+	st.Waves[1].BaseOID = w1a
+	st.Waves[1].HeadOID = w2a
+
+	// Wave 3 on Wave 2 (modifies shared.txt -> will conflict with Wave 1 update).
+	git("checkout", "-q", "-B", st.Waves[2].Branch, st.Waves[1].Branch)
+	writeRepoFile(t, dir, "shared.txt", "from-wave-3\n")
+	git("add", "-A")
+	git("commit", "-q", "-m", "w3")
+	w3a := git("rev-parse", "HEAD")
+	st.Waves[2].BaseOID = w2a
+	st.Waves[2].HeadOID = w3a
+
+	if err := SaveStack(dir, st); err != nil {
+		t.Fatalf("SaveStack: %v", err)
+	}
+
+	// Update Wave 1 with an edit to shared.txt (clean for w2, conflicting for w3).
+	git("checkout", "-q", st.Waves[0].Branch)
+	writeRepoFile(t, dir, "shared.txt", "from-wave-1-fix\n")
+	git("add", "-A")
+	git("commit", "-q", "-m", "w1 fix")
+	w1b := git("rev-parse", "HEAD")
+	git("checkout", "-q", "main")
+
+	steps, err := CascadeRebase(context.Background(), dir, st, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "rebase wave 3") {
+		t.Fatalf("expected conflict on wave 3, got steps=%+v err=%v", steps, err)
+	}
+	if len(steps) != 1 || steps[0].WaveIndex != 2 {
+		t.Fatalf("expected wave 2 to complete before wave 3 conflict, got steps=%+v", steps)
+	}
+
+	// Reload from .uta/pr-stacks/partial-persist.json and verify waves 1 and 2
+	// were already persisted to disk despite wave 3's conflict!
+	reloaded, lerr := LoadStack(dir, st.ID)
+	if lerr != nil {
+		t.Fatalf("LoadStack: %v", lerr)
+	}
+	w2Now := git("rev-parse", st.Waves[1].Branch)
+	if reloaded.Waves[0].HeadOID != w1b {
+		t.Errorf("persisted wave 1 HeadOID = %s, want %s", reloaded.Waves[0].HeadOID, w1b)
+	}
+	if reloaded.Waves[1].BaseOID != w1b || reloaded.Waves[1].HeadOID != w2Now || w2Now == w2a {
+		t.Errorf("persisted wave 2 not updated: base=%s head=%s (want base=%s head=%s, old=%s)",
+			reloaded.Waves[1].BaseOID, reloaded.Waves[1].HeadOID, w1b, w2Now, w2a)
+	}
+	if reloaded.Waves[2].HeadOID != w3a {
+		t.Errorf("conflicted wave 3 HeadOID should remain %s, got %s", w3a, reloaded.Waves[2].HeadOID)
+	}
+}
+
+func TestHasDirtyWorkingTree_IgnoresUntrackedUTA(t *testing.T) {
+	if HasDirtyWorkingTree("") {
+		t.Error("empty status should be clean")
+	}
+	if HasDirtyWorkingTree("?? .uta/\n?? .uta/pr-stacks/foo.json\n") {
+		t.Error("untracked .uta metadata should be treated as clean")
+	}
+	if !HasDirtyWorkingTree("?? .uta/pr-stacks/foo.json\n?? README.tmp\n") {
+		t.Error("untracked non-.uta file must be dirty")
+	}
+	if !HasDirtyWorkingTree("M main.go\n") {
+		t.Error("modified tracked file must be dirty")
+	}
+}
+
+func TestStackWave_StatusAndSummariesRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	st, err := PlanWaves("summary-rt", "main", []WaveTask{{ID: "s1"}, {ID: "s2", Needs: []string{"s1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Worker = "claude"
+	st.PRTitle = "feat: stack"
+	st.Draft = true
+	st.Waves[0].Status = "completed"
+	st.Waves[0].Pushed = true
+	st.Waves[0].PRNumber = 42
+	st.Waves[0].TaskSummaries = map[string]WaveTaskSummary{
+		"s1": {ID: "s1", Title: "first", Result: "done-s1"},
+	}
+	if !st.Waves[0].IsCompleted() || !st.Waves[0].IsPushed() {
+		t.Errorf("wave 0 should report completed & pushed")
+	}
+	if st.Waves[1].IsCompleted() || st.Waves[1].IsPushed() {
+		t.Errorf("wave 1 should report pending")
+	}
+	if err := SaveStack(dir, st); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadStack(dir, "summary-rt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Worker != "claude" || got.PRTitle != "feat: stack" || !got.Draft {
+		t.Errorf("stack fields not round-tripped: %+v", got)
+	}
+	if got.Waves[0].TaskSummaries["s1"].Result != "done-s1" {
+		t.Errorf("TaskSummaries not round-tripped: %+v", got.Waves[0].TaskSummaries)
+	}
+}

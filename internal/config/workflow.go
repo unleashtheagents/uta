@@ -24,6 +24,12 @@ type Workflow struct {
 	Synthesis WorkflowSynthesis `yaml:"synthesis"`
 	Subtasks  []WorkflowSubtask `yaml:"subtasks"`
 	Budget    WorkflowBudget    `yaml:"budget"`
+	// Fallback configures optional ordered provider failover chains and
+	// per-provider circuit-breaker cooldowns for runs driven by this workflow.
+	Fallback FallbackConfig `yaml:"fallback,omitempty"`
+	// RedactPII enables opt-in PII redaction alongside default secret
+	// redaction on outward-facing surfaces.
+	RedactPII bool `yaml:"redact_pii,omitempty"`
 	// Env is a map of environment variables appended to os.Environ() for every
 	// provider invocation in this run. Useful for project-specific config or
 	// secrets sourced via shell expansion at YAML render time.
@@ -225,6 +231,9 @@ func (w *Workflow) Validate() error {
 		}
 	}
 	if err := w.Defaults.Isolation.validate(); err != nil {
+		return err
+	}
+	if err := w.Fallback.Validate(); err != nil {
 		return err
 	}
 	// Validate that every `needs` reference points at a real subtask id.

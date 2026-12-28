@@ -501,3 +501,44 @@ env:
 		t.Errorf("expected openai-only field error, got %v", err)
 	}
 }
+
+func TestLoadProviderDescriptor_ZDRPromptCacheAndCachePricing(t *testing.T) {
+	d, err := writeDescriptor(t, `name: openrouter
+kind: openai
+api:
+  base_url: https://openrouter.ai/api/v1
+model: anthropic/claude-sonnet-4.5
+pricing:
+  anthropic/claude-sonnet-4.5:
+    input_usd_per_mtok: 3.0
+    output_usd_per_mtok: 15.0
+    cache_read_usd_per_mtok: 0.30
+    cache_write_usd_per_mtok: 3.75
+options:
+  zdr: true
+  prompt_cache: true
+`)
+	if err != nil {
+		t.Fatalf("LoadProviderDescriptor: %v", err)
+	}
+	if d.Options.ZDR == nil || !*d.Options.ZDR {
+		t.Errorf("expected options.zdr=true, got %v", d.Options.ZDR)
+	}
+	if d.Options.PromptCache == nil || !*d.Options.PromptCache {
+		t.Errorf("expected options.prompt_cache=true, got %v", d.Options.PromptCache)
+	}
+	p := d.Pricing["anthropic/claude-sonnet-4.5"]
+	if p.CacheReadUSDPerMtok != 0.30 || p.CacheWriteUSDPerMtok != 3.75 {
+		t.Errorf("cache pricing = %+v", p)
+	}
+	if _, err := writeDescriptor(t, `name: openrouter
+kind: openai
+api:
+  base_url: https://openrouter.ai/api/v1
+model: m
+pricing:
+  m: {input_usd_per_mtok: 1, output_usd_per_mtok: 2, cache_read_usd_per_mtok: -0.1}
+`); err == nil || !strings.Contains(err.Error(), "cannot be negative") {
+		t.Errorf("expected negative cache price error, got %v", err)
+	}
+}

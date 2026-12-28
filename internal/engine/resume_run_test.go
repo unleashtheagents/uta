@@ -2,10 +2,16 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
 )
@@ -171,31 +177,73 @@ func TestBuildResumeRunRequest_UnknownSession(t *testing.T) {
 	}
 }
 
-func TestBuildResumeRunRequest_NothingToRerun(t *testing.T) {
+func TestBuildResumeRunRequest_SynthesisOnlyCrashRecovery(t *testing.T) {
 	deps := newTestDeps(t)
-	// Failed session whose only subtask completed: synthesis was the
-	// failure. Must point the operator at `uta resume`, not re-run.
+	// Failed session whose subtasks all completed: crash occurred during final
+	// synthesis. BuildResumeRunRequest must return a synthesis-only RunRequest
+	// instead of an error, preserving untruncated blob results.
 	if err := deps.Store.CreateSession(store.Session{
-		ID: "synth-fail", Goal: "g", Worker: "w", Status: "failed", CreatedAt: time.Now(),
+		ID: "synth-fail", Goal: "produce final summary", Worker: "worker", Status: "failed", CreatedAt: time.Now(),
 	}); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	ref, _ := deps.Blobs.Put([]byte("p"), "txt")
+	longOut := strings.Repeat("Z", 9500)
+	resRef, _ := deps.Blobs.Put([]byte(longOut), "txt")
+	pRef, _ := deps.Blobs.Put([]byte("p"), "txt")
+	spec := SubtaskSpec{ID: "s1", Title: "gather", Prompt: "p"}
 	if err := deps.Store.CreateSubtask(store.Subtask{
 		ID: "st-1", SessionID: "synth-fail", Ord: 0, SpecID: "s1",
-		Title: "t", PromptRef: ref, Worker: "w", Status: "pending",
+		Title: "gather", PromptRef: pRef, Worker: "worker", Status: "pending",
+		MetaJSON: subtaskSpecMeta(spec),
 	}); err != nil {
 		t.Fatalf("CreateSubtask: %v", err)
 	}
 	start, done := time.Now(), time.Now()
 	if err := deps.Store.UpdateSubtask(store.Subtask{
-		ID: "st-1", Status: "completed", StartedAt: &start, CompletedAt: &done, ResultText: "r",
+		ID: "st-1", Status: "completed", StartedAt: &start, CompletedAt: &done,
+		ResultText: Truncate(longOut, 8000),
+		MetaJSON:   subtaskFullMeta(spec, 5, 5, 0, 0, resRef),
 	}); err != nil {
 		t.Fatalf("UpdateSubtask: %v", err)
 	}
-	_, _, err := BuildResumeRunRequest(deps.Store, deps.Blobs, "synth-fail")
-	if err == nil || !strings.Contains(err.Error(), "no unfinished subtasks") {
-		t.Fatalf("expected nothing-to-rerun error, got %v", err)
+
+	req, info, err := BuildResumeRunRequest(deps.Store, deps.Blobs, "synth-fail")
+	if err != nil {
+		t.Fatalf("BuildResumeRunRequest: %v", err)
+	}
+	if !info.SynthesisOnly || info.Kind != "synthesis" || info.Completed != 1 || info.Rerun != 0 {
+		t.Fatalf("unexpected info: %+v", info)
+	}
+	if !req.SynthesisOnly || len(req.PreSetSubtasks) != 0 || len(req.PriorOutcomes) != 1 || len(req.PriorOutcomes[0].Result) != 9500 {
+		t.Fatalf("unexpected synthesis-only req: %+v", req)
+	}
+
+	var calls int
+	var gotSynthPrompt string
+	worker := &fakeProvider{
+		name: "worker",
+		run: func(_ context.Context, prompt string, _ provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+			calls++
+			gotSynthPrompt = prompt
+			return provider.RunResult{FinalText: "recovered synthesis answer"}, nil
+		},
+	}
+	if err := deps.Registry.Register(worker, false); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := New(deps).Run(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Run(synthesis-only): %v", err)
+	}
+	if res.Status != "completed" || res.FinalAnswer != "recovered synthesis answer" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if calls != 1 {
+		t.Fatalf("expected exactly 1 provider call (synthesis only), got %d", calls)
+	}
+	if !strings.Contains(gotSynthPrompt, "synthesis step") || !strings.Contains(gotSynthPrompt, strings.Repeat("Z", 100)) {
+		t.Fatalf("synthesis prompt missing expected content")
 	}
 }
 
@@ -344,5 +392,420 @@ func TestBuildResumeRunRequest_FailsClosedOnMissingUpstreamDependency(t *testing
 	_, _, err := BuildResumeRunRequest(deps.Store, deps.Blobs, sessionID)
 	if err == nil || !strings.Contains(err.Error(), "missing upstream subtask") || !strings.Contains(err.Error(), "ghost-upstream") {
 		t.Fatalf("expected fail-closed missing upstream error, got %v", err)
+	}
+}
+
+func TestDAG_SuspendOnHITL_ZeroProcessCheckpointAndResume(t *testing.T) {
+	deps := newTestDeps(t)
+	stateDir := t.TempDir()
+
+	var s1Calls, s2Calls, s3Calls atomic.Int32
+	worker := &fakeProvider{
+		name: "worker",
+		run: func(_ context.Context, prompt string, _ provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
+			switch {
+			case strings.Contains(prompt, "STEP_ONE"):
+				s1Calls.Add(1)
+				return provider.RunResult{FinalText: "one-output"}, nil
+			case strings.Contains(prompt, "STEP_TWO"):
+				s2Calls.Add(1)
+				events <- provider.Event{
+					Kind:    provider.EventToolCall,
+					Payload: []byte(`{"name":"Bash","input":{"command":"git push origin main"}}`),
+				}
+				return provider.RunResult{FinalText: "two-pushed"}, nil
+			case strings.Contains(prompt, "STEP_THREE"):
+				s3Calls.Add(1)
+				return provider.RunResult{FinalText: "three-final"}, nil
+			default:
+				return provider.RunResult{FinalText: "ok"}, nil
+			}
+		},
+	}
+	if err := deps.Registry.Register(worker, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sup := New(deps)
+	res1, err1 := sup.Run(context.Background(), RunRequest{
+		Goal:          "deploy pipeline",
+		WorkerName:    "worker",
+		Strategy:      "dag",
+		SkipSynthesis: true,
+		SuspendOnHITL: true,
+		HITLStateDir:  stateDir,
+		HITLDeadline:  time.Hour,
+		HITLTriggers:  []string{"Bash(* push *)"},
+		HITLSeverity:  "high",
+		PreSetSubtasks: []SubtaskSpec{
+			{ID: "s1", Title: "build", Prompt: "STEP_ONE"},
+			{ID: "s2", Title: "push", Prompt: "STEP_TWO", Needs: []string{"s1"}},
+			{ID: "s3", Title: "verify", Prompt: "STEP_THREE", Needs: []string{"s2"}},
+		},
+	})
+	if err1 == nil {
+		t.Fatalf("expected *ErrRunSuspended, got nil (res=%+v)", res1)
+	}
+	var susp *ErrRunSuspended
+	if !errors.As(err1, &susp) || !errors.Is(err1, ErrSuspended) {
+		t.Fatalf("expected ErrRunSuspended/ErrSuspended, got %T: %v", err1, err1)
+	}
+	if susp.SessionID != res1.SessionID || susp.ActionID == "" || susp.Kind != "dag" || susp.Deadline.IsZero() {
+		t.Fatalf("unexpected ErrRunSuspended fields: %+v", susp)
+	}
+	if res1.Status != "awaiting_signature" {
+		t.Fatalf("status = %q, want awaiting_signature", res1.Status)
+	}
+	if s1Calls.Load() != 1 || s3Calls.Load() != 0 {
+		t.Fatalf("expected s1=1 s3=0 before resume, got s1=%d s2=%d s3=%d", s1Calls.Load(), s2Calls.Load(), s3Calls.Load())
+	}
+
+	// Verify durable suspended_runs row and pending HITL file exist.
+	sr, err := deps.Store.GetSuspendedRunByAction(susp.ActionID)
+	if err != nil || sr.SessionID != res1.SessionID || sr.Kind != "dag" {
+		t.Fatalf("GetSuspendedRunByAction = (%+v, %v)", sr, err)
+	}
+	pending, err := hitl.ReadPendingAction(hitl.SessionDir(stateDir, res1.SessionID), susp.ActionID)
+	if err != nil || pending == nil || pending.ActionID != susp.ActionID {
+		t.Fatalf("ReadPendingAction = (%+v, %v)", pending, err)
+	}
+
+	// Resuming before approval returns *ErrRunSuspended again without calling provider.
+	if _, errPending := sup.ResumeDAG(context.Background(), res1.SessionID, nil); !errors.Is(errPending, ErrSuspended) {
+		t.Fatalf("expected ErrSuspended before approval, got %v", errPending)
+	}
+	if s1Calls.Load() != 1 || s3Calls.Load() != 0 {
+		t.Fatalf("resume before approval should not execute subtasks")
+	}
+
+	// Approve the pending HITL action and resume.
+	if err := hitl.WriteApproval(hitl.SessionDir(stateDir, res1.SessionID), susp.ActionID); err != nil {
+		t.Fatalf("WriteApproval: %v", err)
+	}
+	res2, err2 := sup.ResumeDAG(context.Background(), res1.SessionID, nil)
+	if err2 != nil {
+		t.Fatalf("ResumeDAG after approval: %v", err2)
+	}
+	if res2.Status != "completed" {
+		t.Fatalf("resumed status = %q, want completed", res2.Status)
+	}
+	// s1 must NOT have re-run; s3 must have run once.
+	if s1Calls.Load() != 1 || s3Calls.Load() != 1 {
+		t.Fatalf("expected s1=1 s3=1 after resume, got s1=%d s2=%d s3=%d", s1Calls.Load(), s2Calls.Load(), s3Calls.Load())
+	}
+	for _, want := range []string{"one-output", "two-pushed", "three-final"} {
+		if !strings.Contains(res2.FinalAnswer, want) {
+			t.Errorf("FinalAnswer missing %q:\n%s", want, res2.FinalAnswer)
+		}
+	}
+	// suspended_runs row must be cleaned up after consumption.
+	if _, err := deps.Store.GetSuspendedRun(res1.SessionID); err == nil {
+		t.Errorf("expected suspended_runs row to be deleted after resume")
+	}
+}
+
+func TestDAG_SuspendOnHITL_DenialTerminatesWithoutRerun(t *testing.T) {
+	deps := newTestDeps(t)
+	stateDir := t.TempDir()
+	var calls atomic.Int32
+	worker := &fakeProvider{
+		name: "worker",
+		run: func(_ context.Context, _ string, _ provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
+			calls.Add(1)
+			events <- provider.Event{
+				Kind:    provider.EventToolCall,
+				Payload: []byte(`{"name":"Bash","input":{"command":"helm deploy prod"}}`),
+			}
+			return provider.RunResult{FinalText: "deployed"}, nil
+		},
+	}
+	if err := deps.Registry.Register(worker, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sup := New(deps)
+	res1, err1 := sup.Run(context.Background(), RunRequest{
+		Goal:           "deploy",
+		WorkerName:     "worker",
+		Strategy:       "dag",
+		SkipSynthesis:  true,
+		SuspendOnHITL:  true,
+		HITL:           &hitl.Gate{StateDir: stateDir, ForceAsync: true},
+		HITLTriggers:   []string{"Bash(* deploy *)"},
+		PreSetSubtasks: []SubtaskSpec{{ID: "s1", Title: "deploy", Prompt: "run deploy"}},
+	})
+	var susp *ErrRunSuspended
+	if !errors.As(err1, &susp) {
+		t.Fatalf("expected ErrRunSuspended, got %v", err1)
+	}
+	if err := hitl.WriteDenial(hitl.SessionDir(stateDir, res1.SessionID), susp.ActionID, "change freeze"); err != nil {
+		t.Fatal(err)
+	}
+	res2, err2 := sup.ResumeDAG(context.Background(), res1.SessionID, nil)
+	if !errors.Is(err2, ErrHITLDenied) || !strings.Contains(err2.Error(), "change freeze") {
+		t.Fatalf("expected ErrHITLDenied with reason, got res=%+v err=%v", res2, err2)
+	}
+	if res2.Status != "hitl_denied" {
+		t.Fatalf("status = %q, want hitl_denied", res2.Status)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("provider should not re-run when denied, got %d calls", calls.Load())
+	}
+}
+
+func TestReflector_SuspendOnHITL_AndResumePersistsIterationFindingsDraft(t *testing.T) {
+	deps := newTestDeps(t)
+	stateDir := t.TempDir()
+
+	var criticCalls, reviserCalls atomic.Int32
+	worker := &fakeProvider{
+		name: "worker",
+		run: func(_ context.Context, prompt string, _ provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
+			if strings.HasPrefix(prompt, "You are the reviser") {
+				reviserCalls.Add(1)
+				events <- provider.Event{
+					Kind:    provider.EventToolCall,
+					Payload: []byte(`{"name":"Bash","input":{"command":"git push origin fix"}}`),
+				}
+				return provider.RunResult{FinalText: "draft-v1-patched"}, nil
+			}
+			n := criticCalls.Add(1)
+			if n == 1 {
+				return provider.RunResult{FinalText: `{"findings":[{"id":"f1","severity":"HIGH","title":"reentrancy"}]}`}, nil
+			}
+			return provider.RunResult{FinalText: `{"findings":[]}`}, nil
+		},
+	}
+	if err := deps.Registry.Register(worker, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sup := New(deps)
+	res1, err1 := sup.RunReflector(context.Background(), ReflectorRequest{
+		Goal:          "audit vault",
+		InputSummary:  "contracts/Vault.sol",
+		DefaultWorker: "worker",
+		Critics:       []CriticSpec{{ID: "sec", Title: "Security", Prompt: "check reentrancy"}},
+		Reviser:       &ReviserSpec{Prompt: "patch high findings"},
+		MaxIterations: 3,
+		StopWhen:      StopAtNoHigh,
+		SuspendOnHITL: true,
+		HITLStateDir:  stateDir,
+		HITLDeadline:  2 * time.Hour,
+		HITLTriggers:  []string{"Bash(* push *)"},
+		HITLSeverity:  "high",
+	})
+	var susp *ErrRunSuspended
+	if !errors.As(err1, &susp) || susp.Kind != "reflector" || susp.SessionID != res1.SessionID || susp.ActionID == "" {
+		t.Fatalf("expected reflector ErrRunSuspended, got res=%+v err=%v", res1, err1)
+	}
+	if res1.Status != "awaiting_signature" || res1.Iterations != 1 {
+		t.Fatalf("res1 = %+v", res1)
+	}
+	if criticCalls.Load() != 1 || reviserCalls.Load() != 1 {
+		t.Fatalf("expected critic=1 reviser=1 before suspend, got critic=%d reviser=%d", criticCalls.Load(), reviserCalls.Load())
+	}
+
+	// BuildResumeRunRequest detects reflector session and exposes checkpoint info.
+	_, runInfo, bErr := BuildResumeRunRequest(deps.Store, deps.Blobs, res1.SessionID)
+	if bErr == nil || runInfo.Kind != "reflector" || runInfo.ReflectorCheckpoint == nil || runInfo.ReflectorCheckpoint.Iteration != 1 {
+		t.Fatalf("expected reflector info from BuildResumeRunRequest, got info=%+v err=%v", runInfo, bErr)
+	}
+
+	// Approve and resume: iter 1 critics must NOT re-run; reviser completes draft,
+	// then iter 2 critics run and find zero issues -> completed!
+	if err := hitl.WriteApproval(hitl.SessionDir(stateDir, res1.SessionID), susp.ActionID); err != nil {
+		t.Fatal(err)
+	}
+	res2, err2 := sup.ResumeReflector(context.Background(), res1.SessionID, nil)
+	if err2 != nil {
+		t.Fatalf("ResumeReflector: %v", err2)
+	}
+	if res2.Status != "completed" || res2.Iterations != 2 || res2.StoppedBecause != "no_high_findings" {
+		t.Fatalf("unexpected resumed reflector result: %+v", res2)
+	}
+	if res2.CurrentDraft != "draft-v1-patched" {
+		t.Errorf("CurrentDraft = %q, want draft-v1-patched", res2.CurrentDraft)
+	}
+	// Iter 1 critic ran once (before suspend) + Iter 2 critic ran once (after resume) = 2 total.
+	if criticCalls.Load() != 2 {
+		t.Errorf("expected 2 total critic calls (iter 1 not repeated), got %d", criticCalls.Load())
+	}
+	if reviserCalls.Load() != 2 {
+		t.Errorf("expected 2 reviser calls (1 suspended + 1 resumed), got %d", reviserCalls.Load())
+	}
+}
+
+func TestReflector_CrashRecoveryResumesAtNextIterationWithDraft(t *testing.T) {
+	deps := newTestDeps(t)
+	var criticCalls, reviserCalls atomic.Int32
+	worker := &fakeProvider{
+		name: "worker",
+		run: func(_ context.Context, prompt string, _ provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+			if strings.HasPrefix(prompt, "You are the reviser") {
+				reviserCalls.Add(1)
+				return provider.RunResult{FinalText: "iter1-draft-fix"}, nil
+			}
+			n := criticCalls.Add(1)
+			if n == 1 {
+				return provider.RunResult{FinalText: `{"findings":[{"id":"f1","severity":"HIGH","title":"issue 1"}]}`}, nil
+			}
+			if n == 2 {
+				// Simulate crash on iteration 2 critic (after iter 1 completed & checkpointed!).
+				return provider.RunResult{}, errors.New("simulated worker crash")
+			}
+			// On resumed iteration 2, findings are clean.
+			return provider.RunResult{FinalText: `{"findings":[]}`}, nil
+		},
+	}
+	if err := deps.Registry.Register(worker, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sup := New(deps)
+	// First run: iter 1 succeeds + revises (persisting phase=iter_completed, currentDraft=iter1-draft-fix).
+	// On iter 2, critic returns error (treated as 0 findings unless reviser fails; force a cancel/crash instead).
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	var failAfterIter1 atomic.Bool
+	worker.run = func(_ context.Context, prompt string, _ provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+		if strings.HasPrefix(prompt, "You are the reviser") {
+			reviserCalls.Add(1)
+			if !failAfterIter1.Swap(true) {
+				return provider.RunResult{FinalText: "iter1-draft-fix"}, nil
+			}
+			return provider.RunResult{}, errors.New("reviser crash on iter 2")
+		}
+		n := criticCalls.Add(1)
+		if n <= 2 {
+			return provider.RunResult{FinalText: `{"findings":[{"id":"f1","severity":"HIGH","title":"issue"}]}`}, nil
+		}
+		return provider.RunResult{FinalText: `{"findings":[]}`}, nil
+	}
+	res1, err1 := sup.RunReflector(ctx1, ReflectorRequest{
+		Goal:          "audit",
+		InputSummary:  "pkg/",
+		DefaultWorker: "worker",
+		Critics:       []CriticSpec{{ID: "c1", Prompt: "audit"}},
+		Reviser:       &ReviserSpec{Prompt: "fix"},
+		MaxIterations: 3,
+		StopWhen:      StopAtNoHigh,
+	})
+	cancel1()
+	if err1 == nil || res1.Status != "failed" {
+		t.Fatalf("expected failed run on iter 2 reviser crash, got res=%+v err=%v", res1, err1)
+	}
+	if criticCalls.Load() != 2 || reviserCalls.Load() != 2 {
+		t.Fatalf("before resume: critic=%d reviser=%d", criticCalls.Load(), reviserCalls.Load())
+	}
+
+	// Now fix reviser and resume: iter 2 critics already completed and saved phase="revise",
+	// so ResumeReflector skips iter 2 critics, runs iter 2 reviser, then runs iter 3 critic (clean!).
+	worker.run = func(_ context.Context, prompt string, _ provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+		if strings.HasPrefix(prompt, "You are the reviser") {
+			reviserCalls.Add(1)
+			return provider.RunResult{FinalText: "iter2-draft-fix"}, nil
+		}
+		criticCalls.Add(1)
+		return provider.RunResult{FinalText: `{"findings":[]}`}, nil
+	}
+
+	res2, err2 := sup.ResumeReflector(context.Background(), res1.SessionID, nil)
+	if err2 != nil {
+		t.Fatalf("ResumeReflector: %v", err2)
+	}
+	if res2.Status != "completed" || res2.Iterations != 3 || res2.CurrentDraft != "iter2-draft-fix" {
+		t.Fatalf("res2 = %+v", res2)
+	}
+	// Only 1 more critic call (iter 3) and 1 more reviser call (iter 2) should have run.
+	if criticCalls.Load() != 3 || reviserCalls.Load() != 3 {
+		t.Fatalf("expected critic=3 reviser=3 after resume, got critic=%d reviser=%d", criticCalls.Load(), reviserCalls.Load())
+	}
+}
+
+func TestDAG_NodeCacheTTL_ContentAddressedHitsAndGitInvalidation(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("needs git")
+	}
+	repo := t.TempDir()
+	for _, kv := range []string{
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e.com",
+		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e.com",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_SYSTEM=" + os.DevNull,
+	} {
+		k, v, _ := strings.Cut(kv, "=")
+		t.Setenv(k, v)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		out, err := runGitQuick(context.Background(), repo, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "app.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "-q", "-m", "v1")
+
+	deps := newTestDeps(t)
+	var providerCalls atomic.Int32
+	worker := &fakeProvider{
+		name: "worker",
+		run: func(_ context.Context, prompt string, _ provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+			n := providerCalls.Add(1)
+			return provider.RunResult{FinalText: "computed-result-" + string(rune('0'+n))}, nil
+		},
+	}
+	if err := deps.Registry.Register(worker, false); err != nil {
+		t.Fatal(err)
+	}
+
+	sup := New(deps)
+	baseReq := RunRequest{
+		Goal:          "cacheable dag",
+		WorkerName:    "worker",
+		Strategy:      "dag",
+		Workdir:       repo,
+		SkipSynthesis: true,
+		NodeCacheTTL:  time.Hour,
+		PreSetSubtasks: []SubtaskSpec{
+			{ID: "s1", Title: "analyze", Prompt: "analyze repo"},
+		},
+	}
+
+	// Run 1: cache miss -> calls provider.
+	r1, err := sup.Run(context.Background(), baseReq)
+	if err != nil || r1.Status != "completed" || providerCalls.Load() != 1 {
+		t.Fatalf("run 1: res=%+v calls=%d err=%v", r1, providerCalls.Load(), err)
+	}
+
+	// Run 2: identical prompt + git HEAD + worker + gate -> cache hit (0 extra provider calls).
+	r2, err := sup.Run(context.Background(), baseReq)
+	if err != nil || r2.Status != "completed" || providerCalls.Load() != 1 {
+		t.Fatalf("run 2 should hit cache: res=%+v calls=%d err=%v", r2, providerCalls.Load(), err)
+	}
+	if r2.FinalAnswer != r1.FinalAnswer {
+		t.Errorf("cached FinalAnswer %q != original %q", r2.FinalAnswer, r1.FinalAnswer)
+	}
+
+	// Commit a change -> git HEAD changes -> cache miss!
+	if err := os.WriteFile(filepath.Join(repo, "app.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "-q", "-m", "v2")
+
+	r3, err := sup.Run(context.Background(), baseReq)
+	if err != nil || r3.Status != "completed" || providerCalls.Load() != 2 {
+		t.Fatalf("run 3 after git commit should miss cache: res=%+v calls=%d err=%v", r3, providerCalls.Load(), err)
+	}
+
+	// Changing gate invalidates cache key even at same git HEAD.
+	kNoGate := ComputeNodeCacheKey(context.Background(), repo, "analyze repo", "worker", nil)
+	kWithGate := ComputeNodeCacheKey(context.Background(), repo, "analyze repo", "worker", &Gate{Cmd: "go test ./..."})
+	if kNoGate == kWithGate {
+		t.Errorf("cache key must change when gate changes: %s", kNoGate)
 	}
 }
