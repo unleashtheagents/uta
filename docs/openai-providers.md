@@ -38,9 +38,10 @@ CLI provider, set `UTA_DISABLED_PROVIDERS=gemini,groq`.
 
 ## 2. What every native HTTP provider gets
 
-- **Nine built-in tools + `.mcp.json` bridge** — `read_file`, `write_file`,
-  `edit_file`, `list_dir`, `search_files`, `glob`, `run_command`, live web
-  grounding (`tavily_search`, `tavily_extract` wrapped in **OWASP ASI01
+- **Twelve built-in tools + `.mcp.json` bridge** — `read_file`, `write_file`,
+  `edit_file`, `list_dir`, `search_files`, `glob`, `run_command`, inter-agent
+  coordination (`whiteboard_write`, `whiteboard_read`, `memory_recall`), live
+  web grounding (`tavily_search`, `tavily_extract` wrapped in **OWASP ASI01
   cryptographic nonce boundary tags** with prompt-injection detection), plus
   every MCP server in `.mcp.json` (`mcp__<server>__<tool>`).
 - **Automatic rules & `SKILL.md` discovery** — `AGENTS.md`, `CLAUDE.md`,

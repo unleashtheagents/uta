@@ -1,6 +1,6 @@
 # Agentic OS & AI Director Roadmap — Status
 
-**As of 2026-12-24 (`next` / Wave 2 AI Director Release).** Comprehensive snapshot of the 20-item Agentic OS Mission Profiles roadmap plus the Wave 1 and Wave 2 **AI Director & Self-Improving Coordinator** pillars shipped on `next`.
+**As of 2026-12-28 (`main` — Wave 2 AI Director + P0/P1 Security & Reliability Hardening).** Authoritative current status of the 20-item Agentic OS Mission Profiles roadmap plus the Wave 1 and Wave 2 **AI Director & Self-Improving Coordinator** pillars and subsequent security, reliability, and Windows CI hardening. (For the historical May 2026 baseline audit snapshot, see [`AUDIT-AGENTIC-OS.md`](AUDIT-AGENTIC-OS.md).)
 
 | Milestone Tier | Count |
 |---|---|
@@ -9,6 +9,11 @@
 | 🟡 Partial (<8/10) | 0 |
 | ❌ Failed audit | 0 |
 | **Total (Original 20-Item Agentic OS Matrix)** | **20** |
+
+> **Post-Wave-2 Hardening Applied on `main`:**
+> - **Security & Control Plane:** Web Mission Control bearer-token auth + strict local `Host`/`Origin`/CSRF/CSP/DOM-XSS hardening; HTTP MCP `Host`/`Sec-Fetch-Site`/client-scoped cancellation; sandbox write-denies on `.mcp.json`/`.claude/settings*.json`/`.agents/hooks.json`, Seatbelt quoting, SSRF/IMDS proxy dialer blocking, `bwrap --unshare-uts --cap-drop ALL --size`, ambient secret scrubbing across uncovered CLIs & MCP children, workspace symlink traversal validation, `uta import` atomic rollback & path containment, and ledger `Pos <= 0` / redaction forgery fixes.
+> - **Governance & Policy:** Pre-execution `capability.Gate` enforcement in `scopedToolGate`, multiline/tab glob & `fs.*` path-only matching, `UTA_REPLAN:` gate-stripping & isolation/worker pinning, `verifyguard` fail-closed & NUL/symlink/skip-pattern hardening, `codex --full-auto` scoping, and sentinel screening on `mcp__*` with head/tail argument preservation.
+> - **Reliability & Wave 2 Repair:** Truncated undo snapshot safety, per-block mission `par for`/`judge` semaphores, FTS5/vec0 cleanup in `Dream`/`Reindex`, blob GC protection for checkpoints/`result_ref`, optimistic-concurrency AI Merge Referee, sub-cent micro-USD budget precision + sentinel/compaction billing, `UTA_DIRECTOR_HINTS` runtime injection, honest unmeasured offline `uta optimize` metrics, ACP tool-call normalization, OTel secret redaction, non-root `bubblewrap` Docker image, and full Windows CI parity.
 
 ---
 

@@ -3,9 +3,12 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/store"
@@ -40,6 +43,7 @@ func seedDemoTrajectory(app *App) string {
 		Status:    "running",
 		CreatedAt: now,
 		ModeName:  "dev",
+		MetaJSON:  `{"demo":true}`,
 	})
 	emit := func(subID string, kind trajectory.Kind, payload map[string]any) {
 		raw, _ := json.Marshal(payload)
@@ -68,9 +72,9 @@ func seedDemoTrajectory(app *App) string {
 		inTok, outTok                       int64
 		usd                                 float64
 	}{
-		{"s1", "Map HTTP middleware & design limiter contract", "agy", "Mapped HandlerFunc chain and extracted Limiter interface.", "", nil, 1820, 410, 0.0012},
-		{"s2", "Implement sharded token-bucket middleware", "claude", "Added internal/ratelimit/limiter.go and 429 Retry-After middleware.", "go test ./internal/http/...", []string{"s1"}, 3140, 890, 0.0017},
-		{"s3", "Author race + burst boundary tests", "nebius:super", "Added 14 table tests + concurrent race test; all green.", "go test -race ./internal/ratelimit/...", []string{"s1"}, 2650, 740, 0.0015},
+		{"s1", "Map HTTP middleware & design limiter contract", "agy", "Mapped HandlerFunc chain and extracted Limiter interface.", "", nil, 1820, 410, 0.0014},
+		{"s2", "Implement sharded token-bucket middleware", "claude", "Added internal/ratelimit/limiter.go and 429 Retry-After middleware.", "go test ./internal/http/...", []string{"s1"}, 3140, 890, 0.0024},
+		{"s3", "Author race + burst boundary tests", "nebius:super", "Added 14 table tests + concurrent race test; all green.", "go test -race ./internal/ratelimit/...", []string{"s1"}, 2650, 740, 0.0020},
 	}
 	for i, st := range subs {
 		subUUID := uuid.NewString()
@@ -164,13 +168,15 @@ No provider keys or external agent CLIs are required.`,
 			}
 			short := shortID(sessionID)
 
+			out := cmd.OutOrStdout()
 			bold, dim, green, cyan, yellow, red, reset := "\x1b[1m", "\x1b[2m", "\x1b[32m", "\x1b[36m", "\x1b[33m", "\x1b[31m", "\x1b[0m"
-			if noColor || asJSON {
+			useColor := !noColor && !asJSON && os.Getenv("NO_COLOR") == "" && isDemoTTYWriter(out)
+			if !useColor {
 				bold, dim, green, cyan, yellow, red, reset = "", "", "", "", "", "", ""
 			}
 
 			if asJSON {
-				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
 				return enc.Encode(map[string]any{
 					"session_id":   sessionID,
@@ -185,7 +191,6 @@ No provider keys or external agent CLIs are required.`,
 				})
 			}
 
-			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "%suta — AI Director Zero-Key Interactive Tour%s\n", bold, reset)
 			fmt.Fprintf(out, "  %sgoal:%s     %s\n", dim, reset, demoGoalText)
 			fmt.Fprintf(out, "  %ssession:%s  %s  %smode:%s dev  %sstrategy:%s dag (auto-isolated worktrees)\n\n", dim, reset, short, dim, reset, dim, reset)
@@ -230,4 +235,11 @@ No provider keys or external agent CLIs are required.`,
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit structured JSON summary")
 	cmd.Flags().BoolVar(&noRecord, "no-record", false, "do not persist the demo trajectory into SQLite")
 	return cmd
+}
+
+func isDemoTTYWriter(w io.Writer) bool {
+	if f, ok := w.(*os.File); ok {
+		return isatty.IsTerminal(f.Fd())
+	}
+	return false
 }

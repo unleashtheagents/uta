@@ -372,8 +372,19 @@ const zeroProviderOnboardingText = `Welcome to uta — 0 providers detected, and
 // NewRootCmd builds and returns the root `uta` Cobra command tree.
 func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
-		Use:           "uta",
-		Short:         "unleash the agents — a CLI agent orchestrator",
+		Use:   "uta",
+		Short: "unleash the agents — AI Director & multi-agent CLI orchestrator",
+		Long: `uta — unleash the agents (pure-Go AI Director & multi-agent orchestrator).
+
+Core daily commands:
+  uta demo                 Zero-key 15-second tour (DAG, worktrees, sentinel, ledger)
+  uta setup                Configure Nebius/OpenAI/Anthropic keys & spend caps
+  uta run -g "<goal>"      Decompose a goal into a DAG, fan out, verify, synthesize
+  uta shell                Interactive AI Director REPL (default when run bare in a TTY)
+  uta pr / uta issue       Autonomous branch-to-PR, GitHub Issue-to-PR, and CI watch
+  uta undo [--diff]        Preview or roll back workspace changes from a run
+  uta serve --web --open   Live SSE Web Mission Control (+ --acp / --mcp / --mcp-http)
+  uta sessions / ledger    Inspect recorded runs, trajectories, and SHA-256 hash chains`,
 		Version:       version.String(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -386,7 +397,7 @@ func NewRootCmd() *cobra.Command {
 	root.PersistentFlags().String("mode", "", "MissionProfile name (see 'uta mode list'). When set, the profile's env is merged in and its allowed_tools restricts --pre-approve.")
 
 	// Group commands so `uta --help` reads as a guided menu instead of a
-	// flat 28-entry list. addTo assigns the group id and registers.
+	// flat list of all subcommands. addTo assigns the group id and registers.
 	addTo := func(groupID string, cmds ...*cobra.Command) {
 		for _, c := range cmds {
 			c.GroupID = groupID

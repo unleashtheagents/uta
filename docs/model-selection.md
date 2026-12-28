@@ -113,11 +113,15 @@ The same pattern pins gemini: `binary: gemini`,
 
 ## Running local models (Ollama)
 
-uta drives *CLIs*, not model APIs, so a local model reaches uta the same way
-any other does: through a CLI wrapped in a declarative provider. [Ollama](https://ollama.com)
-is the runtime; how you wrap it depends on what you want the model to *do*.
-Bake the model tag straight into `argv` — one descriptor per model (from
-`ollama list`).
+For full agentic coding with file tools, shell commands, `.uta/permissions.yaml`,
+and `uta undo`, connect Ollama over its OpenAI-compatible HTTP API — either
+zero-config (`OLLAMA_HOST` / `UTA_OLLAMA_MODEL` / `UTA_DETECT_LOCAL=1`) or via
+`uta providers add ollama --model <tag>` (see [`docs/openai-providers.md`](openai-providers.md)).
+
+If you only want a lightweight text-in/text-out role (planner, synthesizer, or
+`uta discuss`) without the HTTP tool loop, you can also wrap the `ollama` CLI
+directly as a `kind: cli` declarative provider. Bake the model tag straight into
+`argv` — one descriptor per model (from `ollama list`).
 
 ### Text / reasoning roles — wrap `ollama run`
 

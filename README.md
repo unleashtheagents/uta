@@ -152,8 +152,6 @@ uta mission run examples/nebius-nemotron.steer        # steer mission on Nebius
 uta bench                                             # side-by-side provider latency, throughput & cost benchmark
 ```
 
-> **Nebius × NVIDIA Global AI Hackathon Updates:** Built the native `nebius` Token Factory coordinator across all 5 Nemotron tiers (Ultra, Super, Nano, Lightning, Super-VL) with engine-executed 90/10 role routing, repo-map scout planning, the agentic tool loop, `.uta/permissions.yaml` + hooks, universal `uta undo`, Super-VL vision, `.mcp.json` tool bridging, Nano compaction, Lightning ~200 ms pre-execution sentinel, Nebius `/v1/embeddings` hybrid memory RAG, and counterfactual cost reporting. See [`docs/DEVPOST-NEBIUS-HACKATHON.md`](docs/DEVPOST-NEBIUS-HACKATHON.md).
-
 ## Interactive `uta shell`, Plan Studio & Multi-Lane Progress
 
 `uta shell` (or bare `uta` in a terminal) is a persistent AI Director REPL with **Tab completion** (`/commands`, `@agents`, `@files`, modes), **bracketed multi-line paste**, **code-safe Markdown wrapping with TTY ANSI styling**, `/studio` (interactive Director Plan Studio), `/direct` & `/fanout`, `@<agent>` single-turn routing, `@<file>` context attachment, `/diff`, `/rewind`, `/image`, `/skills`, and `/mission`. See [`docs/shell.md`](docs/shell.md).
@@ -261,3 +259,7 @@ internal/ghpr/            # GitHub PR & CI check inspection through gh (`uta pr`
 ## License
 
 MIT — see `LICENSE`.
+
+---
+
+*Background:* Original Nebius × NVIDIA Nemotron coordinator showcase notes live in [`docs/DEVPOST-NEBIUS-HACKATHON.md`](docs/DEVPOST-NEBIUS-HACKATHON.md).

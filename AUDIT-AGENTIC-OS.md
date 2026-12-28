@@ -1,4 +1,6 @@
-# Agentic OS Roadmap — Codebase Audit
+# Agentic OS Roadmap — Historical Codebase Audit (May 2026)
+
+> **Historical Snapshot:** This file preserves the original automated audit generated on 2026-05-19 before Wave 1, Wave 2, and the December 2026 hardening pass. The gaps listed below have since been reconciled; see [`STATUS-AGENTIC-OS.md`](STATUS-AGENTIC-OS.md) for the current status of `main`.
 
 Generated 2026-05-19T16:40:07Z
 Auditor: `gemini`  ·  Items audited: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
