@@ -90,12 +90,13 @@ func TestTavilySearch_WrapsOutputInCryptographicNonceFence(t *testing.T) {
 		t.Fatalf("expected unique per-call cryptographic nonces, got identical %q", tag1)
 	}
 
-	// Persistent RESEARCH_DATABASE.md keeps clean markdown citations.
+	// Persistent RESEARCH_DATABASE.md retains both citations and the cryptographic
+	// nonce fence so future sessions reading it cannot suffer second-order prompt injection.
 	dbBytes, err := os.ReadFile(filepath.Join(ctxDir, "RESEARCH_DATABASE.md"))
 	if err != nil {
 		t.Fatalf("expected RESEARCH_DATABASE.md to be written: %v", err)
 	}
-	if !strings.Contains(string(dbBytes), "Go Context Docs") || strings.Contains(string(dbBytes), "<<<UNTRUSTED-") {
+	if !strings.Contains(string(dbBytes), "Go Context Docs") || !strings.Contains(string(dbBytes), "<<<UNTRUSTED-TAVILY-SEARCH-") {
 		t.Fatalf("unexpected RESEARCH_DATABASE.md content:\n%s", string(dbBytes))
 	}
 }
