@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -128,7 +130,9 @@ func pushOTLP(cmd *cobra.Command, endpoint string, trace otel.ExportTraceService
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	applyOTLPHeaders(req.Header, os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"))
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("push OTLP: %w", err)
 	}
@@ -146,6 +150,33 @@ func pushOTLP(cmd *cobra.Command, endpoint string, trace otel.ExportTraceService
 	}
 	fmt.Fprintf(cmd.ErrOrStderr(), "pushed %d span(s) to %s\n", spanCount, url)
 	return nil
+}
+
+// applyOTLPHeaders parses the OTel-standard OTEL_EXPORTER_OTLP_HEADERS
+// ("k1=v1,k2=v2" with percent-decoded values) and sets them on h.
+func applyOTLPHeaders(h http.Header, raw string) {
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	for _, pair := range strings.Split(raw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k == "" {
+			continue
+		}
+		if decoded, err := url.QueryUnescape(v); err == nil {
+			v = decoded
+		}
+		h.Set(k, v)
+	}
 }
 
 func prettyPrintTrajectory(w interface{ Write([]byte) (int, error) }, sess store.Session, events []store.EventRow) error {

@@ -20,6 +20,9 @@ allowed_tools:
   - list_dir
   - search_files
   - glob
+  - whiteboard_read
+  - whiteboard_write
+  - memory_recall
   - Bash(go *)
   - Bash(npm *)
   - Bash(pytest*)
@@ -122,6 +125,9 @@ allowed_tools:
   - glob
   - tavily_search
   - tavily_extract
+  - whiteboard_read
+  - whiteboard_write
+  - memory_recall
   - Write(.uta/context/**)
   - Edit(.uta/context/**)
   - write_file(.uta/context/**)

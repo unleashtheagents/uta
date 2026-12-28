@@ -135,6 +135,16 @@ func (r *Rules) resolve(sc Scope, base []string) *Policy {
 	if sc.StateDir != "" {
 		p.addRuleFrom(kindDenyWrite, absolute(sc.StateDir, sc.Workdir), "uta's database", always)
 	}
+	// If the project has initialized a real (non-symlink) .uta/context directory,
+	// allow writes strictly inside it (shared research/context scratchpad such as
+	// RESEARCH_DATABASE.md) while keeping .uta/ config, rules, and DB locked down.
+	utaDir := filepath.Join(sc.Workdir, ".uta")
+	ctxDir := filepath.Join(utaDir, "context")
+	if uInfo, uerr := os.Lstat(utaDir); uerr == nil && uInfo.IsDir() && uInfo.Mode()&os.ModeSymlink == 0 {
+		if cInfo, cerr := os.Lstat(ctxDir); cerr == nil && cInfo.IsDir() && cInfo.Mode()&os.ModeSymlink == 0 {
+			p.addRuleFrom(kindWrite, ctxDir, "{workdir}/.uta/context", always)
+		}
+	}
 	add(kindDenyRead, "{uta_home}")
 
 	// Escape expanded placeholder values so workdir/home names containing

@@ -62,6 +62,9 @@ type sentinelVerdict struct {
 	Model     string
 	LatencyMS int64
 	Reason    string
+	TokensIn  int64
+	TokensOut int64
+	USD       float64
 }
 
 // sentinelGuardedTools lists the tools that can mutate the workspace or run
@@ -163,6 +166,11 @@ func (n *Nebius) sentinelCheck(ctx context.Context, client *http.Client, apiKey,
 	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
 		v.Reason = "unparseable verdict"
 		return v
+	}
+	v.TokensIn = parsed.Usage.PromptTokens
+	v.TokensOut = parsed.Usage.CompletionTokens
+	if v.TokensIn > 0 || v.TokensOut > 0 {
+		v.USD, _ = p.estimateUSD(opts.Env, model, v.TokensIn, v.TokensOut)
 	}
 	answer := strings.ToUpper(strings.TrimSpace(stripThinkTags(parsed.Choices[0].Message.Content)))
 	switch {

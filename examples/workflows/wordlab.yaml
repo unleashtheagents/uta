@@ -4,8 +4,7 @@
 # Usage (needs a Nebius Token Factory key: uta setup):
 #
 #   mkdir /tmp/wordlab && cd /tmp/wordlab && go mod init wordlab
-#   printf 'a readme with words words words
-' > README.md
+#   printf 'a readme with words words words\n' > README.md
 #   uta run -f $OLDPWD/examples/workflows/wordlab.yaml -y
 #   go run ./cmd/wordlab README.md 8
 #

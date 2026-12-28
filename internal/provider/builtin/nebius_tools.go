@@ -1016,11 +1016,11 @@ func blackboardDirExists(path string) bool {
 
 // resolveBlackboardDBPath locates the active SQLite database (`uta.db`) for
 // worker blackboard and institutional memory tools:
-//  1. UTA_PROJECT_ROOT -> `<root>/.uta/state/uta.db` (or `<root>/.uta/uta.db` if present)
-//  2. UTA_MAIN_WORKDIR / opts.Workdir -> `<dir>/.uta/state/uta.db` (or `<dir>/.uta/uta.db` if present)
+//  1. UTA_PROJECT_ROOT -> `<root>/.uta/uta.db` (or `<root>/.uta/state/uta.db` if present)
+//  2. UTA_MAIN_WORKDIR / opts.Workdir -> `<dir>/.uta/uta.db` (or `<dir>/.uta/state/uta.db` if present)
 //  3. UTA_HOME -> `<home>/uta.db`
 //
-// When forWrite is true, an existing `.uta/state` directory (or explicit
+// When forWrite is true, an existing `.uta` project state directory (or explicit
 // `UTA_HOME` directory) permits store.Open to initialize `uta.db` inside it.
 // When no SQLite directory/DB exists (for instance, ephemeral temp workdirs),
 // "" is returned so blackboard calls seamlessly share an in-memory map.
@@ -1030,14 +1030,20 @@ func resolveBlackboardDBPath(opts provider.RunOptions, forWrite bool) string {
 		if root == "" {
 			return ""
 		}
-		stateDir := filepath.Join(root, ".uta", "state")
+		// Match paths.ProjectStateDir(root) = <root>/.uta/uta.db first; keep
+		// .uta/state/uta.db compatibility if a caller explicitly created it.
+		utaDir := filepath.Join(root, ".uta")
+		projDB := filepath.Join(utaDir, "uta.db")
+		if blackboardFileExists(projDB) {
+			return projDB
+		}
+		stateDir := filepath.Join(utaDir, "state")
 		stateDB := filepath.Join(stateDir, "uta.db")
 		if blackboardFileExists(stateDB) || (forWrite && blackboardDirExists(stateDir)) {
 			return stateDB
 		}
-		legacyDB := filepath.Join(root, ".uta", "uta.db")
-		if blackboardFileExists(legacyDB) {
-			return legacyDB
+		if forWrite && blackboardDirExists(utaDir) {
+			return projDB
 		}
 		return ""
 	}

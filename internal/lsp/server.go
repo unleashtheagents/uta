@@ -657,6 +657,10 @@ func (s *Server) buildHover(text string, pos Position) *Hover {
 
 	decls := extractAgentFnDecls(text, toks)
 	decl, hasDecl := decls[tok.text]
+	// Skip querying SQLite telemetry for undeclared Steer stdlib/built-in helper calls.
+	if !hasDecl && isSteerBuiltinHelper(tok.text) {
+		return nil
+	}
 	var tel *FnTelemetry
 	if s.telemetry != nil {
 		tel = s.telemetry(tok.text)
@@ -755,4 +759,12 @@ func formatDurationMs(ms int64) string {
 		return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
 	}
 	return fmt.Sprintf("%dms", ms)
+}
+
+func isSteerBuiltinHelper(name string) bool {
+	switch name {
+	case "dedupe", "split_lines", "recall_memory", "join", "len", "trim", "first", "last", "any", "dry":
+		return true
+	}
+	return false
 }

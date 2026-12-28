@@ -17,8 +17,12 @@ package budget
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 )
+
+const microUSDPerCent = 10_000
+const microUSDPerDollar = 1_000_000
 
 // ErrBudgetExceeded is wrapped by every error returned when a hard cap
 // trips. Callers use errors.Is to detect it.
@@ -45,6 +49,7 @@ type Budget struct {
 	mu        sync.Mutex
 	tokens    int64
 	usdCents  int64
+	microUSD  int64
 	warned80T bool
 	warned80U bool
 	// tripped latches the first cap-exceeded event seen on this budget.
@@ -61,6 +66,7 @@ type Usage struct {
 	TokensIn       int64
 	TokensOut      int64
 	ApproxUSDCents int64
+	ExactUSD       float64
 }
 
 // TotalTokens returns the cumulative tokens recorded so far.
@@ -73,7 +79,7 @@ func (b *Budget) TotalTokens() int64 {
 	return b.tokens
 }
 
-// TotalUSDCents returns the cumulative dollar usage recorded so far.
+// TotalUSDCents returns the cumulative dollar usage recorded so far (whole cents).
 func (b *Budget) TotalUSDCents() int64 {
 	if b == nil {
 		return 0
@@ -81,6 +87,21 @@ func (b *Budget) TotalUSDCents() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.usdCents
+}
+
+// TotalMicroUSD returns the cumulative spend in micro-USD (1 USD = 1,000,000).
+func (b *Budget) TotalMicroUSD() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.microUSD
+}
+
+// TotalExactUSD returns the cumulative spend in USD with micro-dollar precision.
+func (b *Budget) TotalExactUSD() float64 {
+	return float64(b.TotalMicroUSD()) / microUSDPerDollar
 }
 
 // CheckPreCall verifies, before issuing a provider call, that the budget
@@ -105,7 +126,7 @@ func (b *Budget) CheckPreCall() error {
 	if b.MaxTokens > 0 && b.tokens >= b.MaxTokens {
 		return &exceededError{kind: "tokens", used: b.tokens, cap: b.MaxTokens}
 	}
-	if b.MaxUSDCents > 0 && b.usdCents >= b.MaxUSDCents {
+	if b.MaxUSDCents > 0 && b.microUSD >= b.MaxUSDCents*microUSDPerCent {
 		return &exceededError{kind: "usd_cents", used: b.usdCents, cap: b.MaxUSDCents}
 	}
 	return nil
@@ -125,10 +146,17 @@ func (b *Budget) AddOutcome(u Usage) (warn *WarnSignal, exceeded error) {
 		return nil, nil
 	}
 	thisCall := u.TokensIn + u.TokensOut
+	var callMicro int64
+	if u.ExactUSD > 0 {
+		callMicro = int64(math.Round(u.ExactUSD * microUSDPerDollar))
+	} else if u.ApproxUSDCents > 0 {
+		callMicro = u.ApproxUSDCents * microUSDPerCent
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.tokens += thisCall
-	b.usdCents += u.ApproxUSDCents
+	b.microUSD += callMicro
+	b.usdCents = b.microUSD / microUSDPerCent
 
 	if b.PerCallMaxTokens > 0 && thisCall > b.PerCallMaxTokens {
 		exceeded = &exceededError{kind: "per_call_tokens", used: thisCall, cap: b.PerCallMaxTokens}
@@ -136,7 +164,8 @@ func (b *Budget) AddOutcome(u Usage) (warn *WarnSignal, exceeded error) {
 	if exceeded == nil && b.MaxTokens > 0 && b.tokens >= b.MaxTokens {
 		exceeded = &exceededError{kind: "tokens", used: b.tokens, cap: b.MaxTokens}
 	}
-	if exceeded == nil && b.MaxUSDCents > 0 && b.usdCents >= b.MaxUSDCents {
+	capMicro := b.MaxUSDCents * microUSDPerCent
+	if exceeded == nil && b.MaxUSDCents > 0 && b.microUSD >= capMicro {
 		exceeded = &exceededError{kind: "usd_cents", used: b.usdCents, cap: b.MaxUSDCents}
 	}
 	if exceeded != nil && b.tripped == nil {
@@ -149,7 +178,7 @@ func (b *Budget) AddOutcome(u Usage) (warn *WarnSignal, exceeded error) {
 		b.warned80T = true
 		warn = &WarnSignal{Kind: "tokens", Used: b.tokens, Cap: b.MaxTokens}
 	}
-	if warn == nil && !b.warned80U && b.MaxUSDCents > 0 && b.usdCents*10 >= b.MaxUSDCents*8 && b.usdCents < b.MaxUSDCents {
+	if warn == nil && !b.warned80U && b.MaxUSDCents > 0 && b.microUSD*10 >= capMicro*8 && b.microUSD < capMicro {
 		b.warned80U = true
 		warn = &WarnSignal{Kind: "usd_cents", Used: b.usdCents, Cap: b.MaxUSDCents}
 	}

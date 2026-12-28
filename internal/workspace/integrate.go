@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -54,6 +55,12 @@ type IntegrateOptions struct {
 	// BeforeChange, when set, receives every file's prior state just before
 	// it is overwritten or removed, so the caller can record an undo point.
 	BeforeChange func(FileState)
+	// RefereeBase maps Top-relative slash paths resolved by an AI Merge Referee
+	// to the exact main-tree bytes the referee merged against. Under the
+	// integration lock, if main still holds those exact bytes, Integrate accepts
+	// the workspace's merged file directly (firing BeforeChange and preserving
+	// permissions) instead of re-running a 3-way merge against stale ws.Base.
+	RefereeBase map[string][]byte
 }
 
 // Conflict is one path that could not be integrated.
@@ -162,7 +169,7 @@ func (m *Manager) Integrate(ctx context.Context, ws *Workspace, opts IntegrateOp
 		if derr != nil {
 			return nil, fmt.Errorf("workspace: diff %s: %w", ws.Name, derr)
 		}
-		steps, conflicts, skipped, perr := m.plan(ctx, ws, entries)
+		steps, conflicts, skipped, perr := m.plan(ctx, ws, entries, opts.RefereeBase)
 		if perr != nil {
 			return nil, fmt.Errorf("workspace: integrate %s: %w", ws.Name, perr)
 		}
@@ -215,7 +222,7 @@ func (m *Manager) diffTrees(ctx context.Context, ws *Workspace, a, b string) ([]
 
 // plan decides, for every changed path, what to do in the main tree. It
 // writes nothing.
-func (m *Manager) plan(ctx context.Context, ws *Workspace, entries []diffEntry) (steps []step, conflicts []Conflict, skipped []string, err error) {
+func (m *Manager) plan(ctx context.Context, ws *Workspace, entries []diffEntry, refereeBase map[string][]byte) (steps []step, conflicts []Conflict, skipped []string, err error) {
 	states := make(map[string]mainState, len(entries))
 	var regular []string
 	for _, e := range entries {
@@ -352,6 +359,16 @@ func (m *Manager) plan(ctx context.Context, ws *Workspace, entries []diffEntry) 
 		case st.symlink || e.oldMode == modeSymlink || e.newMode == modeSymlink:
 			conflict(e.path, "changed by both the subtask and the main tree")
 		default:
+			if expectedMain, ok := refereeBase[e.path]; ok {
+				curMain, rerr := os.ReadFile(m.mainPath(e.path))
+				if rerr == nil && bytes.Equal(curMain, expectedMain) {
+					write.merged = true
+					steps = append(steps, write)
+					continue
+				}
+				conflict(e.path, "changed in the main tree while merge referee ran")
+				continue
+			}
 			merged, clean, merr := m.merge3(ctx, ws, e)
 			if merr != nil {
 				return nil, nil, nil, merr

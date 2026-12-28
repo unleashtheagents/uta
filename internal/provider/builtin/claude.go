@@ -219,6 +219,7 @@ func (c *Claude) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 		TokensIn:       usage.tokensIn,
 		TokensOut:      usage.tokensOut,
 		ApproxUSDCents: usage.usdCents,
+		ExactUSD:       usage.exactUSD,
 	}
 
 	if waitErr != nil {
@@ -263,6 +264,13 @@ func (c *Claude) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	if stdinErr != nil {
 		return result, fmt.Errorf("claude stdin write: %w: %v", provider.ErrTransport, stdinErr)
 	}
+	if usage.isError {
+		msg := strings.TrimSpace(finalText)
+		if msg == "" {
+			msg = "result envelope reported is_error=true"
+		}
+		return result, fmt.Errorf("claude: %w: %s", provider.ErrWorkerFailed, msg)
+	}
 	return result, nil
 }
 
@@ -274,6 +282,8 @@ type claudeUsage struct {
 	tokensIn       int64
 	tokensOut      int64
 	usdCents       int64
+	exactUSD       float64
+	isError        bool
 	gotResultTotal bool // result envelope has authoritative totals
 }
 
@@ -283,10 +293,14 @@ type claudeUsage struct {
 // once a result envelope arrives. Dollar cost only appears on the result
 // envelope so a single assignment is sufficient.
 func (u *claudeUsage) merge(o claudeUsage) {
+	if o.isError {
+		u.isError = true
+	}
 	if o.gotResultTotal {
 		u.tokensIn = o.tokensIn
 		u.tokensOut = o.tokensOut
 		u.usdCents = o.usdCents
+		u.exactUSD = o.exactUSD
 		u.gotResultTotal = true
 		return
 	}
@@ -304,6 +318,7 @@ func parseClaudeLine(line []byte, events chan<- provider.Event) (string, string,
 	var env struct {
 		Type         string           `json:"type"`
 		Subtype      string           `json:"subtype,omitempty"`
+		IsError      bool             `json:"is_error,omitempty"`
 		Session      string           `json:"session_id,omitempty"`
 		Result       string           `json:"result,omitempty"`
 		Message      json.RawMessage  `json:"message,omitempty"`
@@ -336,12 +351,13 @@ func parseClaudeLine(line []byte, events chan<- provider.Event) (string, string,
 	case "user":
 		emitClaudeMessage(env.Message, events, true)
 	case "result":
-		u := claudeUsage{gotResultTotal: true}
+		u := claudeUsage{gotResultTotal: true, isError: env.IsError}
 		if env.Usage != nil {
 			u.tokensIn = env.Usage.totalInputTokens()
 			u.tokensOut = int64(env.Usage.OutputTokens)
 		}
-		if env.TotalCostUSD != nil {
+		if env.TotalCostUSD != nil && *env.TotalCostUSD > 0 {
+			u.exactUSD = *env.TotalCostUSD
 			// 1¢ rounding: cap at 100,000,000 to stay int64-safe.
 			cents := *env.TotalCostUSD * 100
 			if cents > 0 {

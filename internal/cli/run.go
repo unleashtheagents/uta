@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"sort"
@@ -106,41 +107,37 @@ func newRunCmd() *cobra.Command {
 				}
 				workflowGoal = wf.Goal
 				workflowIsolation = &wf.Defaults.Isolation
-				if workerName == "" {
+				if !cmd.Flags().Changed("worker") && workerName == "" {
 					workerName = wf.Defaults.Worker
 				}
-				if plannerName == "" {
+				if !cmd.Flags().Changed("planner") && plannerName == "" {
 					plannerName = wf.Defaults.Planner
 				}
-				if synthName == "" {
+				if !cmd.Flags().Changed("synth") && synthName == "" {
 					synthName = wf.Synthesis.Worker
 				}
-				if maxParallel == 0 || maxParallel == 4 { // 4 is the flag default; let YAML win if it sets something
-					if wf.Defaults.MaxParallel > 0 {
-						maxParallel = wf.Defaults.MaxParallel
-					}
+				if !cmd.Flags().Changed("max-parallel") && wf.Defaults.MaxParallel > 0 {
+					maxParallel = wf.Defaults.MaxParallel
 				}
-				if maxSubtasks == 0 || maxSubtasks == 6 {
-					if wf.Defaults.MaxSubtasks > 0 {
-						maxSubtasks = wf.Defaults.MaxSubtasks
-					}
+				if !cmd.Flags().Changed("max-subtasks") && wf.Defaults.MaxSubtasks > 0 {
+					maxSubtasks = wf.Defaults.MaxSubtasks
 				}
-				if wf.Defaults.SubtaskTimeout > 0 {
+				if !cmd.Flags().Changed("subtask-timeout") && wf.Defaults.SubtaskTimeout > 0 {
 					subtaskTimeout = wf.Defaults.SubtaskTimeout
 				}
-				if wf.Defaults.Timeout > 0 {
+				if !cmd.Flags().Changed("timeout") && wf.Defaults.Timeout > 0 {
 					runTimeout = wf.Defaults.Timeout
 				}
-				if workdir == "" {
+				if !cmd.Flags().Changed("workdir") && workdir == "" {
 					workdir = wf.Defaults.Workdir
 				}
-				if len(preApprove) == 0 {
+				if !cmd.Flags().Changed("pre-approve") && len(preApprove) == 0 {
 					preApprove = wf.Defaults.PreApprove
 				}
 				if strings.EqualFold(wf.Synthesis.Mode, "skip") {
 					skipSynth = true
 				}
-				if compactOver == 0 && wf.Synthesis.CompactOver > 0 {
+				if !cmd.Flags().Changed("compact-over") && compactOver == 0 && wf.Synthesis.CompactOver > 0 {
 					compactOver = wf.Synthesis.CompactOver
 				}
 				if strategyFlag == "" {
@@ -283,9 +280,10 @@ func newRunCmd() *cobra.Command {
 			}
 
 			// Friendly progress to stderr unless we're streaming JSONL or -y CI mode chose silence.
+			var rdr *Renderer
 			var renderDone <-chan struct{}
 			if !printJSONL {
-				rdr := NewRenderer(cmd.ErrOrStderr(), noColor)
+				rdr = NewRenderer(cmd.ErrOrStderr(), noColor)
 				rdr.ShowGoal(goal, workerName)
 				renderDone = rdr.Subscribe(bus)
 			}
@@ -377,9 +375,17 @@ func newRunCmd() *cobra.Command {
 				return fmt.Errorf("permissions: %w", err)
 			}
 			toolGate.autoApprove = yes
+			if rdr != nil {
+				toolGate.onPromptStart = rdr.Pause
+				toolGate.onPromptEnd = rdr.Resume
+			}
 			req.ToolGate = toolGate
 			if planStudio && !yes && !direct {
 				req.ApprovePlan = func(ctx context.Context, p engine.Plan) (engine.Plan, error) {
+					if rdr != nil {
+						rdr.Pause()
+						defer rdr.Resume()
+					}
 					return runPlanStudio(ctx, cmd.InOrStdin(), cmd.ErrOrStderr(), workerName, available, p)
 				}
 			}
@@ -404,10 +410,7 @@ func newRunCmd() *cobra.Command {
 			}
 			engine.ApplyProfile(&req, mode)
 			if budgetUSD > 0 {
-				cents := int64(budgetUSD * 100)
-				if float64(cents) < budgetUSD*100 {
-					cents++
-				}
+				cents := int64(math.Round(budgetUSD * 100))
 				if cents < 1 {
 					cents = 1
 				}

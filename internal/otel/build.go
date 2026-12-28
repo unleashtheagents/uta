@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/redact"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/version"
 )
@@ -43,7 +44,7 @@ func BuildTrace(sess store.Session, subtasks []store.Subtask, events []store.Eve
 			Str("gen_ai.operation.name", "invoke_agent"),
 			Str("gen_ai.agent.name", "uta"),
 			Str("uta.session.id", sess.ID),
-			Str("uta.session.goal", sess.Goal),
+			Str("uta.session.goal", redactStr(sess.Goal)),
 			Str("uta.session.status", sess.Status),
 			Str("uta.worker", sess.Worker),
 		},
@@ -168,7 +169,7 @@ func subtaskSpans(sess store.Session, subtasks []store.Subtask, events []store.E
 			TraceID:           traceID,
 			SpanID:            SpanIDFrom("subtask:" + st.ID),
 			ParentSpanID:      rootSpanID,
-			Name:              "subtask " + st.Title,
+			Name:              "subtask " + redactStr(st.Title),
 			Kind:              SpanKindInternal,
 			StartTimeUnixNano: nanos(*st.StartedAt),
 			EndTimeUnixNano:   nanos(*end),
@@ -181,7 +182,7 @@ func subtaskSpans(sess store.Session, subtasks []store.Subtask, events []store.E
 			Status: statusFor(st.Status),
 		}
 		if st.Error != "" {
-			span.Status.Message = st.Error
+			span.Status.Message = redactStr(st.Error)
 			span.Attributes = append(span.Attributes, Str("uta.subtask.error_kind", st.ErrorKind))
 		}
 		if in, outTok, cents, ok := usageFromMeta(st.MetaJSON); ok {
@@ -242,6 +243,11 @@ func statusFor(status string) SpanStatus {
 
 func nanos(t time.Time) string {
 	return itoa64(t.UnixNano())
+}
+
+func redactStr(s string) string {
+	out, _ := redact.String(s)
+	return out
 }
 
 // LedgerAttributes describes a session's hash chain and attribution for the

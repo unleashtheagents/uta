@@ -17,6 +17,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
+	"github.com/unleashtheagents/uta/internal/verifyguard"
 	"github.com/unleashtheagents/uta/internal/workspace"
 )
 
@@ -342,9 +343,10 @@ func (s *Supervisor) runInWorkspace(
 		var conflict *workspace.ConflictError
 		if errors.As(ierr, &conflict) {
 			if iso.cfg.OnConflict == ConflictReferee && ctx.Err() == nil {
-				if s.resolveWorkspaceConflictsWithReferee(ctx, sessionID, subtaskID, spec, wreq, iso, ws, conflict) {
+				if refereeBase, ok := s.resolveWorkspaceConflictsWithReferee(ctx, sessionID, subtaskID, spec, wreq, iso, ws, conflict); ok {
 					merged, ierr = iso.mgr.Integrate(ctx, ws, workspace.IntegrateOptions{
 						BeforeChange: s.integrationCheckpoint(sessionID, subtaskID, iso.mgr.Top()),
+						RefereeBase:  refereeBase,
 					})
 					if ierr == nil {
 						goto integratedOK
@@ -538,24 +540,46 @@ func hydrateWorkspaceDeps(mainRoot, wsDir string, env []string) {
 }
 
 // resolveWorkspaceConflictsWithReferee asks the synthesizer/judge provider to
-// semantically merge conflicting files in ws.Root against mainTop and verifies
-// spec.Gate (when present) before re-attempting integration.
+// semantically merge conflicting regular files in ws.Root against mainTop and
+// verifies spec.Gate + verifyguard (when configured) before returning the exact
+// main-tree bytes merged against so Integrate can apply them atomically.
 func (s *Supervisor) resolveWorkspaceConflictsWithReferee(
 	ctx context.Context, sessionID, subtaskID string, spec SubtaskSpec,
 	wreq RunRequest, iso *isolation, ws *workspace.Workspace, conflict *workspace.ConflictError,
-) bool {
+) (map[string][]byte, bool) {
 	synthName := firstNonEmpty(wreq.SynthName, wreq.WorkerName)
 	referee, ok := s.deps.Registry.Get(synthName)
 	if !ok || conflict == nil || len(conflict.Conflicts) == 0 {
-		return false
+		return nil, false
 	}
 	mainTop := iso.mgr.Top()
-	for _, relPath := range conflict.Paths() {
-		mainBytes, merr := os.ReadFile(filepath.Join(mainTop, relPath))
-		wsBytes, werr := os.ReadFile(filepath.Join(ws.Root, relPath))
-		if merr != nil || werr != nil {
-			return false
+	refereeBase := make(map[string][]byte, len(conflict.Conflicts))
+
+	var guard *verifyguard.Guard
+	if wreq.GateGuard != nil && spec.Gate != nil {
+		g := verifyguard.New(wreq.GateGuard, ws.Dir)
+		if gerr := g.Snapshot(); gerr == nil {
+			guard = g
 		}
+	}
+
+	for _, relPath := range conflict.Paths() {
+		mainPath := filepath.Join(mainTop, filepath.FromSlash(relPath))
+		wsPath := filepath.Join(ws.Root, filepath.FromSlash(relPath))
+
+		// Refuse symlinks and delete-modify conflicts; both sides must be regular files.
+		mainInfo, mstatErr := os.Lstat(mainPath)
+		wsInfo, wstatErr := os.Lstat(wsPath)
+		if mstatErr != nil || wstatErr != nil || !mainInfo.Mode().IsRegular() || !wsInfo.Mode().IsRegular() {
+			return nil, false
+		}
+		mainBytes, merr := os.ReadFile(mainPath)
+		wsBytes, werr := os.ReadFile(wsPath)
+		if merr != nil || werr != nil {
+			return nil, false
+		}
+		refereeBase[relPath] = mainBytes
+
 		prompt := fmt.Sprintf(
 			"You are the AI Merge Referee for uta. Two parallel subtasks edited %q concurrently.\n"+
 				"Combine BOTH sets of changes cleanly with zero git conflict markers (no <<<<<<<, =======, >>>>>>>).\n"+
@@ -566,17 +590,56 @@ func (s *Supervisor) resolveWorkspaceConflictsWithReferee(
 		rctx, cancel := context.WithTimeout(withRole(ctx, provider.RoleSynthesis), subtaskTimeout(spec, wreq))
 		res, rerr := s.callProvider(rctx, sessionID, subtaskID, referee, prompt, wreq)
 		cancel()
-		if rerr != nil || strings.TrimSpace(res.FinalText) == "" || strings.Contains(res.FinalText, "<<<<<<<") {
-			return false
+		mergedText := stripMarkdownCodeFence(res.FinalText)
+		if rerr != nil || strings.TrimSpace(mergedText) == "" || hasConflictMarkers(mergedText) {
+			return nil, false
 		}
-		if err := os.WriteFile(filepath.Join(ws.Root, relPath), []byte(res.FinalText), 0o644); err != nil {
-			return false
+		perm := wsInfo.Mode().Perm()
+		if perm == 0 {
+			perm = 0o644
+		}
+		if err := os.WriteFile(wsPath, []byte(mergedText), perm); err != nil {
+			return nil, false
+		}
+	}
+	if guard != nil {
+		rep, aerr := guard.Audit()
+		if aerr != nil || !rep.Clean() {
+			return nil, false
 		}
 	}
 	if spec.Gate != nil {
 		if gr := runGate(ctx, spec.Gate, ws.Dir, wreq.Env); !gr.Passed() {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return refereeBase, true
+}
+
+func stripMarkdownCodeFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return s
+	}
+	nl := strings.IndexByte(trimmed, '\n')
+	if nl < 0 {
+		return s
+	}
+	body := trimmed[nl+1:]
+	if idx := strings.LastIndex(body, "\n```"); idx >= 0 && strings.TrimSpace(body[idx+4:]) == "" {
+		return body[:idx] + "\n"
+	}
+	if strings.HasSuffix(body, "```") {
+		return strings.TrimSuffix(body, "```")
+	}
+	return s
+}
+
+func hasConflictMarkers(s string) bool {
+	for _, line := range strings.Split(s, "\n") {
+		if strings.HasPrefix(line, "<<<<<<<") || strings.HasPrefix(line, "=======") || strings.HasPrefix(line, ">>>>>>>") {
+			return true
+		}
+	}
+	return false
 }

@@ -66,6 +66,7 @@ type Renderer struct {
 	spinIdx           int
 	spinnerShown      bool
 	lastEventAt       time.Time
+	paused            int
 }
 
 const (
@@ -223,8 +224,36 @@ func (r *Renderer) heartbeatTickAt(now time.Time) {
 	r.heartbeatTickLocked(now)
 }
 
+// Pause temporarily halts the TTY heartbeat spinner and clears any active
+// spinner line so interactive prompts (Plan Studio, toolGate) are never
+// overwritten mid-read. Calls nest safely with Resume.
+func (r *Renderer) Pause() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.paused++
+	if r.spinnerShown {
+		r.spinnerShown = false
+		fmt.Fprint(r.w, "\r\x1b[2K")
+	}
+}
+
+// Resume re-enables the TTY heartbeat spinner after a matching Pause.
+func (r *Renderer) Resume() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.paused > 0 {
+		r.paused--
+	}
+}
+
 func (r *Renderer) heartbeatTickLocked(now time.Time) {
-	if !r.isTTY || r.phase == "" || r.streaming {
+	if !r.isTTY || r.paused > 0 || r.phase == "" || r.streaming {
 		return
 	}
 	if r.heartbeatInterval > 0 && !r.lastEventAt.IsZero() && now.Sub(r.lastEventAt) < r.heartbeatInterval/2 {

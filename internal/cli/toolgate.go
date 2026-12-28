@@ -38,6 +38,9 @@ type toolGate struct {
 	mu sync.Mutex
 	// sessionAllow remembers "yes for this run" answers per tool pattern.
 	sessionAllow map[string]bool
+	// Optional callbacks to pause/resume live TTY spinner output while prompting.
+	onPromptStart func()
+	onPromptEnd   func()
 }
 
 // newToolGate builds the gate for one run. stdin/errw are the terminal the
@@ -159,6 +162,12 @@ func (g *toolGate) prompt(ctx context.Context, req provider.ToolRequest, pattern
 	// Re-check: another worker may have answered "s"/"a" while we waited.
 	if g.sessionAllow[req.Tool] || g.sessionAllow[pattern] {
 		return provider.ToolDecision{Allow: true, Reason: "approved earlier in this run", Source: "prompt"}
+	}
+	if g.onPromptStart != nil {
+		g.onPromptStart()
+	}
+	if g.onPromptEnd != nil {
+		defer g.onPromptEnd()
 	}
 	summary := req.Summary
 	if len(summary) > 200 {

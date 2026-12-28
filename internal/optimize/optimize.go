@@ -786,7 +786,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 			AvgUSD:    projUSD,
 			AvgTokens: projTok,
 			Measured:  false,
-			Notes:     "projected from trajectory failure signals (pass -f evals.yaml for live eval scoring)",
+			Notes:     "unmeasured offline proposal (pass -f evals.yaml for measured Pareto scoring)",
 			Profile:   reflectiveProfile,
 		})
 	}
@@ -867,24 +867,11 @@ func chooseBestCandidate(frontier, all []CandidateEval, fallback *profile.Missio
 }
 
 func projectCandidateMetrics(base BaselineMetrics, signals []FailureSignal) (passRate, avgUSD, avgTokens float64) {
-	passRate = base.PassRate
-	avgUSD = base.AvgUSD
-	avgTokens = base.AvgTokens
-	if base.SessionsScanned == 0 || len(signals) == 0 {
-		return passRate, avgUSD, avgTokens
-	}
-	c := summarizeSignalCounts(signals)
-	// Conservative heuristic projection when offline (--dry-run or no -f suite):
-	// guardrails target recurring gate/loop/capability failures without inflating beyond 1.0.
-	if passRate < 1.0 {
-		delta := 0.05 * float64(minInt(len(signals), 4))
-		passRate = math.Min(1.0, passRate+delta)
-	}
-	if c.loopAlerts > 0 || c.gateFailures > 0 {
-		avgTokens = avgTokens * 0.90
-		avgUSD = avgUSD * 0.90
-	}
-	return passRate, avgUSD, avgTokens
+	// Never fabricate pass-rate or cost improvements without an eval suite:
+	// unmeasured offline proposals carry baseline metrics unchanged so reports
+	// and Pareto selection cannot claim unverified gains.
+	_ = signals
+	return base.PassRate, base.AvgUSD, base.AvgTokens
 }
 
 func buildOptimizedRetroPrompt(signals []FailureSignal, notes string) string {

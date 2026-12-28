@@ -74,12 +74,22 @@ func activeLSPDBPath() string {
 }
 
 func newLazySteerTelemetry(ctx context.Context) (lsp.TelemetryFunc, func()) {
+	type cacheEntry struct {
+		tel       *lsp.FnTelemetry
+		fetchedAt time.Time
+	}
+	const cacheTTL = 30 * time.Second
 	var (
-		mu  sync.Mutex
-		app *App
+		mu    sync.Mutex
+		app   *App
+		cache = map[string]cacheEntry{}
 	)
 	telFn := func(name string) *lsp.FnTelemetry {
 		mu.Lock()
+		if entry, ok := cache[name]; ok && time.Since(entry.fetchedAt) < cacheTTL {
+			mu.Unlock()
+			return entry.tel
+		}
 		if app == nil {
 			if dbPath := activeLSPDBPath(); dbPath != "" {
 				if _, err := os.Stat(dbPath); err == nil {
@@ -97,7 +107,11 @@ func newLazySteerTelemetry(ctx context.Context) (lsp.TelemetryFunc, func()) {
 		if db == nil {
 			return nil
 		}
-		return querySteerFnTelemetry(db, name)
+		tel := querySteerFnTelemetry(db, name)
+		mu.Lock()
+		cache[name] = cacheEntry{tel: tel, fetchedAt: time.Now()}
+		mu.Unlock()
+		return tel
 	}
 	closeFn := func() {
 		mu.Lock()
@@ -106,6 +120,7 @@ func newLazySteerTelemetry(ctx context.Context) (lsp.TelemetryFunc, func()) {
 			app.Close()
 			app = nil
 		}
+		clear(cache)
 	}
 	return telFn, closeFn
 }

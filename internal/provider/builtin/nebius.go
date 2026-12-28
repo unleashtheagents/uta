@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,6 +24,22 @@ import (
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/skills"
 )
+
+// defaultNebiusHTTPClient bounds connection establishment and response-header
+// waits while leaving overall streaming duration to the request context.
+var defaultNebiusHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 120 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          100,
+	},
+}
 
 const (
 	// DefaultNebiusBaseURL is the OpenAI-compatible Nebius Token Factory endpoint.
@@ -551,16 +569,20 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 
 	client := n.Client
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultNebiusHTTPClient
 	}
 	endpoint := baseURL + "/chat/completions"
 
 	var totalTokensIn, totalTokensOut int64
+	var sideTokensIn, sideTokensOut int64
+	var sideUSD float64
 	if len(history) > 0 {
 		var cIn, cOut int64
-		history, cIn, cOut = n.compactHistory(ctx, client, apiKey, baseURL, history, opts, events)
-		totalTokensIn += cIn
-		totalTokensOut += cOut
+		var cUSD float64
+		history, cIn, cOut, cUSD = n.compactHistory(ctx, client, apiKey, baseURL, history, opts, events)
+		sideTokensIn += cIn
+		sideTokensOut += cOut
+		sideUSD += cUSD
 	}
 
 	history = append(history, nebiusChatMessage{
@@ -700,9 +722,19 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			if isSSE {
 				// Incremental: deltas reach the listener as they arrive.
 				var sseReason int64
-				sseText, sseThink, sseIn, sseOut, rawBytes, sseReason, sseCalls = parseNebiusSSEStream(resp.Body, model, events)
+				var sseErr error
+				sseText, sseThink, sseIn, sseOut, rawBytes, sseReason, sseCalls, sseErr = parseNebiusSSEStream(resp.Body, model, events)
 				totalReasoningTokens += sseReason
 				_ = resp.Body.Close()
+				if sseErr != nil {
+					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						return provider.RunResult{RawOutput: rawBytes, ExitCode: 1}, fmt.Errorf("%s timed out reading stream: %w", name, provider.ErrTimeout)
+					}
+					if errors.Is(ctx.Err(), context.Canceled) {
+						return provider.RunResult{RawOutput: rawBytes, ExitCode: 1}, ctx.Err()
+					}
+					return provider.RunResult{RawOutput: rawBytes, ExitCode: 1}, fmt.Errorf("%s stream error: %w: %v", name, provider.ErrTransport, sseErr)
+				}
 				streamed = true
 				break
 			}
@@ -876,6 +908,9 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			}
 			if !gated {
 				verdict = n.sentinelCheck(ctx, client, apiKey, baseURL, tc, opts)
+				sideTokensIn += verdict.TokensIn
+				sideTokensOut += verdict.TokensOut
+				sideUSD += verdict.USD
 				if verdict.Blocked && !p.sentinelStrict(opts.Env) &&
 					(tc.Function.Name == "write_file" || tc.Function.Name == "edit_file") {
 					// File tools are path-confined and every write is
@@ -998,6 +1033,13 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		totalTokensOut = estimateTokens(finalText)
 	}
 	usd, _ := p.estimateUSD(opts.Env, model, totalTokensIn, totalTokensOut)
+	totalTokensIn += sideTokensIn
+	totalTokensOut += sideTokensOut
+	usd += sideUSD
+	approxCents := int64(math.Round(usd * 100))
+	if approxCents == 0 && usd == 0 {
+		approxCents = p.estimateUSDCents(opts.Env, model, totalTokensIn, totalTokensOut)
+	}
 
 	if events != nil {
 		statPayload, _ := json.Marshal(map[string]any{
@@ -1026,7 +1068,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		ExitCode:       0,
 		TokensIn:       totalTokensIn,
 		TokensOut:      totalTokensOut,
-		ApproxUSDCents: p.estimateUSDCents(opts.Env, model, totalTokensIn, totalTokensOut),
+		ApproxUSDCents: approxCents,
 		ExactUSD:       usd,
 	}, nil
 }
@@ -1092,16 +1134,40 @@ func (n *OpenAICompatible) saveSessionHistory(sessionID string, history []nebius
 	if p == "" {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
 	data, err := json.Marshal(clean)
 	if err != nil {
 		return
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err == nil {
-		_ = os.Rename(tmp, p)
+	tmp, err := os.CreateTemp(dir, ".sess-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		_ = os.Remove(tmpName)
 	}
 }
 
@@ -1111,7 +1177,7 @@ func (n *OpenAICompatible) saveSessionHistory(sessionID string, history []nebius
 // returned as thinking; usage arrives on the final chunk when the request
 // asked for stream_options.include_usage. raw holds every byte read so the
 // caller can persist the exchange.
-func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Event) (finalText, thinking string, tokensIn, tokensOut int64, raw []byte, reasoningTokens int64, calls []nebiusToolCall) {
+func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Event) (finalText, thinking string, tokensIn, tokensOut int64, raw []byte, reasoningTokens int64, calls []nebiusToolCall, streamErr error) {
 	var buf, think, rawBuf, pending strings.Builder
 	// Tool-call deltas arrive keyed by index: the first carries id, type and
 	// the function name, later ones append argument fragments.
@@ -1153,6 +1219,10 @@ func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Even
 		var chunk nebiusChatResponse
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			continue
+		}
+		if chunk.Error != nil && chunk.Error.Message != "" {
+			streamErr = errors.New(chunk.Error.Message)
+			break
 		}
 		if chunk.Usage.PromptTokens > 0 {
 			tokensIn = chunk.Usage.PromptTokens
@@ -1219,6 +1289,9 @@ func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Even
 			}
 		}
 	}
+	if scanErr := scanner.Err(); scanErr != nil && streamErr == nil {
+		streamErr = scanErr
+	}
 	flush()
 	for _, idx := range callOrder {
 		c := *callByIndex[idx]
@@ -1230,7 +1303,7 @@ func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Even
 		}
 		calls = append(calls, c)
 	}
-	return stripThinkTags(strings.TrimSpace(buf.String())), think.String(), tokensIn, tokensOut, []byte(rawBuf.String()), reasoningTokens, calls
+	return stripThinkTags(strings.TrimSpace(buf.String())), think.String(), tokensIn, tokensOut, []byte(rawBuf.String()), reasoningTokens, calls, streamErr
 }
 
 // nebiusSleep waits for the retry delay, reporting the retry on the event

@@ -408,20 +408,68 @@ func (s *Server) handlePrompt(parent context.Context, id, paramsRaw json.RawMess
 					}
 				}
 				emitPlan()
+			case trajectory.SubtaskFailed:
+				specID := subtaskToSpec[ev.SubtaskID]
+				for i := range entries {
+					if entries[i].id == specID {
+						entries[i].status = "failed"
+					}
+				}
+				emitPlan()
 			case trajectory.SubtaskToolCall:
 				var tc struct {
-					Tool      string `json:"tool_name"`
-					Arguments string `json:"arguments"`
+					ID        string          `json:"id"`
+					ToolName  string          `json:"tool_name"`
+					Name      string          `json:"name"`
+					Tool      string          `json:"tool"`
+					Arguments json.RawMessage `json:"arguments"`
+					Input     json.RawMessage `json:"input"`
+					Args      json.RawMessage `json:"args"`
 				}
-				if json.Unmarshal(ev.Payload, &tc) == nil && tc.Tool != "" {
-					callID := ev.SubtaskID + ":" + fmt.Sprint(ev.Seq)
-					emitUpdate(map[string]any{
-						"sessionUpdate": "tool_call",
+				if json.Unmarshal(ev.Payload, &tc) == nil {
+					toolTitle := firstNonEmpty(tc.ToolName, tc.Name, tc.Tool)
+					if toolTitle != "" {
+						callID := tc.ID
+						if callID == "" {
+							callID = ev.SubtaskID + ":" + fmt.Sprint(ev.Seq)
+						}
+						rawInput := acpRawFieldString(tc.Arguments, tc.Input, tc.Args)
+						emitUpdate(map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    callID,
+							"title":         toolTitle,
+							"status":        "in_progress",
+							"rawInput":      rawInput,
+						})
+					}
+				}
+			case trajectory.SubtaskToolResult:
+				var tr struct {
+					ToolCallID string `json:"tool_call_id"`
+					ID         string `json:"id"`
+					ToolName   string `json:"tool_name"`
+					Name       string `json:"name"`
+					Output     string `json:"output"`
+					IsError    bool   `json:"is_error"`
+				}
+				if json.Unmarshal(ev.Payload, &tr) == nil {
+					callID := firstNonEmpty(tr.ToolCallID, tr.ID)
+					if callID == "" {
+						callID = ev.SubtaskID + ":" + fmt.Sprint(ev.Seq)
+					}
+					st := "completed"
+					if tr.IsError {
+						st = "failed"
+					}
+					upd := map[string]any{
+						"sessionUpdate": "tool_call_update",
 						"toolCallId":    callID,
-						"title":         tc.Tool,
-						"status":        "in_progress",
-						"rawInput":      tc.Arguments,
-					})
+						"status":        st,
+					}
+					if tr.Output != "" {
+						upd["rawOutput"] = tr.Output
+					}
+					emitUpdate(upd)
 				}
 			case trajectory.SubtaskAssistantText:
 				var txt struct {
@@ -531,9 +579,26 @@ func errResp(id json.RawMessage, code int, message string) *Message {
 	}
 }
 
-func firstNonEmpty(a, b string) string {
-	if strings.TrimSpace(a) != "" {
-		return a
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
 	}
-	return b
+	return ""
+}
+
+func acpRawFieldString(fields ...json.RawMessage) string {
+	for _, raw := range fields {
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" || trimmed == "null" {
+			continue
+		}
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return s
+		}
+		return trimmed
+	}
+	return ""
 }

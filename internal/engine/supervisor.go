@@ -612,13 +612,16 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		if len(req.PreSetSubtasks) == 1 && req.PreSetSubtasks[0].ID == "direct" && req.SkipSynthesis {
 			source = "direct"
 			// Direct-mode workers bypass runPlanner, so inject institutional
-			// memory and inter-agent whiteboard context directly into the turn.
+			// memory, inter-agent whiteboard, and evolved director hints directly.
 			var directCtx string
 			if mem := s.relevantMemoryBlock(sessionID, req.Goal, req.MemoryTopK); mem != "" {
 				directCtx += mem
 			}
 			if wb := s.whiteboardBlock(sessionID); wb != "" {
 				directCtx += wb
+			}
+			if hints := directorHintsBlock(req.Env); hints != "" {
+				directCtx += hints
 			}
 			if directCtx != "" {
 				cloned := append([]SubtaskSpec(nil), plan.Subtasks...)
@@ -803,6 +806,24 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 	return result, nil
 }
 
+// directorHintsBlock extracts UTA_DIRECTOR_HINTS from env (populated by
+// `uta optimize` into a MissionProfile's env block) and formats them as a
+// compact preamble for the planner and direct-mode worker.
+func directorHintsBlock(env []string) string {
+	var hints string
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "UTA_DIRECTOR_HINTS="); ok {
+			hints = strings.TrimSpace(v)
+		}
+	}
+	if hints == "" {
+		return ""
+	}
+	return "=== DIRECTOR GUARDRAIL HINTS (from active MissionProfile) ===\n" +
+		hints + "\n" +
+		"=== END DIRECTOR GUARDRAIL HINTS ===\n\n"
+}
+
 // runPlanner calls the planner and parses its output into a Plan.
 func (s *Supervisor) runPlanner(ctx context.Context, sessionID string, planner provider.AgentProvider, req RunRequest) (Plan, error) {
 	repoMap := BuildRepoMap(req.Workdir, 100)
@@ -812,6 +833,9 @@ func (s *Supervisor) runPlanner(ctx context.Context, sessionID string, planner p
 	}
 	if wb := s.whiteboardBlock(sessionID); wb != "" {
 		prompt = wb + prompt
+	}
+	if hints := directorHintsBlock(req.Env); hints != "" {
+		prompt = hints + prompt
 	}
 	s.emit(sessionID, "", trajectory.PlanRequested, map[string]any{"planner": planner.Name(), "chars": len(prompt)})
 
@@ -1130,6 +1154,7 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 				TokensIn:       result.TokensIn,
 				TokensOut:      result.TokensOut,
 				ApproxUSDCents: result.ApproxUSDCents,
+				ExactUSD:       result.ExactUSD,
 			})
 			if warn != nil {
 				s.emitBudgetWarning(sessionID, subtaskID, runBudget, warn)

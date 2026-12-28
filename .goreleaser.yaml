@@ -65,7 +65,7 @@ brews:
       name: homebrew-tap
       branch: main
     homepage: "https://unleashtheagents.ai"
-    description: "CLI agent orchestrator — decompose goals, fan out to Claude Code / Gemini CLI, synthesize."
+    description: "Pure-Go multi-agent CLI orchestrator for Claude Code, Codex, Gemini CLI, Nebius/Nemotron, and OpenAI-compatible APIs."
     license: MIT
     test: |
       system "#{bin}/uta", "--version"
