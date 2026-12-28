@@ -1100,7 +1100,7 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 			close(drainDone)
 		}()
 
-		var beforeSnap workdirSnapshot
+		var beforeSnap *workdirSnapshot
 		if !req.isolated && req.Workdir != "" && req.ToolGate == nil || (!req.isolated && req.Workdir != "" && isExternalCLIProvider(prov.Name())) {
 			beforeSnap = captureWorkdirSnapshot(req.Workdir)
 		}

@@ -36,6 +36,10 @@ func applyMigrations(db *sql.DB) error {
 		}
 		applied[v] = true
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
 	rows.Close()
 
 	entries, err := fs.ReadDir(migrationsFS, "migrations")
@@ -63,13 +67,24 @@ func applyMigrations(db *sql.DB) error {
 		if err != nil {
 			return err
 		}
+		// Acquire the SQLite write lock before re-checking schema_migrations
+		// so concurrent process startups serialize cleanly via busy_timeout.
+		if _, err := tx.Exec(`DELETE FROM schema_migrations WHERE 0`); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		var already int
+		if qerr := tx.QueryRow(`SELECT 1 FROM schema_migrations WHERE version = ?`, version).Scan(&already); qerr == nil {
+			_ = tx.Rollback()
+			continue
+		}
 		if _, err := tx.Exec(string(sqlBytes)); err != nil {
-			tx.Rollback()
+			_ = tx.Rollback()
 			return fmt.Errorf("apply migration %s: %w", name, err)
 		}
 		if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`,
 			version, time.Now().UnixNano()); err != nil {
-			tx.Rollback()
+			_ = tx.Rollback()
 			return err
 		}
 		if err := tx.Commit(); err != nil {

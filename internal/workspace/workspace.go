@@ -72,7 +72,8 @@ type Manager struct {
 	runDir  string // BaseDir/RunID
 	noHooks string // empty directory handed to core.hooksPath
 
-	mu sync.Mutex
+	mu    sync.Mutex
+	gitMu sync.Mutex // serializes git worktree add/remove/prune operations
 }
 
 // Workspace is one isolated checkout.
@@ -296,10 +297,13 @@ func (m *Manager) Create(ctx context.Context, name string) (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The checkout runs outside the lock: it only reads the snapshot, so
-	// several workspaces can be populated at once.
-	if _, err := m.mainGit(ctx, m.top, nil, nil, "worktree", "add", "--detach", dir, base); err != nil {
-		_ = os.Remove(dir)
+	// Serialize git worktree metadata mutations (add/remove/prune) so
+	// concurrent workers cannot race on .git/worktrees or .git/config.
+	m.gitMu.Lock()
+	_, err = m.mainGit(ctx, m.top, nil, nil, "worktree", "add", "--detach", dir, base)
+	m.gitMu.Unlock()
+	if err != nil {
+		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("workspace: create %s: %w", wsName, err)
 	}
 	ws := &Workspace{
@@ -314,6 +318,7 @@ func (m *Manager) Create(ctx context.Context, name string) (*Workspace, error) {
 		// The subdirectory holds no tracked file yet: it still has to exist
 		// for the worker to start in it.
 		if err := os.MkdirAll(ws.Dir, 0o755); err != nil {
+			_ = m.Discard(context.Background(), ws)
 			return nil, fmt.Errorf("workspace: %w", err)
 		}
 	}
@@ -366,7 +371,9 @@ func (m *Manager) Discard(ctx context.Context, ws *Workspace) error {
 	if ws == nil {
 		return nil
 	}
+	m.gitMu.Lock()
 	err := removeWorktree(ctx, m, ws.Root)
+	m.gitMu.Unlock()
 	if ws.metaPath != "" {
 		_ = os.Remove(ws.metaPath)
 	}

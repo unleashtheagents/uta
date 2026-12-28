@@ -305,7 +305,9 @@ func (s *Supervisor) RunReflector(ctx context.Context, req ReflectorRequest) (Re
 			}
 			prov, ok := s.deps.Registry.Get(worker)
 			if !ok {
+				perCriticMu.Lock()
 				anyCriticErr = true
+				perCriticMu.Unlock()
 				s.emit(sessionID, subtaskID, trajectory.SubtaskFailed, map[string]any{
 					"critic": c.ID, "error": "worker not registered", "worker": worker,
 				})

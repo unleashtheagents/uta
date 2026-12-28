@@ -1310,7 +1310,7 @@ func executeMemoryRecall(ctx context.Context, args map[string]any, opts provider
 
 	var lines []string
 	rerr := withBlackboardStore(dbPath, func(st *store.Store) error {
-		mem := memory.New(st.DB)
+		mem := memory.NewFromEnv(st.DB)
 		searchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 

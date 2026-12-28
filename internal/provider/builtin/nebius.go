@@ -591,11 +591,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			"routing":    routing,
 			"reasoning":  reasoningEffort,
 		})
-		events <- provider.Event{
+		safeEmit(events, provider.Event{
 			Kind:      provider.EventSessionID,
 			Timestamp: time.Now(),
 			Payload:   sidPayload,
-		}
+		})
 	}
 
 	var finalText string
@@ -771,7 +771,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 				if events != nil {
 					text := fmt.Sprintf("[%s] the model wrote %d tool call(s) as text; running them", name, len(calls))
 					pl, _ := json.Marshal(map[string]any{"type": "text_tool_calls", "model": model, "count": len(calls), "text": text})
-					events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
+					safeEmit(events, provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl})
 				}
 			}
 		}
@@ -786,7 +786,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 				pl, _ := json.Marshal(map[string]any{"type": "retry", "model": model, "attempt": 1,
 					"reason": reason,
 					"text":   "[" + name + " retry] " + reason})
-				events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
+				safeEmit(events, provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl})
 			}
 			round--
 			continue
@@ -798,11 +798,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 				"text":             think,
 				"reasoning_tokens": roundReasoning,
 			})
-			events <- provider.Event{
+			safeEmit(events, provider.Event{
 				Kind:      provider.EventStdoutChunk,
 				Timestamp: time.Now(),
 				Payload:   thinkPayload,
-			}
+			})
 		}
 		history = append(history, assistantMsg.forHistory())
 
@@ -815,11 +815,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 					"model": model,
 					"text":  txt,
 				})
-				events <- provider.Event{
+				safeEmit(events, provider.Event{
 					Kind:      provider.EventAssistantText,
 					Timestamp: time.Now(),
 					Payload:   txtPayload,
-				}
+				})
 			}
 		}
 
@@ -835,11 +835,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 					"arguments": tc.Function.Arguments,
 					"model":     model,
 				})
-				events <- provider.Event{
+				safeEmit(events, provider.Event{
 					Kind:      provider.EventToolCall,
 					Timestamp: time.Now(),
 					Payload:   tcPayload,
-				}
+				})
 			}
 
 			var toolOutput string
@@ -870,7 +870,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 							"reason":    decision.Reason,
 							"source":    decision.Source,
 						})
-						events <- provider.Event{Kind: provider.EventToolDenied, Timestamp: time.Now(), Payload: pl}
+						safeEmit(events, provider.Event{Kind: provider.EventToolDenied, Timestamp: time.Now(), Payload: pl})
 					}
 				}
 			}
@@ -895,7 +895,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 							"model":      verdict.Model,
 							"latency_ms": verdict.LatencyMS,
 						})
-						events <- provider.Event{Kind: provider.EventSentinelAlert, Timestamp: time.Now(), Payload: warnPayload}
+						safeEmit(events, provider.Event{Kind: provider.EventSentinelAlert, Timestamp: time.Now(), Payload: warnPayload})
 					}
 				}
 			}
@@ -914,11 +914,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 						"model":      verdict.Model,
 						"latency_ms": verdict.LatencyMS,
 					})
-					events <- provider.Event{
+					safeEmit(events, provider.Event{
 						Kind:      provider.EventSentinelAlert,
 						Timestamp: time.Now(),
 						Payload:   alertPayload,
-					}
+					})
 				}
 			} else {
 				if strings.HasPrefix(tc.Function.Name, nebiusMCPPrefix) {
@@ -936,11 +936,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 						"summary":  gateReq.Summary,
 						"model":    model,
 					})
-					events <- provider.Event{
+					safeEmit(events, provider.Event{
 						Kind:      provider.EventSentinelAlert,
 						Timestamp: time.Now(),
 						Payload:   injPayload,
-					}
+					})
 				}
 				if opts.ToolGate != nil {
 					if extra := opts.ToolGate.After(ctx, gateReq, toolOutput, isErr); strings.TrimSpace(extra) != "" {
@@ -974,11 +974,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 					trMap["sentinel_ms"] = verdict.LatencyMS
 				}
 				trPayload, _ := json.Marshal(trMap)
-				events <- provider.Event{
+				safeEmit(events, provider.Event{
 					Kind:      provider.EventToolResult,
 					Timestamp: time.Now(),
 					Payload:   trPayload,
-				}
+				})
 			}
 
 			history = append(history, nebiusChatMessage{
@@ -1012,11 +1012,11 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			"usd":              usd,
 			"text":             fmt.Sprintf("[%s usage] model=%s role=%s in=%d out=%d reasoning=%d cached=%d usd=%.6f", name, model, role, totalTokensIn, totalTokensOut, totalReasoningTokens, totalCachedTokens, usd),
 		})
-		events <- provider.Event{
+		safeEmit(events, provider.Event{
 			Kind:      provider.EventStdoutChunk,
 			Timestamp: time.Now(),
 			Payload:   statPayload,
-		}
+		})
 	}
 
 	return provider.RunResult{
@@ -1131,7 +1131,7 @@ func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Even
 			"model": model,
 			"text":  pending.String(),
 		})
-		events <- provider.Event{Kind: provider.EventAssistantText, Timestamp: time.Now(), Payload: txtPayload}
+		safeEmit(events, provider.Event{Kind: provider.EventAssistantText, Timestamp: time.Now(), Payload: txtPayload})
 		pending.Reset()
 		lastFlush = time.Now()
 	}
@@ -1245,7 +1245,7 @@ func nebiusSleep(ctx context.Context, d time.Duration, events chan<- provider.Ev
 			"reason":         reason,
 			"text":           fmt.Sprintf("[%s retry %d in %s] %s", name, attempt, d.Round(time.Millisecond), reason),
 		})
-		events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
+		safeEmit(events, provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl})
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()

@@ -221,3 +221,68 @@ func TestUnreferencedBlobs(t *testing.T) {
 		t.Errorf("orphan size = %d, want %d", size, len(orphanPayload))
 	}
 }
+
+func TestUnreferencedBlobs_KeepsCheckpointsAndSubtaskResultRef(t *testing.T) {
+	s := newTestStore(t)
+	b := NewBlobs(t.TempDir())
+
+	cpRef, err := b.Put([]byte("before-file-bytes"), "checkpoint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resRef, err := b.Put([]byte("full-subtask-result"), "txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanRef, err := b.Put([]byte("truly-unreferenced"), "txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.CreateSession(Session{
+		ID: "sess-refs-1", Goal: "g", Worker: "w", Status: "running", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSubtask(Subtask{
+		ID: "sub-ref-1", SessionID: "sess-refs-1", Ord: 0, Title: "t",
+		Worker: "w", Status: "completed",
+		MetaJSON: `{"result_ref":"` + filepath.ToSlash(resRef) + `"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Note: store exact path as written on disk so cross-platform path match holds.
+	if _, err := s.DB.Exec(`UPDATE subtasks SET meta_json = json_object('result_ref', ?) WHERE id = 'sub-ref-1'`, resRef); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.InsertFileCheckpoint(FileCheckpoint{
+		SessionID: "sess-refs-1", SubtaskID: "sub-ref-1", Tool: "write_file",
+		Path: "a.go", Workdir: "/tmp", Existed: true, BeforeRef: cpRef,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	orphans, _, err := s.UnreferencedBlobs(b)
+	if err != nil {
+		t.Fatalf("UnreferencedBlobs: %v", err)
+	}
+	if len(orphans) != 1 || orphans[0].Path != orphanRef {
+		t.Fatalf("expected only %s as orphan, got %+v", orphanRef, orphans)
+	}
+}
+
+func TestStoreOpen_EscapesSpecialPathChars(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "proj#1?v=2%20test")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "uta.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dbPath, err)
+	}
+	defer s.Close()
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("expected db file at %q: %v", dbPath, err)
+	}
+}

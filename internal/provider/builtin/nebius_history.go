@@ -158,7 +158,7 @@ func (n *Nebius) compactHistory(ctx context.Context, client *http.Client, apiKey
 		if events != nil {
 			pl, _ := json.Marshal(map[string]any{"type": "history_compacted", "ok": false, "error": fmt.Sprint(err),
 				"text": fmt.Sprintf("[%s compact] history compaction failed (%v); continuing with full history", p.name, err)})
-			events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
+			safeEmit(events, provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl})
 		}
 		return history, in, out
 	}
@@ -173,7 +173,7 @@ func (n *Nebius) compactHistory(ctx context.Context, client *http.Client, apiKey
 		pl, _ := json.Marshal(map[string]any{"type": "history_compacted", "ok": true, "model": model,
 			"messages_before": len(history), "messages_after": len(newHistory), "tokens_before": before, "tokens_after": after,
 			"text": fmt.Sprintf("[%s compact] %s compacted %d messages (~%d tokens) into a summary (~%d tokens)", p.name, model, len(older), before, after)})
-		events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
+		safeEmit(events, provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl})
 	}
 	return newHistory, in, out
 }

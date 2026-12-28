@@ -6,6 +6,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 
 	_ "modernc.org/sqlite"
 	// Registers the sqlite-vec extension (vec0 virtual tables, vector
@@ -28,7 +29,10 @@ type Store struct {
 // any pending migrations, and returns the wrapped handle. Caller owns Close.
 func Open(path string) (*Store, error) {
 	// modernc.org/sqlite uses driver name "sqlite". Pragmas via DSN.
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", path)
+	// Escape URI-significant characters in path so directories containing
+	// '?', '#', or '%' never truncate pragmas or point at the wrong file.
+	escapedPath := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(path)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", escapedPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)

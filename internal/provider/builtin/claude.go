@@ -188,7 +188,7 @@ func (c *Claude) runHeadless(ctx context.Context, prompt, resumeID string, opts 
 	scanner := bufio.NewScanner(tee)
 	scanner.Buffer(make([]byte, 1024*1024), 16*1024*1024) // generous max-line for large tool outputs
 	for scanner.Scan() {
-		line := scanner.Bytes()
+		line := append([]byte(nil), scanner.Bytes()...)
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}

@@ -1073,6 +1073,13 @@ func (w *missionWalk) evalParFor(ctx context.Context, pf *steer.ParForExpr) (str
 	parID := w.parSeq
 	results := make([]string, len(items))
 	errs := make([]error, len(items))
+	maxPar := cap(w.sem)
+	if maxPar <= 0 {
+		maxPar = 4
+	}
+	// Use a per-par semaphore (not shared across nested par/judge scopes) and
+	// honor ctx.Done() so nested `par for { judge ... }` cannot deadlock.
+	parSem := make(chan struct{}, maxPar)
 	var wg sync.WaitGroup
 	for i := range items {
 		bindings := make(map[string]string, len(w.bindings)+1)
@@ -1093,8 +1100,13 @@ func (w *missionWalk) evalParFor(ctx context.Context, pf *steer.ParForExpr) (str
 		wg.Add(1)
 		go func(i int, bw *missionWalk) {
 			defer wg.Done()
-			bw.sem <- struct{}{}
-			defer func() { <-bw.sem }()
+			select {
+			case parSem <- struct{}{}:
+				defer func() { <-parSem }()
+			case <-ctx.Done():
+				errs[i] = ctx.Err()
+				return
+			}
 			// A par nested inside an isolated branch shares that branch's
 			// workspace: only the outermost par gets private checkouts.
 			if w.iso != nil && w.wsDir == "" {
@@ -1407,6 +1419,11 @@ func (w *missionWalk) evalJudge(ctx context.Context, j *steer.JudgeExpr) (string
 	judgeID := w.judgeSeq
 	verdicts := make([]steer.Verdict, len(j.By))
 	errs := make([]error, len(j.By))
+	maxPar := cap(w.sem)
+	if maxPar <= 0 {
+		maxPar = 4
+	}
+	judgeSem := make(chan struct{}, maxPar)
 	var wg sync.WaitGroup
 	for i, by := range j.By {
 		// The judged value rides in as the verifier's final argument.
@@ -1434,8 +1451,13 @@ func (w *missionWalk) evalJudge(ctx context.Context, j *steer.JudgeExpr) (string
 		wg.Add(1)
 		go func(i int, bw *missionWalk, call *steer.CallExpr) {
 			defer wg.Done()
-			bw.sem <- struct{}{}
-			defer func() { <-bw.sem }()
+			select {
+			case judgeSem <- struct{}{}:
+				defer func() { <-judgeSem }()
+			case <-ctx.Done():
+				errs[i] = ctx.Err()
+				return
+			}
 			resp, err := bw.evalCall(ctx, call)
 			if err != nil {
 				errs[i] = err

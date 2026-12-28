@@ -122,7 +122,27 @@ func (s *Store) Dream(ctx context.Context, dryRun bool) (DreamReport, error) {
 			return rep, err
 		}
 		ref := fmt.Sprintf("fact:%d", id)
-		_, _ = tx.ExecContext(ctx, `DELETE FROM rag_documents WHERE ref = ?`, ref)
+		// Clean external-content FTS5 and vec0 entries before deleting the
+		// backing rag_documents rows so stale terms/vectors don't linger.
+		type ragRow struct {
+			id   int64
+			body string
+		}
+		var doomed []ragRow
+		if rrows, rerr := tx.QueryContext(ctx, `SELECT id, body FROM rag_documents WHERE ref = ?`, ref); rerr == nil {
+			for rrows.Next() {
+				var rr ragRow
+				if serr := rrows.Scan(&rr.id, &rr.body); serr == nil {
+					doomed = append(doomed, rr)
+				}
+			}
+			_ = rrows.Close()
+		}
+		for _, rr := range doomed {
+			_, _ = tx.ExecContext(ctx, `INSERT INTO rag_fts(rag_fts, rowid, body) VALUES('delete', ?, ?)`, rr.id, rr.body)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM rag_vec WHERE rowid = ?`, rr.id)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM rag_documents WHERE id = ?`, rr.id)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return rep, err

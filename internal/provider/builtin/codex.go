@@ -163,7 +163,7 @@ func (c *Codex) runHeadless(ctx context.Context, prompt, resumeID string, opts p
 	scanner := bufio.NewScanner(tee)
 	scanner.Buffer(make([]byte, 1024*1024), 16*1024*1024)
 	for scanner.Scan() {
-		line := scanner.Bytes()
+		line := append([]byte(nil), scanner.Bytes()...)
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}

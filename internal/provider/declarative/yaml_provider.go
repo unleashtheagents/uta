@@ -264,7 +264,7 @@ func (p *Provider) parseStreamJSON(r io.Reader, rawBuf *bytes.Buffer, rawMu *syn
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 1024*1024), 16*1024*1024)
 	for scanner.Scan() {
-		line := scanner.Bytes()
+		line := append([]byte(nil), scanner.Bytes()...)
 		// tee
 		rawMu.Lock()
 		rawBuf.Write(line)

@@ -320,9 +320,12 @@ func (s *Store) Reindex(ctx context.Context) (indexed, embedded int, err error) 
 	if s == nil || s.DB == nil {
 		return 0, 0, errors.New("memory: store not initialised")
 	}
+	// External-content FTS5 requires the special 'delete-all' command BEFORE
+	// clearing rag_documents; a plain DELETE FROM rag_fts after deleting rows
+	// leaves orphaned inverted-index postings that falsely match reused rowids.
 	for _, stmt := range []string{
+		`INSERT INTO rag_fts(rag_fts) VALUES('delete-all')`,
 		`DELETE FROM rag_documents`,
-		`DELETE FROM rag_fts`,
 		`DROP TABLE IF EXISTS rag_vec`,
 		`DELETE FROM rag_vec_meta`,
 	} {

@@ -182,7 +182,7 @@ func (n *Nebius) nebiusMCPToolSpecs(opts provider.RunOptions, events chan<- prov
 			if events != nil && !announced {
 				pl, _ := json.Marshal(map[string]any{"type": "mcp", "server": spec.Name, "error": c.err.Error(),
 					"text": fmt.Sprintf("[%s mcp] server %s unavailable: %v", name, spec.Name, c.err)})
-				events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
+				safeEmit(events, provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl})
 			}
 			continue
 		}
@@ -193,7 +193,7 @@ func (n *Nebius) nebiusMCPToolSpecs(opts provider.RunOptions, events chan<- prov
 			}
 			pl, _ := json.Marshal(map[string]any{"type": "mcp", "server": spec.Name, "tools": names, "source": source,
 				"text": fmt.Sprintf("[%s mcp] server %s: %d tools (%s)", name, spec.Name, len(c.tools), strings.Join(names, ", "))})
-			events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
+			safeEmit(events, provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl})
 		}
 		for _, t := range c.tools {
 			params := map[string]any{"type": "object"}

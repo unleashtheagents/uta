@@ -173,3 +173,34 @@ func TestStore_NilDBSafeReads(t *testing.T) {
 		t.Fatalf("nil Store List: err=%v entries=%v", err, entries)
 	}
 }
+
+func TestList_SameTimestampDeduplicatesToHighestID(t *testing.T) {
+	s := newTestStore(t)
+	wb := New(s.DB)
+	t0 := time.Unix(1_700_000_000, 0)
+	if _, err := wb.Set(Entry{Key: "dup", ValueJSON: `"first"`, AuthorMode: "ops", Ts: t0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wb.Set(Entry{Key: "dup", ValueJSON: `"second"`, AuthorMode: "dev", Ts: t0}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, found, err := wb.Get("dup")
+	if err != nil || !found {
+		t.Fatalf("Get: found=%v err=%v", found, err)
+	}
+	if got.ValueJSON != `"second"` {
+		t.Fatalf("Get = %q, want %q", got.ValueJSON, `"second"`)
+	}
+
+	entries, err := wb.List(0)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("List returned %d rows for duplicate-ts key, want 1: %+v", len(entries), entries)
+	}
+	if entries[0].ID != got.ID || entries[0].ValueJSON != `"second"` {
+		t.Fatalf("List[0] = %+v, want ID=%d Value=%q", entries[0], got.ID, `"second"`)
+	}
+}

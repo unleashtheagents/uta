@@ -121,9 +121,9 @@ func (s *Store) List(limit int) ([]Entry, error) {
 	rows, err := s.DB.Query(
 		`SELECT w.id, w.key, w.value_json, w.author_mode, w.author_session, w.ts
 		   FROM whiteboard w
-		   JOIN (
-		     SELECT key, MAX(ts) AS max_ts FROM whiteboard GROUP BY key
-		   ) latest ON latest.key = w.key AND latest.max_ts = w.ts
+		   WHERE w.id = (
+		     SELECT w2.id FROM whiteboard w2 WHERE w2.key = w.key ORDER BY w2.ts DESC, w2.id DESC LIMIT 1
+		   )
 		   ORDER BY w.ts DESC, w.id DESC`,
 	)
 	if err != nil {

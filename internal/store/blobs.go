@@ -160,6 +160,8 @@ func (s *Store) UnreferencedBlobs(b *Blobs) ([]BlobInfo, int64, error) {
 		`SELECT final_answer_ref FROM sessions WHERE final_answer_ref IS NOT NULL AND final_answer_ref != ''`,
 		`SELECT prompt_ref FROM subtasks WHERE prompt_ref != ''`,
 		`SELECT raw_output_ref FROM subtasks WHERE raw_output_ref IS NOT NULL AND raw_output_ref != ''`,
+		`SELECT json_extract(meta_json, '$.result_ref') FROM subtasks WHERE json_extract(meta_json, '$.result_ref') IS NOT NULL AND json_extract(meta_json, '$.result_ref') != ''`,
+		`SELECT before_ref FROM file_checkpoints WHERE before_ref IS NOT NULL AND before_ref != ''`,
 	} {
 		rows, err := s.DB.Query(q)
 		if err != nil {
