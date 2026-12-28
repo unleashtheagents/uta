@@ -17,8 +17,8 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine/capability"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
-	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/steer"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -347,23 +347,55 @@ func newMissionRunCmd() *cobra.Command {
 				workdir = app.ProjectRoot
 			}
 
-			// --mode contributes env (model pins, credentials) and trajectory
-			// attribution. Budget policy stays with the program text — "cost
-			// is spoken in the sentence" — so a mode's token caps are NOT
-			// merged over the mission's own budget declaration.
-			mode, merr := resolveActiveMode(cmd, app)
-			if merr != nil {
-				return merr
+			if resumeSession != "" {
+				resolved, rerr := app.Store.ResolveSessionID(resumeSession)
+				if rerr != nil {
+					return rerr
+				}
+				resumeSession = resolved
 			}
-			var rr engine.RunRequest
-			engine.ApplyProfile(&rr, mode)
-			env := append(rr.Env, app.ProjectSubtaskEnv()...)
 
 			ctx, cancel := signalContext(cmd.Context())
 			defer cancel()
 
 			bus := trajectory.NewBus()
 			defer bus.Shutdown()
+
+			recorder := trajectory.NewRecorder(app.Store)
+
+			req := engine.MissionRequest{
+				Program:         prog,
+				SourceFile:      filepath.Base(args[0]),
+				DefaultWorker:   workerName,
+				Available:       available,
+				Workdir:         workdir,
+				Env:             app.ProjectSubtaskEnv(),
+				CallTimeout:     callTimeout,
+				MaxParallel:     maxParallel,
+				Policy:          policy,
+				ResumeSessionID: resumeSession,
+				HITLStateDir:    app.StateDir,
+				Isolation:       isoFlags.resolve(cmd, app, nil),
+			}
+
+			var budgetWallClock time.Duration
+			if prog.Mission.Budget != nil && prog.Mission.Budget.Deadline > 0 {
+				budgetWallClock = prog.Mission.Budget.Deadline
+			}
+			preamble, perr := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+				Cmd:             cmd,
+				App:             app,
+				Bus:             bus,
+				Recorder:        recorder,
+				Cancel:          cancel,
+				Workdir:         workdir,
+				BudgetWallClock: budgetWallClock,
+				Surface:         principal.SurfaceCLI,
+			}, forMissionRequest(&req))
+			if perr != nil {
+				return perr
+			}
+			defer preamble.Close()
 
 			var liveDone chan struct{}
 			var renderDone <-chan struct{}
@@ -378,14 +410,6 @@ func newMissionRunCmd() *cobra.Command {
 				renderDone = rdr.Subscribe(bus)
 			}
 
-			recorder := trajectory.NewRecorder(app.Store)
-			sent := sentinel.NewSentinel(sentinel.Config{
-				PublishOnBus: bus,
-				Recorder:     recorder,
-				Cancel:       cancel,
-			})
-			go sent.Watch(ctx, bus)
-
 			sup := engine.New(engine.Deps{
 				Store:      app.Store,
 				Blobs:      app.Blobs,
@@ -397,36 +421,8 @@ func newMissionRunCmd() *cobra.Command {
 				Whiteboard: whiteboard.New(app.Store.DB),
 			})
 
-			if resumeSession != "" {
-				resolved, rerr := app.Store.ResolveSessionID(resumeSession)
-				if rerr != nil {
-					return rerr
-				}
-				resumeSession = resolved
-			}
-
-			toolGate, terr := newToolGate(app, workdir, nil, cmd.InOrStdin(), cmd.ErrOrStderr())
-			if terr != nil {
-				return fmt.Errorf("permissions: %w", terr)
-			}
-
 			start := time.Now()
-			res, runErr := sup.RunMission(ctx, engine.MissionRequest{
-				Program:         prog,
-				SourceFile:      filepath.Base(args[0]),
-				DefaultWorker:   workerName,
-				Available:       available,
-				Workdir:         workdir,
-				Env:             env,
-				CallTimeout:     callTimeout,
-				MaxParallel:     maxParallel,
-				ModeName:        rr.ModeName,
-				Policy:          policy,
-				ResumeSessionID: resumeSession,
-				HITLStateDir:    app.StateDir,
-				Isolation:       isoFlags.resolve(cmd, app, nil),
-				ToolGate:        toolGate,
-			})
+			res, runErr := sup.RunMission(ctx, req)
 
 			// Thread continuity: a mission is a session like any other, so
 			// the active thread should point at it afterwards.

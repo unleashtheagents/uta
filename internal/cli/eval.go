@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 	"github.com/unleashtheagents/uta/internal/eval"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/paths"
+	"github.com/unleashtheagents/uta/internal/principal"
+	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
@@ -218,53 +221,110 @@ Pass --no-redact only for local fixtures you do not intend to commit or share.`,
 	return cmd
 }
 
+// runEvalCell executes a single eval case through the full orchestration
+// preamble (profile capability rules, MCP bridge, ToolGate, HITL, Surface,
+// Vibe, Sentinel with Cancel, and Usage spend tracking). Shared by `uta eval`
+// and `uta optimize` so candidate scoring has full governance parity.
+func runEvalCell(
+	ctx context.Context,
+	app *App,
+	mode *profile.MissionProfile,
+	c eval.Case,
+	worker, defaultWorkdir string,
+	errOut io.Writer,
+) eval.RunOutcome {
+	cellCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	bus := trajectory.NewBus()
+	defer bus.Shutdown()
+
+	recorder := trajectory.NewRecorder(app.Store)
+	timeout := c.Timeout
+	if timeout == 0 {
+		timeout = 10 * time.Minute
+	}
+	runTimeout := timeout + 5*time.Minute
+	workdir := c.Workdir
+	if workdir == "" {
+		workdir = defaultWorkdir
+	}
+	if workdir == "" && app != nil {
+		workdir = app.EffectiveWorkdir("")
+	}
+	if errOut == nil {
+		errOut = io.Discard
+	}
+
+	req := engine.RunRequest{
+		Goal:           c.Goal,
+		WorkerName:     worker,
+		SubtaskTimeout: timeout,
+		RunTimeout:     runTimeout,
+		Workdir:        workdir,
+		Env:            app.ProjectSubtaskEnv(),
+		ModeName:       c.Mode,
+	}
+
+	preamble, perr := applyOrchestrationPreamble(cellCtx, orchestrationPreambleConfig{
+		App:             app,
+		Bus:             bus,
+		Recorder:        recorder,
+		Cancel:          cancel,
+		Workdir:         workdir,
+		BudgetWallClock: runTimeout,
+		Mode:            mode,
+		ModePreloaded:   true,
+		Surface:         principal.SurfaceCLI,
+		Stdin:           strings.NewReader(""),
+		ErrOut:          errOut,
+	}, forRunRequest(&req))
+	if perr != nil {
+		return eval.RunOutcome{Status: "failed", Err: perr}
+	}
+	defer preamble.Close()
+
+	sup := engine.New(engine.Deps{
+		Store:      app.Store,
+		Blobs:      app.Blobs,
+		Recorder:   recorder,
+		Bus:        bus,
+		Registry:   app.Registry,
+		Usage:      app.Usage,
+		Memory:     memory.NewFromEnv(app.Store.DB),
+		Whiteboard: whiteboard.New(app.Store.DB),
+	})
+
+	res, err := sup.Run(cellCtx, req)
+	out := eval.RunOutcome{
+		SessionID:   res.SessionID,
+		Status:      res.Status,
+		FinalAnswer: res.FinalAnswer,
+		Err:         err,
+	}
+	// Usage comes from the cost rollup the supervisor persists on
+	// subtask meta_json — one query covers every subtask of the
+	// session.
+	if res.SessionID != "" {
+		if in, outTok, cents, qerr := sessionUsage(app, res.SessionID); qerr == nil {
+			out.TokensIn, out.TokensOut, out.USDCents = in, outTok, cents
+		}
+	}
+	return out
+}
+
 // makeEvalRunner adapts the supervisor to eval.RunFunc. Each cell is a
-// real recorded session — same store, same trajectory, same budget
-// machinery as a hand-typed `uta run`.
+// real recorded session — same store, same trajectory, same budget and
+// governance machinery as a hand-typed `uta run`.
 func makeEvalRunner(app *App) eval.RunFunc {
 	return func(ctx context.Context, c eval.Case, worker string) eval.RunOutcome {
-		bus := trajectory.NewBus()
-		defer bus.Shutdown()
-		sup := engine.New(engine.Deps{
-			Store: app.Store, Blobs: app.Blobs,
-			Recorder: trajectory.NewRecorder(app.Store),
-			Bus:      bus, Registry: app.Registry, Usage: app.Usage,
-			Memory:     memory.NewFromEnv(app.Store.DB),
-			Whiteboard: whiteboard.New(app.Store.DB),
-		})
-		timeout := c.Timeout
-		if timeout == 0 {
-			timeout = 10 * time.Minute
-		}
-		req := engine.RunRequest{
-			Goal:           c.Goal,
-			WorkerName:     worker,
-			SubtaskTimeout: timeout,
-			RunTimeout:     timeout + 5*time.Minute,
-			Workdir:        c.Workdir,
-			ModeName:       c.Mode,
-		}
+		var mode *profile.MissionProfile
 		if c.Mode != "" {
-			if mode, merr := resolveModeByName(app, c.Mode); merr == nil && mode != nil {
-				engine.ApplyProfile(&req, mode)
+			if m, merr := resolveModeByName(app, c.Mode); merr == nil {
+				mode = m
 			}
 		}
-		res, err := sup.Run(ctx, req)
-		out := eval.RunOutcome{
-			SessionID:   res.SessionID,
-			Status:      res.Status,
-			FinalAnswer: res.FinalAnswer,
-			Err:         err,
-		}
-		// Usage comes from the cost rollup the supervisor persists on
-		// subtask meta_json — one query covers every subtask of the
-		// session.
-		if res.SessionID != "" {
-			if in, outTok, cents, qerr := sessionUsage(app, res.SessionID); qerr == nil {
-				out.TokensIn, out.TokensOut, out.USDCents = in, outTok, cents
-			}
-		}
-		return out
+		return runEvalCell(ctx, app, mode, c, worker, "", io.Discard)
 	}
 }
 

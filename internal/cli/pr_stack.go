@@ -18,6 +18,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/ghpr"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
@@ -297,22 +298,26 @@ func runPRStack(cmd *cobra.Command, opts *prStackCreateOpts) error {
 		}
 
 		wctx, wcancel := context.WithCancel(ctx)
-		mode, cleanup, perr := configurePRRunRequest(wctx, prRunSetup{
-			cmd:       cmd,
-			app:       app,
-			bus:       bus,
-			recorder:  recorder,
-			cancel:    wcancel,
-			wallClock: runTimeout,
-			stdin:     cmd.InOrStdin(),
-			errw:      errw,
-		}, &req)
+		preamble, perr := applyOrchestrationPreamble(wctx, orchestrationPreambleConfig{
+			Cmd:             cmd,
+			App:             app,
+			Bus:             bus,
+			Recorder:        recorder,
+			Cancel:          wcancel,
+			Workdir:         workdir,
+			BudgetWallClock: runTimeout,
+			Surface:         principal.SurfaceCLI,
+			Stdin:           cmd.InOrStdin(),
+			ErrOut:          errw,
+		}, forRunRequest(&req))
 		if perr != nil {
 			wcancel()
 			bus.Shutdown()
 			<-renderDone
 			return perr
 		}
+		mode := preamble.Mode
+		cleanup := preamble.Close
 
 		result, runErr := sup.Run(wctx, req)
 		wcancel()
@@ -364,6 +369,7 @@ func runPRStack(cmd *cobra.Command, opts *prStackCreateOpts) error {
 				deniedTools:   req.DeniedTools,
 				mcpConfigPath: req.MCPConfigPath,
 				modeName:      req.ModeName,
+				surface:       req.Surface,
 				toolGate:      req.ToolGate,
 			})
 			if !ok {

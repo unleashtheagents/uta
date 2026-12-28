@@ -46,7 +46,8 @@ type SkipEntry struct {
 	Reason string `json:"reason"`
 }
 
-// BootstrapResult summarizes what ApplyWorktreeInclude copied and skipped.
+// BootstrapResult summarizes what worktree bootstrap (.worktreeinclude,
+// optional dependency hydration, and optional setup commands) performed.
 type BootstrapResult struct {
 	// Found is true when the include manifest existed at the source root.
 	Found bool `json:"found"`
@@ -58,9 +59,15 @@ type BootstrapResult struct {
 	Bytes int64 `json:"bytes,omitempty"`
 	// Warnings records non-fatal issues encountered during bootstrap.
 	Warnings []string `json:"warnings,omitempty"`
-	// Setup captures the result of an opt-in setup command when run via
+	// Hydrate summarizes dependency hydration when HydrateDeps was enabled via
 	// CreateWithOptions.
+	Hydrate *HydrateResult `json:"hydrate,omitempty"`
+	// Setup captures the result of the last (or failing) opt-in setup command
+	// when run via CreateWithOptions.
 	Setup *SetupResult `json:"setup,omitempty"`
+	// SetupResults captures every opt-in setup command result executed via
+	// CreateWithOptions, in order.
+	SetupResults []SetupResult `json:"setup_results,omitempty"`
 }
 
 // SetupResult captures the outcome of RunSetupCommand.
@@ -72,20 +79,49 @@ type SetupResult struct {
 }
 
 // WorktreeBootstrapOptions configures optional worktree bootstrap behavior.
+//
+// Contract between copy-only bootstrap and merge-back includes:
+//   - Options.Include (on Manager Open) carries git pathspecs that are staged
+//     into snapshots AND merged back into the main tree during Integrate.
+//   - .worktreeinclude (applied here unless DisableInclude is true) is strictly
+//     copy-only: matched local/gitignored files are copied safely into the
+//     worktree (symlink-escape & .git protected) and never merged back once
+//     MarkBaseline is called.
+//   - HydrateDeps (and CoW) materialize heavy ignored dependency directories
+//     (node_modules, .venv, venv, vendor, target) before MarkBaseline so gates
+//     and setup commands use them without merging dependencies back.
 type WorktreeBootstrapOptions struct {
 	// IncludeFile overrides the manifest filename relative to the repo root.
 	// Empty defaults to WorktreeIncludeFile (".worktreeinclude").
 	IncludeFile string
 	// DisableInclude skips reading and applying .worktreeinclude when true.
 	DisableInclude bool
+	// CoW upgrades dependency hydration from zero-copy symlinks to atomic
+	// kernel Copy-on-Write directory clones (APFS unix.Clonefile on darwin,
+	// 15s-timeout `cp -R --reflink=always` on Linux), falling back cleanly to
+	// symlinks when reflinks are unsupported. Applies when HydrateDeps is true.
+	CoW bool
+	// HydrateDeps populates absent dependency/build directories
+	// (DefaultHydrateDirs: node_modules, .venv, venv, vendor, target) from the
+	// main tree into the new worktree before setup commands run. Disabled when
+	// UTA_ISOLATION_HYDRATE_DEPS=0/off/false/no is set in Env or process env.
+	HydrateDeps bool
+	// HydrateDirs overrides DefaultHydrateDirs when non-empty.
+	HydrateDirs []string
 	// SetupCmd is an opt-in shell command executed inside the new worktree
-	// after .worktreeinclude files are copied. Empty means no command is run.
-	// Callers must explicitly opt in; setup scripts are never executed
-	// automatically from repository files alone.
+	// after .worktreeinclude files are copied and dependencies are hydrated.
+	// Empty means no command is run. Callers must explicitly opt in; setup
+	// scripts are never executed automatically from repository files alone.
 	SetupCmd string
-	// SetupTimeout bounds SetupCmd execution. Zero uses DefaultSetupTimeout.
+	// SetupCmds lists additional opt-in shell commands executed in order inside
+	// the new worktree (after SetupCmd when both are set).
+	SetupCmds []string
+	// SetupTimeout bounds each setup command execution. Zero uses
+	// DefaultSetupTimeout.
 	SetupTimeout time.Duration
-	// Env supplies extra KEY=VALUE environment variables for SetupCmd.
+	// Env supplies extra KEY=VALUE environment variables for dependency
+	// hydration flags (UTA_ISOLATION_COW / UTA_ISOLATION_HYDRATE_DEPS) and
+	// setup commands.
 	Env []string
 	// MaxFileBytes overrides DefaultWorktreeIncludeMaxFileBytes when > 0.
 	MaxFileBytes int64
@@ -93,6 +129,19 @@ type WorktreeBootstrapOptions struct {
 	MaxTotalBytes int64
 	// MaxFiles overrides DefaultWorktreeIncludeMaxFiles when > 0.
 	MaxFiles int
+}
+
+func (o WorktreeBootstrapOptions) setupCommands() []string {
+	var cmds []string
+	if strings.TrimSpace(o.SetupCmd) != "" {
+		cmds = append(cmds, o.SetupCmd)
+	}
+	for _, cmd := range o.SetupCmds {
+		if strings.TrimSpace(cmd) != "" {
+			cmds = append(cmds, cmd)
+		}
+	}
+	return cmds
 }
 
 func (o WorktreeBootstrapOptions) withDefaults() WorktreeBootstrapOptions {

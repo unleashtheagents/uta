@@ -1,261 +1,79 @@
-// Package acp implements an Agent Client Protocol (ACP) server and client over
+// Package acp implements the Agent Client Protocol (ACP) server over
 // newline-delimited JSON-RPC 2.0 stdio, exposing uta's supervisor, workers,
 // trajectories, file checkpoints, and permission gates to ACP-compatible IDEs
-// (Zed, JetBrains, Neovim, VS Code) and enabling uta to drive external ACP agents.
+// (Zed, JetBrains, Neovim, VS Code).
+//
+// Pure JSON-RPC 2.0 wire types live in internal/acp/proto and the external-agent
+// ACP client lives in internal/acp/client so provider packages never import the
+// orchestrator engine. The constants and type aliases below re-export proto
+// symbols for server callers.
 package acp
 
-import (
-	"context"
-	"encoding/json"
-
-	"github.com/unleashtheagents/uta/internal/trajectory"
-)
+import "github.com/unleashtheagents/uta/internal/acp/proto"
 
 // DefaultProtocolVersion is the ACP wire protocol version advertised by uta.
-const DefaultProtocolVersion = 1
+const DefaultProtocolVersion = proto.DefaultProtocolVersion
 
-// ProtocolVersion is an alias for DefaultProtocolVersion kept for compatibility
-// with ACP client and runner-mode callers.
-const ProtocolVersion = DefaultProtocolVersion
+// ProtocolVersion aliases DefaultProtocolVersion.
+const ProtocolVersion = proto.ProtocolVersion
 
 // Standard JSON-RPC 2.0 error codes.
 const (
-	CodeParseError     = -32700
-	CodeInvalidRequest = -32600
-	CodeMethodNotFound = -32601
-	CodeInvalidParams  = -32602
-	CodeInternalError  = -32603
+	CodeParseError     = proto.CodeParseError
+	CodeInvalidRequest = proto.CodeInvalidRequest
+	CodeMethodNotFound = proto.CodeMethodNotFound
+	CodeInvalidParams  = proto.CodeInvalidParams
+	CodeInternalError  = proto.CodeInternalError
 )
 
 // Stop reasons returned by session/prompt.
 const (
-	StopReasonEndTurn   = "end_turn"
-	StopReasonCancelled = "cancelled"
+	StopReasonEndTurn   = proto.StopReasonEndTurn
+	StopReasonCancelled = proto.StopReasonCancelled
 )
 
 // Permission option identifiers used in session/request_permission.
 const (
-	OptionAllowOnce   = "allow_once"
-	OptionAllowAlways = "allow_always"
-	OptionRejectOnce  = "reject_once"
+	OptionAllowOnce   = proto.OptionAllowOnce
+	OptionAllowAlways = proto.OptionAllowAlways
+	OptionRejectOnce  = proto.OptionRejectOnce
 )
 
 // SessionUpdate discriminators streamed via session/update notifications.
 const (
-	UpdateAgentMessageChunk = "agent_message_chunk"
-	UpdateAgentThoughtChunk = "agent_thought_chunk"
-	UpdatePlan              = "plan"
-	UpdateToolCall          = "tool_call"
-	UpdateToolCallUpdate    = "tool_call_update"
+	UpdateAgentMessageChunk = proto.UpdateAgentMessageChunk
+	UpdateAgentThoughtChunk = proto.UpdateAgentThoughtChunk
+	UpdatePlan              = proto.UpdatePlan
+	UpdateToolCall          = proto.UpdateToolCall
+	UpdateToolCallUpdate    = proto.UpdateToolCallUpdate
 )
 
-// Message is the JSON-RPC 2.0 message envelope.
-type Message struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method,omitempty"`
-	Params  json.RawMessage `json:"params,omitempty"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *RPCError       `json:"error,omitempty"`
-}
-
-// RPCError is the JSON-RPC 2.0 error payload.
-type RPCError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Data    any    `json:"data,omitempty"`
-}
-
-// PromptRunRequest describes one IDE turn delegated via a RunnerFunc callback.
-type PromptRunRequest struct {
-	ACPSessionID   string
-	PriorSessionID string
-	Cwd            string
-	Goal           string
-	Mode           string
-}
-
-// PromptRunResult is returned by RunnerFunc when a turn finishes.
-type PromptRunResult struct {
-	EngineSessionID string
-	FinalAnswer     string
-	StreamedText    bool
-}
-
-// RunnerFunc executes a goal and publishes trajectory events onto bus while running.
-type RunnerFunc func(ctx context.Context, req PromptRunRequest, bus *trajectory.Bus) (PromptRunResult, error)
-
-// InitializeParams is sent by the IDE client on initialize.
-type InitializeParams struct {
-	ProtocolVersion    json.RawMessage     `json:"protocolVersion,omitempty"`
-	ClientCapabilities map[string]any      `json:"clientCapabilities,omitempty"`
-	ClientInfo         *ImplementationInfo `json:"clientInfo,omitempty"`
-}
-
-// ImplementationInfo identifies the client or agent implementation.
-type ImplementationInfo struct {
-	Name    string `json:"name"`
-	Title   string `json:"title,omitempty"`
-	Version string `json:"version,omitempty"`
-}
-
-// PromptCapabilities describes rich content blocks accepted in session/prompt.
-type PromptCapabilities struct {
-	Image           bool `json:"image"`
-	EmbeddedContext bool `json:"embeddedContext"`
-	Audio           bool `json:"audio"`
-}
-
-// MCPCapabilities describes MCP server passthrough transports accepted in
-// session/new and session/load.
-type MCPCapabilities struct {
-	HTTP bool `json:"http"`
-	SSE  bool `json:"sse"`
-}
-
-// AgentCapabilities is advertised by uta in InitializeResult.
-type AgentCapabilities struct {
-	LoadSession        bool               `json:"loadSession"`
-	PromptCapabilities PromptCapabilities `json:"promptCapabilities"`
-	MCPCapabilities    MCPCapabilities    `json:"mcpCapabilities"`
-}
-
-// InitializeResult is returned from initialize.
-type InitializeResult struct {
-	ProtocolVersion   int                `json:"protocolVersion"`
-	AgentCapabilities AgentCapabilities  `json:"agentCapabilities"`
-	AgentInfo         ImplementationInfo `json:"agentInfo"`
-}
-
-// NewSessionParams is sent by the client on session/new.
-type NewSessionParams struct {
-	Cwd        string          `json:"cwd,omitempty"`
-	Mode       string          `json:"mode,omitempty"`
-	MCPServers json.RawMessage `json:"mcpServers,omitempty"`
-}
-
-// NewSessionResult is returned from session/new.
-type NewSessionResult struct {
-	SessionID string `json:"sessionId"`
-}
-
-// LoadSessionParams is sent by the client on session/load.
-type LoadSessionParams struct {
-	SessionID  string          `json:"sessionId"`
-	Cwd        string          `json:"cwd,omitempty"`
-	MCPServers json.RawMessage `json:"mcpServers,omitempty"`
-}
-
-// LoadSessionResult is returned from session/load.
-type LoadSessionResult struct {
-	SessionID string `json:"sessionId"`
-}
-
-// EmbeddedResource represents an inline file/context attachment in ACP prompts.
-type EmbeddedResource struct {
-	URI      string `json:"uri,omitempty"`
-	MIMEType string `json:"mimeType,omitempty"`
-	Text     string `json:"text,omitempty"`
-}
-
-// ContentBlock is one item in a prompt or session/update payload.
-type ContentBlock struct {
-	Type     string            `json:"type"`
-	Text     string            `json:"text,omitempty"`
-	MIMEType string            `json:"mimeType,omitempty"`
-	Data     string            `json:"data,omitempty"`
-	URI      string            `json:"uri,omitempty"`
-	Name     string            `json:"name,omitempty"`
-	Resource *EmbeddedResource `json:"resource,omitempty"`
-}
-
-// contentBlock aliases ContentBlock for internal ACP client compatibility.
-type contentBlock = ContentBlock
-
-// PromptParams is sent by the client on session/prompt.
-type PromptParams struct {
-	SessionID string          `json:"sessionId"`
-	Prompt    json.RawMessage `json:"prompt"`
-}
-
-// PromptResult is returned from session/prompt when the turn finishes.
-type PromptResult struct {
-	StopReason string `json:"stopReason"`
-}
-
-// CancelParams is sent by the client on session/cancel.
-type CancelParams struct {
-	SessionID string `json:"sessionId"`
-}
-
-// PlanEntry is one item inside a plan session/update notification.
-type PlanEntry struct {
-	ID       string `json:"id,omitempty"`
-	Content  string `json:"content"`
-	Priority string `json:"priority"`
-	Status   string `json:"status"`
-}
-
-// ToolCallContent is an output or diff block attached to a tool_call_update.
-type ToolCallContent struct {
-	Type        string        `json:"type"`
-	Content     *ContentBlock `json:"content,omitempty"`
-	Path        string        `json:"path,omitempty"`
-	OldText     string        `json:"oldText,omitempty"`
-	NewText     string        `json:"newText,omitempty"`
-	UnifiedDiff string        `json:"unifiedDiff,omitempty"`
-}
-
-// SessionUpdate is the discriminated union body inside session/update.
-type SessionUpdate struct {
-	SessionUpdate string      `json:"sessionUpdate"`
-	Content       any         `json:"content,omitempty"`
-	Entries       []PlanEntry `json:"entries,omitempty"`
-	ToolCallID    string      `json:"toolCallId,omitempty"`
-	Title         string      `json:"title,omitempty"`
-	Kind          string      `json:"kind,omitempty"`
-	Status        string      `json:"status,omitempty"`
-	RawInput      any         `json:"rawInput,omitempty"`
-}
-
-// SessionUpdateParams is the params envelope of a session/update notification.
-type SessionUpdateParams struct {
-	SessionID string        `json:"sessionId"`
-	Update    SessionUpdate `json:"update"`
-}
-
-// PermissionToolCall summarizes the pending action in session/request_permission.
-type PermissionToolCall struct {
-	ToolCallID string `json:"toolCallId"`
-	Title      string `json:"title,omitempty"`
-	Kind       string `json:"kind,omitempty"`
-	Status     string `json:"status,omitempty"`
-	RawInput   any    `json:"rawInput,omitempty"`
-}
-
-// PermissionOption is one button presented to the user in the IDE.
-type PermissionOption struct {
-	OptionID string `json:"optionId"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-}
-
-// PermissionParams is sent from the server to the IDE client via
-// session/request_permission.
-type PermissionParams struct {
-	SessionID string             `json:"sessionId"`
-	ToolCall  PermissionToolCall `json:"toolCall"`
-	Options   []PermissionOption `json:"options"`
-}
-
-// PermissionOutcome carries the user's choice ("selected" or "cancelled").
-type PermissionOutcome struct {
-	Outcome  string `json:"outcome"`
-	OptionID string `json:"optionId,omitempty"`
-}
-
-// PermissionResult is returned by the IDE client for session/request_permission.
-type PermissionResult struct {
-	Outcome  PermissionOutcome `json:"outcome"`
-	OptionID string            `json:"optionId,omitempty"`
-}
+// Wire type aliases re-exported from internal/acp/proto.
+type (
+	Message             = proto.Message
+	RPCError            = proto.RPCError
+	InitializeParams    = proto.InitializeParams
+	ImplementationInfo  = proto.ImplementationInfo
+	PromptCapabilities  = proto.PromptCapabilities
+	MCPCapabilities     = proto.MCPCapabilities
+	AgentCapabilities   = proto.AgentCapabilities
+	InitializeResult    = proto.InitializeResult
+	NewSessionParams    = proto.NewSessionParams
+	NewSessionResult    = proto.NewSessionResult
+	LoadSessionParams   = proto.LoadSessionParams
+	LoadSessionResult   = proto.LoadSessionResult
+	EmbeddedResource    = proto.EmbeddedResource
+	ContentBlock        = proto.ContentBlock
+	PromptParams        = proto.PromptParams
+	PromptResult        = proto.PromptResult
+	CancelParams        = proto.CancelParams
+	PlanEntry           = proto.PlanEntry
+	ToolCallContent     = proto.ToolCallContent
+	SessionUpdate       = proto.SessionUpdate
+	SessionUpdateParams = proto.SessionUpdateParams
+	PermissionToolCall  = proto.PermissionToolCall
+	PermissionOption    = proto.PermissionOption
+	PermissionParams    = proto.PermissionParams
+	PermissionOutcome   = proto.PermissionOutcome
+	PermissionResult    = proto.PermissionResult
+)

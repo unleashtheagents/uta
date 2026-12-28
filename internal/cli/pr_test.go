@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
 )
@@ -168,19 +169,25 @@ func TestPRConfigureRunRequest_PostProfileToolGateOrdering(t *testing.T) {
 		PreApproveTools: []string{"write_file", "run_command", "edit_file"},
 	}
 
-	mode, cleanup, err := configurePRRunRequest(context.Background(), prRunSetup{
-		cmd:   cmd,
-		app:   app,
-		stdin: strings.NewReader(""),
-		errw:  &errBuf,
-	}, &runReq)
+	preamble, err := applyOrchestrationPreamble(context.Background(), orchestrationPreambleConfig{
+		Cmd:     cmd,
+		App:     app,
+		Workdir: work,
+		Surface: principal.SurfaceCLI,
+		Stdin:   strings.NewReader(""),
+		ErrOut:  &errBuf,
+	}, forRunRequest(&runReq))
 	if err != nil {
-		t.Fatalf("configurePRRunRequest: %v", err)
+		t.Fatalf("applyOrchestrationPreamble: %v", err)
 	}
-	defer cleanup()
+	defer preamble.Close()
+	mode := preamble.Mode
 
 	if mode == nil || mode.Name != "restricted-pr" {
 		t.Fatalf("mode = %+v, want restricted-pr", mode)
+	}
+	if runReq.Surface != principal.SurfaceCLI {
+		t.Fatalf("Surface = %q, want %q", runReq.Surface, principal.SurfaceCLI)
 	}
 	// ApplyProfile must have intersected AllowedTools (dropping edit_file) and
 	// subtracted DeniedTools (dropping run_command) BEFORE ToolGate was built.
@@ -197,8 +204,8 @@ func TestPRConfigureRunRequest_PostProfileToolGateOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ToolGate.Check(run_command): %v", err)
 	}
-	if dDenied.Allow {
-		t.Fatalf("mode-denied run_command must NOT be allowed by ToolGate, got %+v", dDenied)
+	if dDenied.Allow || dDenied.Source != "profile" {
+		t.Fatalf("mode-denied run_command must be blocked by profile capability rule, got %+v", dDenied)
 	}
 
 	// Non-allowed tool dropped by AllowedTools intersection MUST NOT be pre-approved.
@@ -206,8 +213,8 @@ func TestPRConfigureRunRequest_PostProfileToolGateOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ToolGate.Check(edit_file): %v", err)
 	}
-	if dNotAllowed.Allow {
-		t.Fatalf("non-allowed edit_file must NOT be allowed by ToolGate, got %+v", dNotAllowed)
+	if dNotAllowed.Allow || dNotAllowed.Source != "profile" {
+		t.Fatalf("non-allowed edit_file must be blocked by profile capability rule, got %+v", dNotAllowed)
 	}
 
 	// Allowed tool that survived ApplyProfile IS pre-approved in ToolGate.

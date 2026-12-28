@@ -15,12 +15,9 @@ import (
 
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/eval"
-	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/optimize"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
-	"github.com/unleashtheagents/uta/internal/trajectory"
-	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
 func newOptimizeCmd() *cobra.Command {
@@ -120,7 +117,14 @@ Examples:
 				if det := prov.Detect(ctx); !det.Available {
 					return fmt.Errorf("provider %q is not available: %s", workerName, firstNonEmptyStr(det.Notes, "not detected"))
 				}
-				reflectFn = makeProviderReflectFunc(prov, root)
+				tg, terr := newToolGate(app, root, nil, strings.NewReader(""), cmd.ErrOrStderr())
+				if terr != nil {
+					return fmt.Errorf("permissions: %w", terr)
+				}
+				if base != nil {
+					tg.SetCapabilityRules(base.AllowedTools, base.DeniedTools)
+				}
+				reflectFn = makeProviderReflectFunc(prov, root, app.Usage, tg, app.ProjectSubtaskEnv())
 			}
 
 			var evalFn optimize.EvalFunc
@@ -196,8 +200,20 @@ Examples:
 	return cmd
 }
 
-func makeProviderReflectFunc(prov provider.AgentProvider, workdir string) optimize.ReflectFunc {
+func makeProviderReflectFunc(
+	prov provider.AgentProvider,
+	workdir string,
+	usage engine.UsageHook,
+	tg provider.ToolGate,
+	env []string,
+) optimize.ReflectFunc {
 	return func(ctx context.Context, prompt string) (string, error) {
+		if usage != nil {
+			if limitErr := usage.BeforeCall(ctx, prov.Name()); limitErr != nil {
+				return "", limitErr
+			}
+		}
+
 		timeout := 3 * time.Minute
 		rctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
@@ -211,12 +227,28 @@ func makeProviderReflectFunc(prov provider.AgentProvider, workdir string) optimi
 		}()
 
 		res, err := prov.RunHeadless(rctx, prompt, provider.RunOptions{
-			Workdir: workdir,
-			Timeout: timeout,
-			Role:    provider.RoleSynthesis,
+			Workdir:  workdir,
+			Env:      env,
+			Timeout:  timeout,
+			Role:     provider.RoleSynthesis,
+			ToolGate: tg,
 		}, events)
 		close(events)
 		<-done
+
+		if usage != nil && (res.TokensIn > 0 || res.TokensOut > 0 || res.ApproxUSDCents > 0 || res.ExactUSD > 0) {
+			usage.AfterCall(ctx, engine.UsageRecord{
+				Ts:        time.Now(),
+				Provider:  prov.Name(),
+				Role:      provider.RoleSynthesis,
+				SessionID: res.SessionID,
+				TokensIn:  res.TokensIn,
+				TokensOut: res.TokensOut,
+				USDCents:  res.ApproxUSDCents,
+				USD:       res.ExactUSD,
+				Err:       err,
+			})
+		}
 		if err != nil {
 			return "", err
 		}
@@ -226,49 +258,7 @@ func makeProviderReflectFunc(prov provider.AgentProvider, workdir string) optimi
 
 func makeOptimizeProfileEvalRunner(app *App, defaultWorkdir string) func(ctx context.Context, candidate *profile.MissionProfile, c eval.Case, worker string) eval.RunOutcome {
 	return func(ctx context.Context, candidate *profile.MissionProfile, c eval.Case, worker string) eval.RunOutcome {
-		bus := trajectory.NewBus()
-		defer bus.Shutdown()
-		sup := engine.New(engine.Deps{
-			Store:      app.Store,
-			Blobs:      app.Blobs,
-			Recorder:   trajectory.NewRecorder(app.Store),
-			Bus:        bus,
-			Registry:   app.Registry,
-			Usage:      app.Usage,
-			Memory:     memory.NewFromEnv(app.Store.DB),
-			Whiteboard: whiteboard.New(app.Store.DB),
-		})
-		timeout := c.Timeout
-		if timeout == 0 {
-			timeout = 10 * time.Minute
-		}
-		workdir := c.Workdir
-		if workdir == "" {
-			workdir = defaultWorkdir
-		}
-		req := engine.RunRequest{
-			Goal:           c.Goal,
-			WorkerName:     worker,
-			SubtaskTimeout: timeout,
-			RunTimeout:     timeout + 5*time.Minute,
-			Workdir:        workdir,
-		}
-		if candidate != nil {
-			engine.ApplyProfile(&req, candidate)
-		}
-		res, err := sup.Run(ctx, req)
-		out := eval.RunOutcome{
-			SessionID:   res.SessionID,
-			Status:      res.Status,
-			FinalAnswer: res.FinalAnswer,
-			Err:         err,
-		}
-		if res.SessionID != "" {
-			if in, outTok, cents, qerr := sessionUsage(app, res.SessionID); qerr == nil {
-				out.TokensIn, out.TokensOut, out.USDCents = in, outTok, cents
-			}
-		}
-		return out
+		return runEvalCell(ctx, app, candidate, c, worker, defaultWorkdir, nil)
 	}
 }
 

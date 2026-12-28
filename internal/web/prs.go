@@ -1,4 +1,4 @@
-package cli
+package web
 
 import (
 	"context"
@@ -12,10 +12,14 @@ import (
 	"github.com/unleashtheagents/uta/internal/redact"
 )
 
-// ---------------------------------------------------------------------------
-// PRs & Review Threads
+func (s *Server) registerPRRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/prs", s.handlePRsList)
+	mux.HandleFunc("GET /api/prs/{num}", s.handlePRDetail)
+	mux.HandleFunc("POST /api/prs/{num}/reply", s.handlePRReply)
+}
 
-type webPRListItem struct {
+// PRListItem describes a pull request summary returned by GET /api/prs.
+type PRListItem struct {
 	Number            int    `json:"number"`
 	Title             string `json:"title"`
 	State             string `json:"state"`
@@ -26,18 +30,18 @@ type webPRListItem struct {
 	UnresolvedThreads *int   `json:"unresolved_threads,omitempty"`
 }
 
-func newGHClient(app *App, ghRun ghpr.Runner) *ghpr.Client {
+func (s *Server) newGHClient() *ghpr.Client {
 	return &ghpr.Client{
-		Dir: webWorkdir(app),
-		Run: ghRun,
+		Dir: s.workdir(),
+		Run: s.deps.GHRunner,
 	}
 }
 
-func execGH(ctx context.Context, ghRun ghpr.Runner, dir string, args ...string) ([]byte, error) {
-	if ghRun != nil {
-		return ghRun(ctx, dir, args...)
+func (s *Server) execGH(ctx context.Context, args ...string) ([]byte, error) {
+	if s.deps.GHRunner != nil {
+		return s.deps.GHRunner(ctx, s.workdir(), args...)
 	}
-	return ghpr.Exec(ctx, dir, args...)
+	return ghpr.Exec(ctx, s.workdir(), args...)
 }
 
 func summarizeCheckRollup(rollup []struct {
@@ -77,8 +81,8 @@ func summarizeCheckRollup(rollup []struct {
 	return strings.Join(parts, " · ")
 }
 
-func handleWebPRsList(w http.ResponseWriter, r *http.Request, app *App, ghRun ghpr.Runner) {
-	out, err := execGH(r.Context(), ghRun, webWorkdir(app),
+func (s *Server) handlePRsList(w http.ResponseWriter, r *http.Request) {
+	out, err := s.execGH(r.Context(),
 		"pr", "list", "--state", "all", "--limit", "25",
 		"--json", "number,title,state,url,headRefName,baseRefName,statusCheckRollup",
 	)
@@ -87,7 +91,7 @@ func handleWebPRsList(w http.ResponseWriter, r *http.Request, app *App, ghRun gh
 		writeJSONRedacted(w, http.StatusOK, map[string]any{
 			"available": false,
 			"error":     msg,
-			"prs":       []webPRListItem{},
+			"prs":       []PRListItem{},
 		})
 		return
 	}
@@ -108,13 +112,13 @@ func handleWebPRsList(w http.ResponseWriter, r *http.Request, app *App, ghRun gh
 		writeJSONRedacted(w, http.StatusOK, map[string]any{
 			"available": false,
 			"error":     "unexpected gh output: " + jerr.Error(),
-			"prs":       []webPRListItem{},
+			"prs":       []PRListItem{},
 		})
 		return
 	}
-	prs := make([]webPRListItem, 0, len(raw))
+	prs := make([]PRListItem, 0, len(raw))
 	for _, p := range raw {
-		prs = append(prs, webPRListItem{
+		prs = append(prs, PRListItem{
 			Number:        p.Number,
 			Title:         p.Title,
 			State:         p.State,
@@ -138,13 +142,13 @@ func parsePositivePRNum(raw string) (int, bool) {
 	return n, true
 }
 
-func handleWebPRDetail(w http.ResponseWriter, r *http.Request, app *App, ghRun ghpr.Runner) {
+func (s *Server) handlePRDetail(w http.ResponseWriter, r *http.Request) {
 	num, ok := parsePositivePRNum(r.PathValue("num"))
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "invalid pull request number")
 		return
 	}
-	out, err := execGH(r.Context(), ghRun, webWorkdir(app),
+	out, err := s.execGH(r.Context(),
 		"pr", "view", strconv.Itoa(num),
 		"--json", "number,title,url,state,headRefName,baseRefName,headRefOid,isCrossRepository",
 	)
@@ -180,7 +184,7 @@ func handleWebPRDetail(w http.ResponseWriter, r *http.Request, app *App, ghRun g
 		return
 	}
 
-	client := newGHClient(app, ghRun)
+	client := s.newGHClient()
 	checks, _ := client.Checks(r.Context(), view.Number)
 	if checks == nil {
 		checks = []ghpr.Check{}
@@ -212,8 +216,8 @@ func handleWebPRDetail(w http.ResponseWriter, r *http.Request, app *App, ghRun g
 	})
 }
 
-func handleWebPRReply(w http.ResponseWriter, r *http.Request, app *App, ghRun ghpr.Runner) {
-	if !isSameOriginLocalRequest(r) {
+func (s *Server) handlePRReply(w http.ResponseWriter, r *http.Request) {
+	if !IsSameOriginLocalRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
@@ -242,7 +246,7 @@ func handleWebPRReply(w http.ResponseWriter, r *http.Request, app *App, ghRun gh
 	}
 	cleanBody, _ := redact.String(body)
 
-	client := newGHClient(app, ghRun)
+	client := s.newGHClient()
 	commentURL, err := client.ReplyToThread(r.Context(), threadID, cleanBody)
 	if err != nil {
 		msg, _ := redact.String(err.Error())

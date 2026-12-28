@@ -683,6 +683,87 @@ func TestIsolationPolicyDefaults(t *testing.T) {
 	}
 }
 
+func TestIsolation_WorktreeIncludeCopyOnlyVsIncludeMergeBack(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require elevated privileges on windows")
+	}
+	outside := t.TempDir()
+	isoWrite(t, filepath.Join(outside, "secret.txt"), "TOP_SECRET\n")
+
+	repo := isoRepo(t, map[string]string{
+		"README.md":        "hello\n",
+		".gitignore":       ".env\ndist/\nescape.env\n",
+		".worktreeinclude": ".env\n../secret.txt\nescape.env\n.git/config\n",
+	})
+	isoWrite(t, filepath.Join(repo, ".env"), "LOCAL_KEY=orig\n")
+	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(repo, "escape.env")); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := newTestDeps(t)
+	isoRegister(t, deps, func(_ context.Context, _ string, opts provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+		// Copy-only .worktreeinclude file must be visible to the worker.
+		if got := isoRead(t, filepath.Join(opts.Workdir, ".env")); got != "LOCAL_KEY=orig\n" {
+			return provider.RunResult{}, fmt.Errorf(".env = %q, want LOCAL_KEY=orig", got)
+		}
+		// Symlink escapes and traversal patterns must have been rejected.
+		if isoExists(filepath.Join(opts.Workdir, "escape.env")) || isoExists(filepath.Join(opts.Workdir, "secret.txt")) {
+			return provider.RunResult{}, errors.New("unsafe .worktreeinclude entry leaked into workspace")
+		}
+		// Worker modifies .env (copy-only: must NOT merge back) and creates dist/out.txt (Isolation.Include: MUST merge back).
+		isoWrite(t, filepath.Join(opts.Workdir, ".env"), "LOCAL_KEY=worker-override\n")
+		isoWrite(t, filepath.Join(opts.Workdir, "dist", "out.txt"), "artifact\n")
+		return provider.RunResult{FinalText: "ok"}, nil
+	})
+
+	req := isoRequest(t, repo, SubtaskSpec{ID: "s1", Title: "t", Prompt: "p"})
+	req.Isolation.Include = []string{"dist"}
+	res, err := New(deps).Run(context.Background(), req)
+	if err != nil || res.Status != "completed" {
+		t.Fatalf("run: status=%q err=%v subtasks=%+v", res.Status, err, res.Subtasks)
+	}
+
+	// Copy-only .worktreeinclude file in main tree must stay untouched.
+	if got := isoRead(t, filepath.Join(repo, ".env")); got != "LOCAL_KEY=orig\n" {
+		t.Errorf("main .env was overwritten by worker: got %q", got)
+	}
+	// Explicit merge-back Isolation.Include path must be integrated into main tree.
+	if got := isoRead(t, filepath.Join(repo, "dist", "out.txt")); got != "artifact\n" {
+		t.Errorf("Isolation.Include dist/out.txt was not merged back: got %q", got)
+	}
+	// Copy-only .env predates MarkBaseline so it should not be reported as left_behind.
+	if evs := isoEvents(t, deps, res.SessionID, trajectory.WorkspaceIntegrated); len(evs) != 1 || strings.Contains(evs[0], ".env") {
+		t.Errorf("unexpected .env in workspace_integrated payload: %v", evs)
+	}
+}
+
+func TestIsolation_SetupSanitizesGitEnvAndRunsMultiple(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("setup commands run through sh")
+	}
+	repo := isoRepo(t, map[string]string{"README.md": "hello\n", ".gitignore": "setup-check/\n"})
+	t.Setenv("GIT_DIR", "/bogus/git/dir")
+
+	deps := newTestDeps(t)
+	isoRegister(t, deps, func(_ context.Context, _ string, opts provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+		got := isoRead(t, filepath.Join(opts.Workdir, "setup-check", "out.txt"))
+		if got != "step1:UNSET\nstep2:ok\n" {
+			return provider.RunResult{}, fmt.Errorf("setup output = %q", got)
+		}
+		return provider.RunResult{FinalText: "ok"}, nil
+	})
+
+	req := isoRequest(t, repo, SubtaskSpec{ID: "s1", Title: "t", Prompt: "p"})
+	req.Isolation.Setup = []string{
+		`mkdir -p setup-check && printf 'step1:%s\n' "${GIT_DIR:-UNSET}" > setup-check/out.txt`,
+		`printf 'step2:ok\n' >> setup-check/out.txt`,
+	}
+	res, err := New(deps).Run(context.Background(), req)
+	if err != nil || res.Status != "completed" {
+		t.Fatalf("run: status=%q err=%v subtasks=%+v", res.Status, err, res.Subtasks)
+	}
+}
+
 func TestClassifyError_Workspace(t *testing.T) {
 	for err, want := range map[error]string{
 		fmt.Errorf("%w: x", ErrWorkspaceConflict):                   "conflict",

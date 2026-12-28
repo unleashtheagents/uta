@@ -18,12 +18,14 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/unleashtheagents/uta/internal/acp/proto"
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/redact"
+	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/textdiff"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -65,66 +67,66 @@ type acpSession struct {
 	worker            string
 	direct            bool
 	mode              *profile.MissionProfile
-	modeName          string
 	mcpConfigPath     string
 	priorRunSessionID string
 	turns             []turnRecord
-	toolGate          *ToolGate
+	sessionAllow      map[string]bool
 	cancelPrompt      context.CancelFunc
 }
 
-// Server speaks the Agent Client Protocol over JSON-RPC 2.0 stdio.
-// It supports two construction modes:
-//   - NewServerWithDeps: full uta engine/store/ToolGate/HITL/diff/directive mode.
-//   - NewServer: lightweight RunnerFunc callback mode (for embedded callers and tests).
+func (sess *acpSession) hasSessionAllow(tool, pattern string) bool {
+	if sess == nil {
+		return false
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.sessionAllow[tool] || sess.sessionAllow[pattern]
+}
+
+func (sess *acpSession) recordSessionAllow(pattern string) {
+	if sess == nil || pattern == "" {
+		return
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.sessionAllow == nil {
+		sess.sessionAllow = map[string]bool{}
+	}
+	sess.sessionAllow[pattern] = true
+}
+
+// Server speaks the Agent Client Protocol over JSON-RPC 2.0 stdio, backed by
+// uta's engine, store, post-profile ToolGate, Sentinel, HITL, checkpoint diffs,
+// and slash directives.
 type Server struct {
-	name    string
 	version string
 	deps    Deps
-	runner  RunnerFunc
 
 	mu       sync.RWMutex
 	sessions map[string]*acpSession
 	tempMCP  []string
 
 	writeMu sync.Mutex
-	writeFn func(*Message) error
+	writeFn func(*proto.Message) error
 
 	clientReqMu     sync.Mutex
 	nextClientReqID atomic.Int64
-	pendingClient   map[string]chan *Message
-}
-
-// NewServer constructs an ACP stdio server backed by a RunnerFunc callback.
-func NewServer(name, ver string, runner RunnerFunc) *Server {
-	if strings.TrimSpace(name) == "" {
-		name = "uta"
-	}
-	if strings.TrimSpace(ver) == "" {
-		ver = version.Version
-	}
-	return &Server{
-		name:          name,
-		version:       ver,
-		runner:        runner,
-		sessions:      map[string]*acpSession{},
-		pendingClient: map[string]chan *Message{},
-	}
+	pendingClient   map[string]chan *proto.Message
 }
 
 // NewServerWithDeps constructs a full engine-backed ACP server wired with
 // checkpoint diffs, bidirectional session/request_permission, slash directives,
-// SQLite session/load replay, and per-session SurfaceACP ledger sealing.
+// SQLite session/load replay, Sentinel monitoring, and per-session SurfaceACP
+// ledger sealing.
 func NewServerWithDeps(ver string, deps Deps) *Server {
 	if ver == "" {
 		ver = version.Version
 	}
 	return &Server{
-		name:          "uta",
 		version:       ver,
 		deps:          deps,
 		sessions:      map[string]*acpSession{},
-		pendingClient: map[string]chan *Message{},
+		pendingClient: map[string]chan *proto.Message{},
 	}
 }
 
@@ -137,7 +139,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	enc.SetIndent("", "")
 
 	var writeErr error
-	writeMsg := func(msg *Message) error {
+	writeMsg := func(msg *proto.Message) error {
 		if msg == nil {
 			return nil
 		}
@@ -186,9 +188,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		if len(strings.TrimSpace(string(raw))) == 0 {
 			continue
 		}
-		var msg Message
+		var msg proto.Message
 		if err := json.Unmarshal(raw, &msg); err != nil {
-			_ = writeMsg(acpError(json.RawMessage("null"), CodeParseError, "parse error: "+err.Error()))
+			_ = writeMsg(proto.ErrorResponse(json.RawMessage("null"), proto.CodeParseError, "parse error: "+err.Error()))
 			continue
 		}
 		// Client response to server-initiated session/request_permission.
@@ -200,12 +202,8 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		// responses can be processed while the turn is in flight.
 		if msg.Method == "session/prompt" && len(msg.ID) > 0 && string(msg.ID) != "null" {
 			wg.Add(1)
-			go func(m Message) {
+			go func(m proto.Message) {
 				defer wg.Done()
-				if s.runner != nil {
-					_ = writeMsg(s.handleRunnerPrompt(ctx, m.ID, m.Params))
-					return
-				}
 				_ = writeMsg(s.handlePrompt(ctx, m.ID, m.Params))
 			}(msg)
 			continue
@@ -221,13 +219,13 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	return peekWriteErr()
 }
 
-func (s *Server) setWriter(fn func(*Message) error) {
+func (s *Server) setWriter(fn func(*proto.Message) error) {
 	s.clientReqMu.Lock()
 	defer s.clientReqMu.Unlock()
 	s.writeFn = fn
 }
 
-func (s *Server) sendMessage(msg *Message) error {
+func (s *Server) sendMessage(msg *proto.Message) error {
 	s.clientReqMu.Lock()
 	fn := s.writeFn
 	s.clientReqMu.Unlock()
@@ -237,15 +235,15 @@ func (s *Server) sendMessage(msg *Message) error {
 	return fn(msg)
 }
 
-func (s *Server) notifyUpdate(sessionID string, update SessionUpdate) {
-	params, err := json.Marshal(SessionUpdateParams{
+func (s *Server) notifyUpdate(sessionID string, update proto.SessionUpdate) {
+	params, err := json.Marshal(proto.SessionUpdateParams{
 		SessionID: sessionID,
 		Update:    update,
 	})
 	if err != nil {
 		return
 	}
-	_ = s.sendMessage(&Message{
+	_ = s.sendMessage(&proto.Message{
 		JSONRPC: "2.0",
 		Method:  "session/update",
 		Params:  params,
@@ -254,17 +252,17 @@ func (s *Server) notifyUpdate(sessionID string, update SessionUpdate) {
 
 // RequestPermission sends a bidirectional session/request_permission call to
 // the IDE client and blocks until the client replies or ctx is cancelled.
-func (s *Server) RequestPermission(ctx context.Context, params PermissionParams) (PermissionResult, error) {
+func (s *Server) RequestPermission(ctx context.Context, params proto.PermissionParams) (proto.PermissionResult, error) {
 	idNum := s.nextClientReqID.Add(1)
 	key := strconv.FormatInt(idNum, 10)
 	idRaw := json.RawMessage(key)
 
 	paramsRaw, err := json.Marshal(params)
 	if err != nil {
-		return PermissionResult{}, fmt.Errorf("marshal permission params: %w", err)
+		return proto.PermissionResult{}, fmt.Errorf("marshal permission params: %w", err)
 	}
 
-	ch := make(chan *Message, 1)
+	ch := make(chan *proto.Message, 1)
 	s.clientReqMu.Lock()
 	s.pendingClient[key] = ch
 	s.clientReqMu.Unlock()
@@ -274,35 +272,35 @@ func (s *Server) RequestPermission(ctx context.Context, params PermissionParams)
 		s.clientReqMu.Unlock()
 	}()
 
-	if err := s.sendMessage(&Message{
+	if err := s.sendMessage(&proto.Message{
 		JSONRPC: "2.0",
 		ID:      idRaw,
 		Method:  "session/request_permission",
 		Params:  paramsRaw,
 	}); err != nil {
-		return PermissionResult{}, err
+		return proto.PermissionResult{}, err
 	}
 
 	select {
 	case <-ctx.Done():
-		return PermissionResult{Outcome: PermissionOutcome{Outcome: "cancelled"}}, ctx.Err()
+		return proto.PermissionResult{Outcome: proto.PermissionOutcome{Outcome: "cancelled"}}, ctx.Err()
 	case resp, ok := <-ch:
 		if !ok || resp == nil {
-			return PermissionResult{}, errors.New("acp server: client closed before permission reply")
+			return proto.PermissionResult{}, errors.New("acp server: client closed before permission reply")
 		}
 		if resp.Error != nil {
-			return PermissionResult{}, fmt.Errorf("acp permission error (%d): %s", resp.Error.Code, resp.Error.Message)
+			return proto.PermissionResult{}, fmt.Errorf("acp permission error (%d): %s", resp.Error.Code, resp.Error.Message)
 		}
-		var out PermissionResult
+		var out proto.PermissionResult
 		if err := json.Unmarshal(resp.Result, &out); err != nil {
-			return PermissionResult{}, fmt.Errorf("decode permission result: %w", err)
+			return proto.PermissionResult{}, fmt.Errorf("decode permission result: %w", err)
 		}
 		return out, nil
 	}
 }
 
-func (s *Server) deliverClientResponse(msg *Message) {
-	key := acpIDKey(msg.ID)
+func (s *Server) deliverClientResponse(msg *proto.Message) {
+	key := proto.IDKey(msg.ID)
 	if key == "" {
 		return
 	}
@@ -323,18 +321,18 @@ func (s *Server) deliverClientResponse(msg *Message) {
 func (s *Server) failPendingClient(err error) {
 	s.clientReqMu.Lock()
 	pending := s.pendingClient
-	s.pendingClient = map[string]chan *Message{}
+	s.pendingClient = map[string]chan *proto.Message{}
 	s.clientReqMu.Unlock()
 	for _, ch := range pending {
 		select {
-		case ch <- &Message{Error: &RPCError{Code: CodeInternalError, Message: err.Error()}}:
+		case ch <- &proto.Message{Error: &proto.RPCError{Code: proto.CodeInternalError, Message: err.Error()}}:
 		default:
 		}
 		close(ch)
 	}
 }
 
-func (s *Server) handle(ctx context.Context, msg Message) *Message {
+func (s *Server) handle(ctx context.Context, msg proto.Message) *proto.Message {
 	isNotification := len(msg.ID) == 0 || string(msg.ID) == "null"
 	switch msg.Method {
 	case "initialize":
@@ -342,9 +340,9 @@ func (s *Server) handle(ctx context.Context, msg Message) *Message {
 	case "initialized", "notifications/initialized":
 		return nil
 	case "ping":
-		return &Message{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage(`{}`)}
+		return &proto.Message{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage(`{}`)}
 	case "shutdown":
-		return &Message{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage(`{}`)}
+		return &proto.Message{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage(`{}`)}
 	case "session/new":
 		return s.handleSessionNew(ctx, msg.ID, msg.Params)
 	case "session/load":
@@ -356,86 +354,64 @@ func (s *Server) handle(ctx context.Context, msg Message) *Message {
 		if isNotification {
 			return nil
 		}
-		return &Message{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage(`{}`)}
+		return &proto.Message{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage(`{}`)}
 	default:
 		if isNotification {
 			return nil
 		}
-		return acpError(msg.ID, CodeMethodNotFound, "method not found: "+msg.Method)
+		return proto.ErrorResponse(msg.ID, proto.CodeMethodNotFound, "method not found: "+msg.Method)
 	}
 }
 
 func negotiateACPVersion(raw json.RawMessage) int {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
-		return DefaultProtocolVersion
+		return proto.DefaultProtocolVersion
 	}
 	var n int
 	if err := json.Unmarshal(raw, &n); err == nil && n > 0 {
-		if n > DefaultProtocolVersion {
-			return DefaultProtocolVersion
+		if n > proto.DefaultProtocolVersion {
+			return proto.DefaultProtocolVersion
 		}
 		return n
 	}
 	var str string
 	if err := json.Unmarshal(raw, &str); err == nil {
 		if parsed, perr := strconv.Atoi(strings.TrimSpace(str)); perr == nil && parsed > 0 {
-			if parsed > DefaultProtocolVersion {
-				return DefaultProtocolVersion
+			if parsed > proto.DefaultProtocolVersion {
+				return proto.DefaultProtocolVersion
 			}
 			return parsed
 		}
 	}
-	return DefaultProtocolVersion
+	return proto.DefaultProtocolVersion
 }
 
-func (s *Server) handleInitialize(id, paramsRaw json.RawMessage) *Message {
-	var p InitializeParams
+func (s *Server) handleInitialize(id, paramsRaw json.RawMessage) *proto.Message {
+	var p proto.InitializeParams
 	if len(paramsRaw) > 0 {
 		_ = json.Unmarshal(paramsRaw, &p)
 	}
-	if s.runner != nil {
-		return okResp(id, map[string]any{
-			"protocolVersion": negotiateACPVersion(p.ProtocolVersion),
-			"agentCapabilities": map[string]any{
-				"loadSession": true,
-				"promptCapabilities": map[string]any{
-					"embeddedContext": true,
-					"image":           false,
-				},
-			},
-			"agentInfo": map[string]any{
-				"name":    s.name,
-				"title":   "uta — AI Director & Multi-Agent Coordinator",
-				"version": s.version,
-			},
-		})
-	}
-	res := InitializeResult{
+	return proto.OKResponse(id, proto.InitializeResult{
 		ProtocolVersion: negotiateACPVersion(p.ProtocolVersion),
-		AgentCapabilities: AgentCapabilities{
+		AgentCapabilities: proto.AgentCapabilities{
 			LoadSession: true,
-			PromptCapabilities: PromptCapabilities{
+			PromptCapabilities: proto.PromptCapabilities{
 				Image:           true,
 				EmbeddedContext: true,
 				Audio:           false,
 			},
-			MCPCapabilities: MCPCapabilities{
+			MCPCapabilities: proto.MCPCapabilities{
 				HTTP: true,
 				SSE:  true,
 			},
 		},
-		AgentInfo: ImplementationInfo{
+		AgentInfo: proto.ImplementationInfo{
 			Name:    "uta",
 			Title:   "Unleash The Agents (uta)",
 			Version: s.version,
 		},
-	}
-	b, err := json.Marshal(res)
-	if err != nil {
-		return acpError(id, CodeInternalError, err.Error())
-	}
-	return &Message{JSONRPC: "2.0", ID: id, Result: b}
+	})
 }
 
 func (s *Server) resolveDefaultWorker(ctx context.Context) string {
@@ -488,6 +464,15 @@ func (s *Server) resolveWorkdir(cwd string) string {
 		return wd
 	}
 	return ""
+}
+
+func (s *Server) resolveProfileMode(modeID string) (*profile.MissionProfile, error) {
+	trimmed := strings.TrimSpace(modeID)
+	if trimmed == "" || trimmed == "none" {
+		return nil, nil
+	}
+	profiles, _ := profile.LoadAll(s.deps.GlobalHome, s.deps.ProjectRoot)
+	return profile.Find(profiles, trimmed)
 }
 
 func (s *Server) materializeMCPConfig(raw json.RawMessage) string {
@@ -593,45 +578,30 @@ func (s *Server) cleanupTempFiles() {
 	}
 }
 
-func (s *Server) handleSessionNew(ctx context.Context, id, paramsRaw json.RawMessage) *Message {
-	var p NewSessionParams
+func (s *Server) handleSessionNew(ctx context.Context, id, paramsRaw json.RawMessage) *proto.Message {
+	var p proto.NewSessionParams
 	if len(paramsRaw) > 0 {
 		if err := json.Unmarshal(paramsRaw, &p); err != nil {
-			return acpError(id, CodeInvalidParams, "session/new: "+err.Error())
+			return proto.ErrorResponse(id, proto.CodeInvalidParams, "session/new: "+err.Error())
 		}
 	}
-	if s.runner != nil {
-		sid := "acp-" + uuid.NewString()
-		s.mu.Lock()
-		s.sessions[sid] = &acpSession{id: sid, workdir: p.Cwd, modeName: p.Mode}
-		s.mu.Unlock()
-		return okResp(id, map[string]any{
-			"sessionId": sid,
-			"modes": map[string]any{
-				"currentModeId": firstNonEmpty(p.Mode, "default"),
-				"availableModes": []map[string]any{
-					{"id": "default", "name": "Director (Default)", "description": "DAG decomposition across available agents"},
-					{"id": "dev", "name": "Developer", "description": "Full edit/test/worktree engineering mode"},
-					{"id": "audit", "name": "Security Audit", "description": "Read-only hash-chained audit mode"},
-					{"id": "research", "name": "Deep Research", "description": "Parallel multi-agent synthesis"},
-					{"id": "ops", "name": "Operations", "description": "Guarded operational diagnosis and remediation"},
-				},
-			},
-		})
+
+	mode := s.deps.Mode
+	if strings.TrimSpace(p.Mode) != "" {
+		resolvedMode, err := s.resolveProfileMode(p.Mode)
+		if err != nil {
+			return proto.ErrorResponse(id, proto.CodeInvalidParams, "session/new: "+err.Error())
+		}
+		mode = resolvedMode
 	}
 
 	workdir := s.resolveWorkdir(p.Cwd)
 	worker := s.resolveDefaultWorker(ctx)
 	sessionID := uuid.NewString()
 
-	tg, err := newSessionToolGate(s, sessionID, workdir, s.deps.PreApprove)
-	if err != nil {
-		return acpError(id, CodeInternalError, "permissions: "+err.Error())
-	}
-
 	modeName := ""
-	if s.deps.Mode != nil {
-		modeName = s.deps.Mode.Name
+	if mode != nil {
+		modeName = mode.Name
 	}
 	if s.deps.Store != nil {
 		meta, _ := json.Marshal(map[string]string{"surface": principal.SurfaceACP, "workdir": workdir})
@@ -645,7 +615,7 @@ func (s *Server) handleSessionNew(ctx context.Context, id, paramsRaw json.RawMes
 			ModeName:  modeName,
 			Surface:   principal.SurfaceACP,
 		}); err != nil {
-			return acpError(id, CodeInternalError, "create session: "+err.Error())
+			return proto.ErrorResponse(id, proto.CodeInternalError, "create session: "+err.Error())
 		}
 	}
 
@@ -654,52 +624,36 @@ func (s *Server) handleSessionNew(ctx context.Context, id, paramsRaw json.RawMes
 		workdir:       workdir,
 		worker:        worker,
 		direct:        s.deps.Direct,
-		mode:          s.deps.Mode,
+		mode:          mode,
 		mcpConfigPath: s.materializeMCPConfig(p.MCPServers),
-		toolGate:      tg,
+		sessionAllow:  map[string]bool{},
 	}
 	s.mu.Lock()
 	s.sessions[sessionID] = sess
 	s.mu.Unlock()
 
-	b, err := json.Marshal(NewSessionResult{SessionID: sessionID})
-	if err != nil {
-		return acpError(id, CodeInternalError, err.Error())
-	}
-	return &Message{JSONRPC: "2.0", ID: id, Result: b}
+	return proto.OKResponse(id, proto.NewSessionResult{SessionID: sessionID})
 }
 
-func (s *Server) handleSessionLoad(ctx context.Context, id, paramsRaw json.RawMessage) *Message {
-	var p LoadSessionParams
+func (s *Server) handleSessionLoad(ctx context.Context, id, paramsRaw json.RawMessage) *proto.Message {
+	var p proto.LoadSessionParams
 	if err := json.Unmarshal(paramsRaw, &p); err != nil {
-		return acpError(id, CodeInvalidParams, "session/load: "+err.Error())
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "session/load: "+err.Error())
 	}
 	if strings.TrimSpace(p.SessionID) == "" {
-		return acpError(id, CodeInvalidParams, "session/load: sessionId is required")
-	}
-	if s.runner != nil {
-		s.mu.Lock()
-		if _, exists := s.sessions[p.SessionID]; !exists {
-			s.sessions[p.SessionID] = &acpSession{
-				id:                p.SessionID,
-				workdir:           p.Cwd,
-				priorRunSessionID: strings.TrimPrefix(p.SessionID, "acp-"),
-			}
-		}
-		s.mu.Unlock()
-		return okResp(id, map[string]any{"sessionId": p.SessionID})
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "session/load: sessionId is required")
 	}
 	if s.deps.Store == nil {
-		return acpError(id, CodeInternalError, "session/load: store is not configured")
+		return proto.ErrorResponse(id, proto.CodeInternalError, "session/load: store is not configured")
 	}
 
 	resolvedID, err := s.deps.Store.ResolveSessionID(p.SessionID)
 	if err != nil {
-		return acpError(id, CodeInvalidParams, "session/load: "+err.Error())
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "session/load: "+err.Error())
 	}
 	stored, err := s.deps.Store.GetSession(resolvedID)
 	if err != nil {
-		return acpError(id, CodeInvalidParams, "session/load: "+err.Error())
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "session/load: "+err.Error())
 	}
 
 	workdir := s.resolveWorkdir(p.Cwd)
@@ -710,17 +664,11 @@ func (s *Server) handleSessionLoad(ctx context.Context, id, paramsRaw json.RawMe
 
 	var mode *profile.MissionProfile
 	if stored.ModeName != "" {
-		profiles, _ := profile.LoadAll(s.deps.GlobalHome, s.deps.ProjectRoot)
-		if found, ferr := profile.Find(profiles, stored.ModeName); ferr == nil {
+		if found, ferr := s.resolveProfileMode(stored.ModeName); ferr == nil {
 			mode = found
 		}
 	} else {
 		mode = s.deps.Mode
-	}
-
-	tg, err := newSessionToolGate(s, resolvedID, workdir, s.deps.PreApprove)
-	if err != nil {
-		return acpError(id, CodeInternalError, "permissions: "+err.Error())
 	}
 
 	priorRun := ""
@@ -739,7 +687,7 @@ func (s *Server) handleSessionLoad(ctx context.Context, id, paramsRaw json.RawMe
 			mode:              mode,
 			mcpConfigPath:     s.materializeMCPConfig(p.MCPServers),
 			priorRunSessionID: priorRun,
-			toolGate:          tg,
+			sessionAllow:      map[string]bool{},
 		}
 		s.sessions[resolvedID] = existing
 	} else {
@@ -765,63 +713,42 @@ func (s *Server) handleSessionLoad(ctx context.Context, id, paramsRaw json.RawMe
 				}
 				if json.Unmarshal(ev.Payload, &pl) == nil && strings.TrimSpace(pl.Text) != "" {
 					clean, _ := redact.String(pl.Text)
-					s.notifyUpdate(resolvedID, SessionUpdate{
-						SessionUpdate: UpdateAgentMessageChunk,
-						Content:       ContentBlock{Type: "text", Text: clean},
+					s.notifyUpdate(resolvedID, proto.SessionUpdate{
+						SessionUpdate: proto.UpdateAgentMessageChunk,
+						Content:       proto.ContentBlock{Type: "text", Text: clean},
 					})
 				}
 			}
 		}
 	}
 
-	b, err := json.Marshal(LoadSessionResult{SessionID: resolvedID})
-	if err != nil {
-		return acpError(id, CodeInternalError, err.Error())
-	}
-	return &Message{JSONRPC: "2.0", ID: id, Result: b}
+	return proto.OKResponse(id, proto.LoadSessionResult{SessionID: resolvedID})
 }
 
-func (s *Server) handleSessionSetMode(id, paramsRaw json.RawMessage) *Message {
+func (s *Server) handleSessionSetMode(id, paramsRaw json.RawMessage) *proto.Message {
 	var p struct {
 		SessionID string `json:"sessionId"`
 		ModeID    string `json:"modeId"`
 	}
 	if err := json.Unmarshal(paramsRaw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
-		return acpError(id, CodeInvalidParams, "sessionId and modeId are required")
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "sessionId and modeId are required")
 	}
 	sess := s.lookupSession(p.SessionID)
 	if sess == nil {
-		if s.runner != nil {
-			return okResp(id, map[string]any{})
-		}
-		return acpError(id, CodeInvalidParams, "unknown session: "+p.SessionID)
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "unknown session: "+p.SessionID)
 	}
-	if s.runner != nil {
-		sess.mu.Lock()
-		sess.modeName = p.ModeID
-		sess.mu.Unlock()
-		return okResp(id, map[string]any{})
-	}
-	modeID := strings.TrimSpace(p.ModeID)
-	if modeID == "" || modeID == "none" {
-		sess.mu.Lock()
-		sess.mode = nil
-		sess.mu.Unlock()
-		return okResp(id, map[string]any{})
-	}
-	profiles, _ := profile.LoadAll(s.deps.GlobalHome, s.deps.ProjectRoot)
-	found, err := profile.Find(profiles, modeID)
+	found, err := s.resolveProfileMode(p.ModeID)
 	if err != nil {
-		return acpError(id, CodeInvalidParams, err.Error())
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, err.Error())
 	}
 	sess.mu.Lock()
 	sess.mode = found
 	sess.mu.Unlock()
-	return okResp(id, map[string]any{})
+	return proto.OKResponse(id, map[string]any{})
 }
 
 func (s *Server) handleSessionCancel(paramsRaw json.RawMessage) {
-	var p CancelParams
+	var p proto.CancelParams
 	if err := json.Unmarshal(paramsRaw, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
 		return
 	}
@@ -871,242 +798,6 @@ func (s *Server) lookupSession(id string) *acpSession {
 	return sess
 }
 
-func extractPromptGoal(blocks []ContentBlock) string {
-	var parts []string
-	for _, b := range blocks {
-		switch b.Type {
-		case "text":
-			if strings.TrimSpace(b.Text) != "" {
-				parts = append(parts, b.Text)
-			}
-		case "resource":
-			if b.Resource != nil && strings.TrimSpace(b.Resource.Text) != "" {
-				header := b.Resource.URI
-				if header == "" {
-					header = "embedded-resource"
-				}
-				parts = append(parts, fmt.Sprintf("--- %s ---\n%s", header, b.Resource.Text))
-			}
-		}
-	}
-	return strings.Join(parts, "\n\n")
-}
-
-func (s *Server) handleRunnerPrompt(parent context.Context, id, paramsRaw json.RawMessage) *Message {
-	var p struct {
-		SessionID string         `json:"sessionId"`
-		Prompt    []ContentBlock `json:"prompt"`
-	}
-	if err := json.Unmarshal(paramsRaw, &p); err != nil {
-		return errResp(id, CodeInvalidParams, "invalid session/prompt params: "+err.Error())
-	}
-	if strings.TrimSpace(p.SessionID) == "" {
-		return errResp(id, CodeInvalidParams, "sessionId is required")
-	}
-	goal := extractPromptGoal(p.Prompt)
-	if strings.TrimSpace(goal) == "" {
-		return errResp(id, CodeInvalidParams, "prompt contains no text")
-	}
-	if s.runner == nil {
-		return errResp(id, CodeInternalError, "ACP runner is not configured")
-	}
-
-	s.mu.Lock()
-	sess, ok := s.sessions[p.SessionID]
-	if !ok {
-		sess = &acpSession{id: p.SessionID}
-		s.sessions[p.SessionID] = sess
-	}
-	s.mu.Unlock()
-
-	promptCtx, cancel := context.WithCancel(parent)
-	sess.mu.Lock()
-	priorEngineSession := sess.priorRunSessionID
-	cwd := sess.workdir
-	mode := sess.modeName
-	if sess.cancelPrompt != nil {
-		sess.cancelPrompt()
-	}
-	sess.cancelPrompt = cancel
-	sess.mu.Unlock()
-
-	defer func() {
-		cancel()
-		sess.mu.Lock()
-		sess.cancelPrompt = nil
-		sess.mu.Unlock()
-	}()
-
-	bus := trajectory.NewBus()
-	streamedChunks := false
-	bridgeDone := make(chan struct{})
-	events := bus.Subscribe(256)
-	go func() {
-		defer close(bridgeDone)
-		type planEntry struct {
-			id      string
-			content string
-			status  string
-		}
-		var entries []planEntry
-		subtaskToSpec := map[string]string{}
-
-		emitUpdate := func(update map[string]any) {
-			b, err := json.Marshal(map[string]any{
-				"sessionId": p.SessionID,
-				"update":    update,
-			})
-			if err != nil {
-				return
-			}
-			_ = s.sendMessage(&Message{
-				JSONRPC: "2.0",
-				Method:  "session/update",
-				Params:  b,
-			})
-		}
-		emitPlan := func() {
-			if len(entries) == 0 {
-				return
-			}
-			wire := make([]map[string]any, 0, len(entries))
-			for _, e := range entries {
-				wire = append(wire, map[string]any{
-					"content":  e.content,
-					"status":   e.status,
-					"priority": "medium",
-				})
-			}
-			emitUpdate(map[string]any{
-				"sessionUpdate": "plan",
-				"entries":       wire,
-			})
-		}
-
-		for ev := range events {
-			switch ev.Kind {
-			case trajectory.PlanProposed:
-				var pl struct {
-					Subtasks []struct {
-						ID     string `json:"id"`
-						Title  string `json:"title"`
-						Worker string `json:"worker"`
-					} `json:"subtasks"`
-				}
-				if json.Unmarshal(ev.Payload, &pl) == nil && len(pl.Subtasks) > 0 {
-					entries = entries[:0]
-					for i, st := range pl.Subtasks {
-						sid := firstNonEmpty(st.ID, fmt.Sprintf("s%d", i+1))
-						label := firstNonEmpty(st.Title, sid)
-						if st.Worker != "" {
-							label = fmt.Sprintf("[%s @%s] %s", sid, st.Worker, label)
-						} else {
-							label = fmt.Sprintf("[%s] %s", sid, label)
-						}
-						entries = append(entries, planEntry{id: sid, content: label, status: "pending"})
-					}
-					emitPlan()
-				}
-			case trajectory.SubtaskStarted:
-				var st struct {
-					SpecID string `json:"spec_id"`
-				}
-				if json.Unmarshal(ev.Payload, &st) == nil && st.SpecID != "" {
-					subtaskToSpec[ev.SubtaskID] = st.SpecID
-					for i := range entries {
-						if entries[i].id == st.SpecID {
-							entries[i].status = "in_progress"
-						}
-					}
-					emitPlan()
-				}
-			case trajectory.SubtaskCompleted:
-				specID := subtaskToSpec[ev.SubtaskID]
-				for i := range entries {
-					if entries[i].id == specID {
-						entries[i].status = "completed"
-					}
-				}
-				emitPlan()
-			case trajectory.SubtaskToolCall:
-				var tc struct {
-					Tool      string `json:"tool_name"`
-					Arguments string `json:"arguments"`
-				}
-				if json.Unmarshal(ev.Payload, &tc) == nil && tc.Tool != "" {
-					callID := ev.SubtaskID + ":" + fmt.Sprint(ev.Seq)
-					emitUpdate(map[string]any{
-						"sessionUpdate": "tool_call",
-						"toolCallId":    callID,
-						"title":         tc.Tool,
-						"status":        "in_progress",
-						"rawInput":      tc.Arguments,
-					})
-				}
-			case trajectory.SubtaskAssistantText:
-				var txt struct {
-					Text string `json:"text"`
-				}
-				if json.Unmarshal(ev.Payload, &txt) == nil && txt.Text != "" {
-					if len(entries) <= 1 {
-						streamedChunks = true
-						emitUpdate(map[string]any{
-							"sessionUpdate": "agent_message_chunk",
-							"content": map[string]any{
-								"type": "text",
-								"text": txt.Text,
-							},
-						})
-					}
-				}
-			}
-		}
-	}()
-
-	res, runErr := s.runner(promptCtx, PromptRunRequest{
-		ACPSessionID:   p.SessionID,
-		PriorSessionID: priorEngineSession,
-		Cwd:            cwd,
-		Goal:           goal,
-		Mode:           mode,
-	}, bus)
-	bus.Shutdown()
-	<-bridgeDone
-
-	if res.EngineSessionID != "" {
-		sess.mu.Lock()
-		sess.priorRunSessionID = res.EngineSessionID
-		sess.mu.Unlock()
-	}
-
-	if runErr != nil {
-		if errors.Is(runErr, context.Canceled) && parent.Err() == nil {
-			return okResp(id, map[string]any{"stopReason": StopReasonCancelled})
-		}
-		return errResp(id, CodeInternalError, runErr.Error())
-	}
-
-	if !streamedChunks && !res.StreamedText && strings.TrimSpace(res.FinalAnswer) != "" {
-		b, err := json.Marshal(map[string]any{
-			"sessionId": p.SessionID,
-			"update": map[string]any{
-				"sessionUpdate": UpdateAgentMessageChunk,
-				"content": map[string]any{
-					"type": "text",
-					"text": res.FinalAnswer,
-				},
-			},
-		})
-		if err == nil {
-			_ = s.sendMessage(&Message{JSONRPC: "2.0", Method: "session/update", Params: b})
-		}
-	}
-
-	return okResp(id, map[string]any{
-		"stopReason": StopReasonEndTurn,
-	})
-}
-
 func extractPromptText(raw json.RawMessage) (string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -1116,7 +807,7 @@ func extractPromptText(raw json.RawMessage) (string, error) {
 	if json.Unmarshal(trimmed, &plain) == nil {
 		return strings.TrimSpace(plain), nil
 	}
-	var blocks []ContentBlock
+	var blocks []proto.ContentBlock
 	if err := json.Unmarshal(trimmed, &blocks); err != nil {
 		return "", fmt.Errorf("invalid prompt blocks: %w", err)
 	}
@@ -1147,38 +838,38 @@ func extractPromptText(raw json.RawMessage) (string, error) {
 	return strings.TrimSpace(strings.Join(parts, "\n\n")), nil
 }
 
-func (s *Server) handlePrompt(ctx context.Context, id, paramsRaw json.RawMessage) *Message {
-	var p PromptParams
+func (s *Server) handlePrompt(ctx context.Context, id, paramsRaw json.RawMessage) *proto.Message {
+	var p proto.PromptParams
 	if err := json.Unmarshal(paramsRaw, &p); err != nil {
-		return acpError(id, CodeInvalidParams, "session/prompt: "+err.Error())
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "session/prompt: "+err.Error())
 	}
 	if strings.TrimSpace(p.SessionID) == "" {
-		return acpError(id, CodeInvalidParams, "session/prompt: sessionId is required")
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "session/prompt: sessionId is required")
 	}
 	sess := s.lookupSession(p.SessionID)
 	if sess == nil {
-		return acpError(id, CodeInvalidParams, "unknown session: "+p.SessionID)
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "unknown session: "+p.SessionID)
 	}
 
 	promptText, err := extractPromptText(p.Prompt)
 	if err != nil {
-		return acpError(id, CodeInvalidParams, "session/prompt: "+err.Error())
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "session/prompt: "+err.Error())
 	}
 	if promptText == "" {
-		return acpError(id, CodeInvalidParams, "session/prompt: prompt text is empty")
+		return proto.ErrorResponse(id, proto.CodeInvalidParams, "session/prompt: prompt text is empty")
 	}
 
 	// Handle slash directives (/worker, /mode, /direct).
 	if strings.HasPrefix(promptText, "/") {
 		if handled, reply, derr := s.handleDirective(ctx, sess, promptText); handled {
 			if derr != nil {
-				return acpError(id, CodeInvalidParams, derr.Error())
+				return proto.ErrorResponse(id, proto.CodeInvalidParams, derr.Error())
 			}
-			s.notifyUpdate(sess.id, SessionUpdate{
-				SessionUpdate: UpdateAgentMessageChunk,
-				Content:       ContentBlock{Type: "text", Text: reply},
+			s.notifyUpdate(sess.id, proto.SessionUpdate{
+				SessionUpdate: proto.UpdateAgentMessageChunk,
+				Content:       proto.ContentBlock{Type: "text", Text: reply},
 			})
-			return marshalPromptResult(id, StopReasonEndTurn)
+			return marshalPromptResult(id, proto.StopReasonEndTurn)
 		}
 	}
 
@@ -1190,7 +881,6 @@ func (s *Server) handlePrompt(ctx context.Context, id, paramsRaw json.RawMessage
 	mcpConfigPath := sess.mcpConfigPath
 	priorRunID := sess.priorRunSessionID
 	priorTurns := append([]turnRecord(nil), sess.turns...)
-	toolGate := sess.toolGate
 	sess.mu.Unlock()
 
 	goal := promptText
@@ -1202,12 +892,12 @@ func (s *Server) handlePrompt(ctx context.Context, id, paramsRaw json.RawMessage
 			if _, exists := s.deps.Registry.Get(candidate); exists {
 				avail := s.availableProviderNames(ctx)
 				if !sliceContains(avail, candidate) {
-					return acpError(id, CodeInvalidParams, fmt.Sprintf("provider %q is not available", candidate))
+					return proto.ErrorResponse(id, proto.CodeInvalidParams, fmt.Sprintf("provider %q is not available", candidate))
 				}
 				worker = candidate
 				goal = strings.TrimSpace(remainder)
 				if goal == "" {
-					return acpError(id, CodeInvalidParams, "usage: @<agent> <goal>")
+					return proto.ErrorResponse(id, proto.CodeInvalidParams, "usage: @<agent> <goal>")
 				}
 			}
 		}
@@ -1217,7 +907,102 @@ func (s *Server) handlePrompt(ctx context.Context, id, paramsRaw json.RawMessage
 		worker = s.resolveDefaultWorker(ctx)
 	}
 	if worker == "" {
-		return acpError(id, CodeInternalError, "no agent provider available on PATH")
+		return proto.ErrorResponse(id, proto.CodeInternalError, "no agent provider available on PATH")
+	}
+
+	canResumeProvider := false
+	if priorRunID != "" && s.deps.Store != nil && s.deps.Registry != nil {
+		if prov, ok := s.deps.Registry.Get(worker); ok {
+			if _, okRes := prov.(provider.Resumable); okRes {
+				if lastSub, lerr := s.deps.Store.LastSubtask(priorRunID); lerr == nil && lastSub.ProviderSessionID != "" {
+					canResumeProvider = true
+				}
+			}
+		}
+	}
+
+	approver := newSessionHITLApprover(s, sess.id)
+	subTimeout := s.deps.SubtaskTimeout
+	if subTimeout <= 0 {
+		subTimeout = 10 * time.Minute
+	}
+	runTimeout := s.deps.RunTimeout
+	if runTimeout <= 0 {
+		runTimeout = 30 * time.Minute
+	}
+
+	// Build request, apply MissionProfile FIRST, then build ToolGate AFTER
+	// ApplyProfile so profile AllowedTools/DeniedTools and filtered
+	// PreApproveTools are enforced synchronously before any tool executes.
+	var (
+		resumeReq engine.ResumeRequest
+		runReq    engine.RunRequest
+	)
+	if canResumeProvider {
+		resumeReq = engine.ResumeRequest{
+			PriorSessionID:  priorRunID,
+			Goal:            goal,
+			WorkerName:      worker,
+			SubtaskTimeout:  subTimeout,
+			RunTimeout:      runTimeout,
+			PreApproveTools: append([]string(nil), s.deps.PreApprove...),
+			Workdir:         workdir,
+			Env:             append([]string(nil), s.deps.SubtaskEnv...),
+			HITL:            approver,
+			MCPConfigPath:   mcpConfigPath,
+			Surface:         principal.SurfaceACP,
+		}
+		engine.ApplyProfileToResume(&resumeReq, mode)
+		tg, tgErr := newSessionToolGate(s, sess, sess.id, workdir, resumeReq.PreApproveTools, resumeReq.AllowedTools, resumeReq.DeniedTools)
+		if tgErr != nil {
+			return proto.ErrorResponse(id, proto.CodeInternalError, "permissions: "+tgErr.Error())
+		}
+		resumeReq.ToolGate = tg
+	} else {
+		effectiveGoal := goal
+		if len(priorTurns) > 0 {
+			var hist strings.Builder
+			hist.WriteString("Prior conversation context:\n")
+			start := 0
+			if len(priorTurns) > 4 {
+				start = len(priorTurns) - 4
+			}
+			for _, tr := range priorTurns[start:] {
+				fmt.Fprintf(&hist, "User: %s\nAssistant: %s\n\n", tr.goal, truncateText(tr.answer, 1200))
+			}
+			hist.WriteString("Current request:\n")
+			hist.WriteString(goal)
+			effectiveGoal = hist.String()
+		}
+		runReq = engine.RunRequest{
+			Goal:               effectiveGoal,
+			WorkerName:         worker,
+			MaxParallel:        4,
+			MaxSubtasks:        6,
+			SubtaskTimeout:     subTimeout,
+			RunTimeout:         runTimeout,
+			PreApproveTools:    append([]string(nil), s.deps.PreApprove...),
+			Workdir:            workdir,
+			Env:                append([]string(nil), s.deps.SubtaskEnv...),
+			ResumedFromSession: firstNonEmpty(priorRunID, sess.id),
+			HITL:               approver,
+			MCPConfigPath:      mcpConfigPath,
+			Surface:            principal.SurfaceACP,
+		}
+		if direct {
+			runReq.PreSetSubtasks = []engine.SubtaskSpec{{
+				ID:     "direct",
+				Title:  "direct turn",
+				Prompt: effectiveGoal,
+			}}
+			runReq.SkipSynthesis = true
+		}
+		engine.ApplyProfile(&runReq, mode)
+		tg, tgErr := newSessionToolGate(s, sess, sess.id, workdir, runReq.PreApproveTools, runReq.AllowedTools, runReq.DeniedTools)
+		if tgErr != nil {
+			return proto.ErrorResponse(id, proto.CodeInternalError, "permissions: "+tgErr.Error())
+		}
+		runReq.ToolGate = tg
 	}
 
 	promptCtx, cancelPrompt := context.WithCancel(ctx)
@@ -1253,96 +1038,38 @@ func (s *Server) handlePrompt(ctx context.Context, id, paramsRaw json.RawMessage
 		Usage:      s.deps.Usage,
 	})
 
-	canResumeProvider := false
-	if priorRunID != "" && s.deps.Store != nil && s.deps.Registry != nil {
-		if prov, ok := s.deps.Registry.Get(worker); ok {
-			if _, okRes := prov.(provider.Resumable); okRes {
-				if lastSub, lerr := s.deps.Store.LastSubtask(priorRunID); lerr == nil && lastSub.ProviderSessionID != "" {
-					canResumeProvider = true
-				}
-			}
-		}
-	}
-
 	isSingleStream := direct || canResumeProvider
 	var streamedMessage strings.Builder
 	streamDone := s.subscribeTurnUpdates(sess.id, workdir, bus, isSingleStream, &streamedMessage)
 
-	approver := newSessionHITLApprover(s, sess.id)
-	subTimeout := s.deps.SubtaskTimeout
-	if subTimeout <= 0 {
-		subTimeout = 10 * time.Minute
-	}
-	runTimeout := s.deps.RunTimeout
-	if runTimeout <= 0 {
-		runTimeout = 30 * time.Minute
-	}
+	watchCtx, cancelWatch := context.WithCancel(promptCtx)
+	defer cancelWatch()
+	sent := sentinel.NewSentinel(sentinel.Config{
+		BudgetWallClock: runTimeout,
+		PublishOnBus:    bus,
+		Recorder:        recorder,
+		Cancel:          cancelPrompt,
+	})
+	sentDone := make(chan struct{})
+	go func() {
+		defer close(sentDone)
+		sent.Watch(watchCtx, bus)
+	}()
 
 	var (
 		runRes engine.RunResult
 		runErr error
 	)
 	if canResumeProvider {
-		rreq := engine.ResumeRequest{
-			PriorSessionID:  priorRunID,
-			Goal:            goal,
-			WorkerName:      worker,
-			SubtaskTimeout:  subTimeout,
-			RunTimeout:      runTimeout,
-			PreApproveTools: s.deps.PreApprove,
-			Workdir:         workdir,
-			Env:             append([]string(nil), s.deps.SubtaskEnv...),
-			ToolGate:        toolGate,
-			HITL:            approver,
-			MCPConfigPath:   mcpConfigPath,
-		}
-		engine.ApplyProfileToResume(&rreq, mode)
-		runRes, runErr = sup.Resume(promptCtx, rreq)
+		runRes, runErr = sup.Resume(promptCtx, resumeReq)
 	} else {
-		effectiveGoal := goal
-		if len(priorTurns) > 0 {
-			var hist strings.Builder
-			hist.WriteString("Prior conversation context:\n")
-			start := 0
-			if len(priorTurns) > 4 {
-				start = len(priorTurns) - 4
-			}
-			for _, tr := range priorTurns[start:] {
-				fmt.Fprintf(&hist, "User: %s\nAssistant: %s\n\n", tr.goal, truncateText(tr.answer, 1200))
-			}
-			hist.WriteString("Current request:\n")
-			hist.WriteString(goal)
-			effectiveGoal = hist.String()
-		}
-		rreq := engine.RunRequest{
-			Goal:               effectiveGoal,
-			WorkerName:         worker,
-			MaxParallel:        4,
-			MaxSubtasks:        6,
-			SubtaskTimeout:     subTimeout,
-			RunTimeout:         runTimeout,
-			PreApproveTools:    s.deps.PreApprove,
-			Workdir:            workdir,
-			Env:                append([]string(nil), s.deps.SubtaskEnv...),
-			ResumedFromSession: firstNonEmpty(priorRunID, sess.id),
-			ToolGate:           toolGate,
-			HITL:               approver,
-			MCPConfigPath:      mcpConfigPath,
-		}
-		if direct {
-			rreq.PreSetSubtasks = []engine.SubtaskSpec{{
-				ID:     "direct",
-				Title:  "direct turn",
-				Prompt: effectiveGoal,
-			}}
-			rreq.SkipSynthesis = true
-		}
-		engine.ApplyProfile(&rreq, mode)
-		runRes, runErr = sup.Run(promptCtx, rreq)
+		runRes, runErr = sup.Run(promptCtx, runReq)
 	}
 
 	bus.Shutdown()
+	cancelWatch()
 	<-streamDone
+	<-sentDone
 
 	if runRes.SessionID != "" {
 		sess.mu.Lock()
@@ -1354,26 +1081,26 @@ func (s *Server) handlePrompt(ctx context.Context, id, paramsRaw json.RawMessage
 	}
 
 	if promptCtx.Err() != nil && ctx.Err() == nil {
-		return marshalPromptResult(id, StopReasonCancelled)
+		return marshalPromptResult(id, proto.StopReasonCancelled)
 	}
 	if runErr != nil {
 		if errors.Is(runErr, context.Canceled) {
-			return marshalPromptResult(id, StopReasonCancelled)
+			return marshalPromptResult(id, proto.StopReasonCancelled)
 		}
 		cleanErr, _ := redact.String(runErr.Error())
-		return acpError(id, CodeInternalError, "prompt turn failed: "+cleanErr)
+		return proto.ErrorResponse(id, proto.CodeInternalError, "prompt turn failed: "+cleanErr)
 	}
 
 	if strings.TrimSpace(runRes.FinalAnswer) != "" {
 		cleanAns, _ := redact.String(runRes.FinalAnswer)
 		if strings.TrimSpace(streamedMessage.String()) != strings.TrimSpace(cleanAns) {
-			s.notifyUpdate(sess.id, SessionUpdate{
-				SessionUpdate: UpdateAgentMessageChunk,
-				Content:       ContentBlock{Type: "text", Text: cleanAns},
+			s.notifyUpdate(sess.id, proto.SessionUpdate{
+				SessionUpdate: proto.UpdateAgentMessageChunk,
+				Content:       proto.ContentBlock{Type: "text", Text: cleanAns},
 			})
 		}
 	}
-	return marshalPromptResult(id, StopReasonEndTurn)
+	return marshalPromptResult(id, proto.StopReasonEndTurn)
 }
 
 func (s *Server) handleDirective(ctx context.Context, sess *acpSession, line string) (bool, string, error) {
@@ -1412,20 +1139,16 @@ func (s *Server) handleDirective(ctx context.Context, sess *acpSession, line str
 			}
 			return true, "mode: " + m.Name, nil
 		}
-		if args[0] == "none" {
-			sess.mu.Lock()
-			sess.mode = nil
-			sess.mu.Unlock()
-			return true, "mode: (none)", nil
-		}
-		profiles, _ := profile.LoadAll(s.deps.GlobalHome, s.deps.ProjectRoot)
-		found, err := profile.Find(profiles, args[0])
+		found, err := s.resolveProfileMode(args[0])
 		if err != nil {
 			return true, "", err
 		}
 		sess.mu.Lock()
 		sess.mode = found
 		sess.mu.Unlock()
+		if found == nil {
+			return true, "mode: (none)", nil
+		}
 		return true, "mode: " + found.Name, nil
 
 	case "direct":
@@ -1456,7 +1179,7 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 	ch := bus.Subscribe(256)
 	go func() {
 		defer close(done)
-		var planEntries []PlanEntry
+		var planEntries []proto.PlanEntry
 		subtaskToSpec := map[string]string{}
 		openCalls := map[string][]string{}
 		callSeq := 0
@@ -1475,10 +1198,10 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 				}
 			}
 			if changed {
-				copied := make([]PlanEntry, len(planEntries))
+				copied := make([]proto.PlanEntry, len(planEntries))
 				copy(copied, planEntries)
-				s.notifyUpdate(acpSessionID, SessionUpdate{
-					SessionUpdate: UpdatePlan,
+				s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+					SessionUpdate: proto.UpdatePlan,
 					Entries:       copied,
 				})
 			}
@@ -1495,9 +1218,9 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 				if pl.Planner != "" {
 					msg = fmt.Sprintf("Planning subtasks with %s...", pl.Planner)
 				}
-				s.notifyUpdate(acpSessionID, SessionUpdate{
-					SessionUpdate: UpdateAgentThoughtChunk,
-					Content:       ContentBlock{Type: "text", Text: msg},
+				s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+					SessionUpdate: proto.UpdateAgentThoughtChunk,
+					Content:       proto.ContentBlock{Type: "text", Text: msg},
 				})
 
 			case trajectory.PlanProposed:
@@ -1508,19 +1231,19 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 					} `json:"subtasks"`
 				}
 				if json.Unmarshal(ev.Payload, &pl) == nil && len(pl.Subtasks) > 0 {
-					planEntries = make([]PlanEntry, 0, len(pl.Subtasks))
+					planEntries = make([]proto.PlanEntry, 0, len(pl.Subtasks))
 					for _, st := range pl.Subtasks {
-						planEntries = append(planEntries, PlanEntry{
+						planEntries = append(planEntries, proto.PlanEntry{
 							ID:       st.ID,
 							Content:  firstNonEmpty(st.Title, st.ID),
 							Priority: "medium",
 							Status:   "pending",
 						})
 					}
-					copied := make([]PlanEntry, len(planEntries))
+					copied := make([]proto.PlanEntry, len(planEntries))
 					copy(copied, planEntries)
-					s.notifyUpdate(acpSessionID, SessionUpdate{
-						SessionUpdate: UpdatePlan,
+					s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+						SessionUpdate: proto.UpdatePlan,
 						Entries:       copied,
 					})
 				}
@@ -1537,9 +1260,9 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 				}
 				updatePlanStatus(pl.SpecID, ev.SubtaskID, "in_progress")
 				if !singleStream && pl.Title != "" {
-					s.notifyUpdate(acpSessionID, SessionUpdate{
-						SessionUpdate: UpdateAgentThoughtChunk,
-						Content:       ContentBlock{Type: "text", Text: fmt.Sprintf("Subtask %s (%s)", pl.Title, pl.Worker)},
+					s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+						SessionUpdate: proto.UpdateAgentThoughtChunk,
+						Content:       proto.ContentBlock{Type: "text", Text: fmt.Sprintf("Subtask %s (%s)", pl.Title, pl.Worker)},
 					})
 				}
 
@@ -1553,23 +1276,23 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 				}
 				if strings.TrimSpace(pl.Thought) != "" {
 					cleanThought, _ := redact.String(pl.Thought)
-					s.notifyUpdate(acpSessionID, SessionUpdate{
-						SessionUpdate: UpdateAgentThoughtChunk,
-						Content:       ContentBlock{Type: "text", Text: cleanThought},
+					s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+						SessionUpdate: proto.UpdateAgentThoughtChunk,
+						Content:       proto.ContentBlock{Type: "text", Text: cleanThought},
 					})
 				}
 				if pl.Text != "" {
 					cleanText, _ := redact.String(pl.Text)
 					if singleStream {
 						streamedMessage.WriteString(cleanText)
-						s.notifyUpdate(acpSessionID, SessionUpdate{
-							SessionUpdate: UpdateAgentMessageChunk,
-							Content:       ContentBlock{Type: "text", Text: cleanText},
+						s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+							SessionUpdate: proto.UpdateAgentMessageChunk,
+							Content:       proto.ContentBlock{Type: "text", Text: cleanText},
 						})
 					} else {
-						s.notifyUpdate(acpSessionID, SessionUpdate{
-							SessionUpdate: UpdateAgentThoughtChunk,
-							Content:       ContentBlock{Type: "text", Text: cleanText},
+						s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+							SessionUpdate: proto.UpdateAgentThoughtChunk,
+							Content:       proto.ContentBlock{Type: "text", Text: cleanText},
 						})
 					}
 				}
@@ -1588,8 +1311,8 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 				if summary != "" {
 					title = toolName + ": " + summary
 				}
-				s.notifyUpdate(acpSessionID, SessionUpdate{
-					SessionUpdate: UpdateToolCall,
+				s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+					SessionUpdate: proto.UpdateToolCall,
 					ToolCallID:    callID,
 					Title:         title,
 					Kind:          toolKindFor(toolName),
@@ -1612,19 +1335,19 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 				if isErr {
 					status = "failed"
 				}
-				var items []ToolCallContent
+				var items []proto.ToolCallContent
 				if strings.TrimSpace(output) != "" {
 					cleanOut, _ := redact.String(output)
-					items = append(items, ToolCallContent{
+					items = append(items, proto.ToolCallContent{
 						Type:    "content",
-						Content: &ContentBlock{Type: "text", Text: cleanOut},
+						Content: &proto.ContentBlock{Type: "text", Text: cleanOut},
 					})
 				}
 				if dc := s.buildDiffContent(ev.SessionID, workdir, filePath, diffText); dc != nil {
 					items = append(items, *dc)
 				}
-				s.notifyUpdate(acpSessionID, SessionUpdate{
-					SessionUpdate: UpdateToolCallUpdate,
+				s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+					SessionUpdate: proto.UpdateToolCallUpdate,
 					ToolCallID:    callID,
 					Status:        status,
 					Content:       items,
@@ -1643,15 +1366,29 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 					openCalls[ev.SubtaskID] = q[:len(q)-1]
 				}
 				cleanReason, _ := redact.String(firstNonEmpty(pl.Reason, "denied by capability gate"))
-				s.notifyUpdate(acpSessionID, SessionUpdate{
-					SessionUpdate: UpdateToolCallUpdate,
+				s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+					SessionUpdate: proto.UpdateToolCallUpdate,
 					ToolCallID:    callID,
 					Status:        "failed",
-					Content: []ToolCallContent{{
+					Content: []proto.ToolCallContent{{
 						Type:    "content",
-						Content: &ContentBlock{Type: "text", Text: cleanReason},
+						Content: &proto.ContentBlock{Type: "text", Text: cleanReason},
 					}},
 				})
+
+			case trajectory.SentinelAlert:
+				var pl struct {
+					Rule     string `json:"rule"`
+					Severity string `json:"severity"`
+					Message  string `json:"message"`
+				}
+				if json.Unmarshal(ev.Payload, &pl) == nil && strings.TrimSpace(pl.Message) != "" {
+					cleanMsg, _ := redact.String(fmt.Sprintf("[sentinel/%s:%s] %s", firstNonEmpty(pl.Severity, "warn"), pl.Rule, pl.Message))
+					s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+						SessionUpdate: proto.UpdateAgentThoughtChunk,
+						Content:       proto.ContentBlock{Type: "text", Text: cleanMsg},
+					})
+				}
 
 			case trajectory.SubtaskCompleted:
 				var pl struct {
@@ -1668,9 +1405,9 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 				updatePlanStatus(pl.SpecID, ev.SubtaskID, "failed")
 
 			case trajectory.SynthesisStarted:
-				s.notifyUpdate(acpSessionID, SessionUpdate{
-					SessionUpdate: UpdateAgentThoughtChunk,
-					Content:       ContentBlock{Type: "text", Text: "Synthesizing results..."},
+				s.notifyUpdate(acpSessionID, proto.SessionUpdate{
+					SessionUpdate: proto.UpdateAgentThoughtChunk,
+					Content:       proto.ContentBlock{Type: "text", Text: "Synthesizing results..."},
 				})
 			}
 		}
@@ -1678,7 +1415,7 @@ func (s *Server) subscribeTurnUpdates(acpSessionID, workdir string, bus *traject
 	return done
 }
 
-func (s *Server) buildDiffContent(runSessionID, workdir, path, inlineDiff string) *ToolCallContent {
+func (s *Server) buildDiffContent(runSessionID, workdir, path, inlineDiff string) *proto.ToolCallContent {
 	if path == "" && inlineDiff == "" {
 		return nil
 	}
@@ -1715,7 +1452,7 @@ func (s *Server) buildDiffContent(runSessionID, workdir, path, inlineDiff string
 	cleanOld, _ := redact.String(before)
 	cleanNew, _ := redact.String(after)
 	cleanDiff, _ := redact.String(unified)
-	return &ToolCallContent{
+	return &proto.ToolCallContent{
 		Type:        "diff",
 		Path:        filepath.ToSlash(path),
 		OldText:     cleanOld,
@@ -1792,43 +1529,8 @@ func parseToolResultPayload(raw json.RawMessage) (callID, output, diffText, path
 	return p.ToolUseID, out, p.Diff, p.Path, p.IsError
 }
 
-func marshalPromptResult(id json.RawMessage, stopReason string) *Message {
-	b, _ := json.Marshal(PromptResult{StopReason: stopReason})
-	return &Message{JSONRPC: "2.0", ID: id, Result: b}
-}
-
-func acpIDKey(raw json.RawMessage) string {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "null" {
-		return ""
-	}
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		s = s[1 : len(s)-1]
-	}
-	return s
-}
-
-func okResp(id json.RawMessage, result any) *Message {
-	b, err := json.Marshal(result)
-	if err != nil {
-		return errResp(id, CodeInternalError, err.Error())
-	}
-	return &Message{JSONRPC: "2.0", ID: id, Result: b}
-}
-
-func errResp(id json.RawMessage, code int, message string) *Message {
-	if len(id) == 0 {
-		id = json.RawMessage("null")
-	}
-	return &Message{
-		JSONRPC: "2.0",
-		ID:      id,
-		Error:   &RPCError{Code: code, Message: message},
-	}
-}
-
-func acpError(id json.RawMessage, code int, message string) *Message {
-	return errResp(id, code, message)
+func marshalPromptResult(id json.RawMessage, stopReason string) *proto.Message {
+	return proto.OKResponse(id, proto.PromptResult{StopReason: stopReason})
 }
 
 func firstNonEmpty(a, b string) string {

@@ -21,7 +21,7 @@ type gitFunc func(ctx context.Context, dir string, env []string, stdin io.Reader
 // ignore rules and Exclude leave out, plus what Include forces in — and
 // returns the resulting tree id and the index file. The repository's own
 // index is only read (to reuse its stat cache), never written.
-func (m *Manager) stageTree(ctx context.Context, git gitFunc, dir, seedIndex string) (tree, index string, err error) {
+func (m *Manager) stageTree(ctx context.Context, git gitFunc, dir, seedIndex string, dropPaths ...string) (tree, index string, err error) {
 	f, err := os.CreateTemp(m.runDir, "index-*")
 	if err != nil {
 		return "", "", err
@@ -43,6 +43,24 @@ func (m *Manager) stageTree(ctx context.Context, git gitFunc, dir, seedIndex str
 	}
 	if _, err := git(ctx, dir, env, nil, args...); err != nil {
 		return "", index, err
+	}
+
+	// Remove hydrated dependency paths (e.g., symlinked node_modules or target)
+	// from the throwaway index. Trailing-slash .gitignore rules ("node_modules/")
+	// do not ignore symlinks, so git add -A stages the symlink entry; dropping
+	// it via rm --cached avoids git add's literal-exclude-vs-.gitignore error
+	// while keeping hydrated deps out of Integrate.
+	var toDrop []string
+	for _, p := range dropPaths {
+		if p = strings.TrimSpace(p); p != "" {
+			toDrop = append(toDrop, p)
+		}
+	}
+	if len(toDrop) > 0 {
+		rmArgs := append([]string{"--literal-pathspecs", "rm", "-r", "-f", "--cached", "--ignore-unmatch", "--"}, toDrop...)
+		if _, rerr := git(ctx, dir, env, nil, rmArgs...); rerr != nil {
+			return "", index, rerr
+		}
 	}
 
 	var includes []string
@@ -153,7 +171,7 @@ func (m *Manager) stageWorkspace(ctx context.Context, ws *Workspace) (tree, inde
 		return "", "", fmt.Errorf("the checkout is no longer a git worktree (was its .git removed?): %w", err)
 	}
 	seed = absFrom(ws.Root, strings.TrimSpace(string(out)))
-	return m.stageTree(ctx, m.wsGit, ws.Dir, seed)
+	return m.stageTree(ctx, m.wsGit, ws.Dir, seed, ws.hydratedPaths...)
 }
 
 // ignoredPaths lists the untracked, ignored paths in a workspace, relative

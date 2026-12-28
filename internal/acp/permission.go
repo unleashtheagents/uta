@@ -13,17 +13,19 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/unleashtheagents/uta/internal/acp/proto"
+	"github.com/unleashtheagents/uta/internal/engine/capability"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/policy"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
 )
 
-func defaultPermissionOptions() []PermissionOption {
-	return []PermissionOption{
-		{OptionID: OptionAllowOnce, Name: "Allow once", Kind: OptionAllowOnce},
-		{OptionID: OptionAllowAlways, Name: "Allow always", Kind: OptionAllowAlways},
-		{OptionID: OptionRejectOnce, Name: "Reject", Kind: OptionRejectOnce},
+func defaultPermissionOptions() []proto.PermissionOption {
+	return []proto.PermissionOption{
+		{OptionID: proto.OptionAllowOnce, Name: "Allow once", Kind: proto.OptionAllowOnce},
+		{OptionID: proto.OptionAllowAlways, Name: "Allow always", Kind: proto.OptionAllowAlways},
+		{OptionID: proto.OptionRejectOnce, Name: "Reject", Kind: proto.OptionRejectOnce},
 	}
 }
 
@@ -42,7 +44,7 @@ func toolKindFor(tool string) string {
 	}
 }
 
-func selectedOptionID(res PermissionResult) (string, bool) {
+func selectedOptionID(res proto.PermissionResult) (string, bool) {
 	if strings.EqualFold(res.Outcome.Outcome, "cancelled") {
 		return "", false
 	}
@@ -55,10 +57,12 @@ func selectedOptionID(res PermissionResult) (string, bool) {
 	return "", false
 }
 
-// ToolGate implements provider.ToolGate by evaluating .uta/permissions.yaml
-// rules and forwarding "ask" prompts over ACP session/request_permission.
+// ToolGate implements provider.ToolGate by enforcing MissionProfile capability
+// rules (AllowedTools / DeniedTools), evaluating .uta/permissions.yaml rules,
+// and forwarding "ask" prompts over ACP session/request_permission.
 type ToolGate struct {
 	server       *Server
+	sess         *acpSession
 	acpSessionID string
 	workdir      string
 	home         string
@@ -69,10 +73,36 @@ type ToolGate struct {
 
 	mu           sync.Mutex
 	policy       *policy.Policy
+	capGate      *capability.Gate
 	sessionAllow map[string]bool
 }
 
-func newSessionToolGate(s *Server, acpSessionID, workdir string, preApprove []string) (*ToolGate, error) {
+// SetCapabilityRules configures MissionProfile AllowedTools / DeniedTools
+// enforced synchronously before policy allow, pre-approve, session allow, or
+// IDE permission prompts.
+func (g *ToolGate) SetCapabilityRules(allowed, denied []string) *ToolGate {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(allowed) == 0 && len(denied) == 0 {
+		g.capGate = nil
+		return g
+	}
+	g.capGate = capability.NewGate(allowed, denied)
+	return g
+}
+
+// newSessionToolGate builds a turn ToolGate AFTER engine.ApplyProfile /
+// engine.ApplyProfileToResume so filtered PreApproveTools plus profile
+// AllowedTools / DeniedTools are enforced synchronously before execution.
+func newSessionToolGate(
+	s *Server,
+	sess *acpSession,
+	acpSessionID, workdir string,
+	preApprove, allowedTools, deniedTools []string,
+) (*ToolGate, error) {
 	if strings.TrimSpace(workdir) == "" {
 		if cwd, err := os.Getwd(); err == nil {
 			workdir = cwd
@@ -92,8 +122,9 @@ func newSessionToolGate(s *Server, acpSessionID, workdir string, preApprove []st
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
 	}
-	return &ToolGate{
+	tg := &ToolGate{
 		server:       s,
+		sess:         sess,
 		acpSessionID: acpSessionID,
 		workdir:      workdir,
 		home:         s.deps.GlobalHome,
@@ -103,11 +134,32 @@ func newSessionToolGate(s *Server, acpSessionID, workdir string, preApprove []st
 		preApprove:   pre,
 		policy:       pol,
 		sessionAllow: map[string]bool{},
-	}, nil
+	}
+	tg.SetCapabilityRules(allowedTools, deniedTools)
+	return tg, nil
 }
 
 func (g *ToolGate) isPreApproved(tool string) bool {
 	return g.preApprove["*"] || g.preApprove["all"] || g.preApprove[tool]
+}
+
+func (g *ToolGate) hasSessionAllow(tool, pattern string) bool {
+	if g.sess != nil && g.sess.hasSessionAllow(tool, pattern) {
+		return true
+	}
+	g.mu.Lock()
+	ok := g.sessionAllow[tool] || g.sessionAllow[pattern]
+	g.mu.Unlock()
+	return ok
+}
+
+func (g *ToolGate) recordSessionAllow(pattern string) {
+	if g.sess != nil {
+		g.sess.recordSessionAllow(pattern)
+	}
+	g.mu.Lock()
+	g.sessionAllow[pattern] = true
+	g.mu.Unlock()
 }
 
 // Check implements provider.ToolGate.
@@ -138,8 +190,18 @@ func (g *ToolGate) decide(ctx context.Context, req provider.ToolRequest) provide
 		args = json.RawMessage("{}")
 	}
 	g.mu.Lock()
+	capGate := g.capGate
 	pol := g.policy
 	g.mu.Unlock()
+
+	if capGate != nil && !capGate.Empty() {
+		if dec, matched := capGate.Inspect(req.Tool, args); dec == capability.Deny {
+			if matched != "" {
+				return provider.ToolDecision{Allow: false, Reason: "matches profile denied_tools rule " + matched, Source: "profile"}
+			}
+			return provider.ToolDecision{Allow: false, Reason: "tool call not permitted by profile allowed_tools", Source: "profile"}
+		}
+	}
 
 	verdict, rule := pol.Decide(req.Tool, args)
 	switch verdict {
@@ -156,10 +218,7 @@ func (g *ToolGate) decide(ctx context.Context, req provider.ToolRequest) provide
 		return provider.ToolDecision{Allow: true, Reason: "--pre-approve", Source: "pre-approve"}
 	}
 	pattern := policy.AlwaysPattern(req.Tool, req.Summary)
-	g.mu.Lock()
-	alreadyOK := g.sessionAllow[req.Tool] || g.sessionAllow[pattern]
-	g.mu.Unlock()
-	if alreadyOK {
+	if g.hasSessionAllow(req.Tool, pattern) {
 		return provider.ToolDecision{Allow: true, Reason: "approved earlier in session", Source: "prompt"}
 	}
 
@@ -173,9 +232,9 @@ func (g *ToolGate) decide(ctx context.Context, req provider.ToolRequest) provide
 	pctx, cancel := context.WithTimeout(ctx, g.timeout)
 	defer cancel()
 
-	res, err := g.server.RequestPermission(pctx, PermissionParams{
+	res, err := g.server.RequestPermission(pctx, proto.PermissionParams{
 		SessionID: g.acpSessionID,
-		ToolCall: PermissionToolCall{
+		ToolCall: proto.PermissionToolCall{
 			ToolCallID: "perm-" + uuid.NewString(),
 			Title:      title,
 			Kind:       toolKindFor(req.Tool),
@@ -199,11 +258,11 @@ func (g *ToolGate) decide(ctx context.Context, req provider.ToolRequest) provide
 		return provider.ToolDecision{Allow: false, Reason: "permission request cancelled", Source: "prompt"}
 	}
 	switch optID {
-	case OptionAllowOnce:
+	case proto.OptionAllowOnce:
 		return provider.ToolDecision{Allow: true, Reason: "approved once via ACP", Source: "prompt"}
-	case OptionAllowAlways:
+	case proto.OptionAllowAlways:
+		g.recordSessionAllow(pattern)
 		g.mu.Lock()
-		g.sessionAllow[pattern] = true
 		target := g.rulesFile()
 		if err := policy.AddRule(target, policy.Allow, pattern); err == nil {
 			if merged, lerr := policy.LoadMerged(g.home, g.workdir); lerr == nil {
@@ -329,20 +388,20 @@ func (a *HITLApprover) Request(ctx context.Context, r hitl.Request) (hitl.Decisi
 		title = fmt.Sprintf("Approve %s (%s)", r.Action, r.Severity)
 	}
 
-	var opts []PermissionOption
+	var opts []proto.PermissionOption
 	if len(r.Options) > 0 {
-		opts = make([]PermissionOption, 0, len(r.Options)+1)
+		opts = make([]proto.PermissionOption, 0, len(r.Options)+1)
 		for _, opt := range r.Options {
-			opts = append(opts, PermissionOption{
+			opts = append(opts, proto.PermissionOption{
 				OptionID: "choice:" + opt,
 				Name:     opt,
-				Kind:     OptionAllowOnce,
+				Kind:     proto.OptionAllowOnce,
 			})
 		}
-		opts = append(opts, PermissionOption{
-			OptionID: OptionRejectOnce,
+		opts = append(opts, proto.PermissionOption{
+			OptionID: proto.OptionRejectOnce,
 			Name:     "Reject",
-			Kind:     OptionRejectOnce,
+			Kind:     proto.OptionRejectOnce,
 		})
 	} else {
 		opts = defaultPermissionOptions()
@@ -351,9 +410,9 @@ func (a *HITLApprover) Request(ctx context.Context, r hitl.Request) (hitl.Decisi
 	pctx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
 
-	res, err := a.server.RequestPermission(pctx, PermissionParams{
+	res, err := a.server.RequestPermission(pctx, proto.PermissionParams{
 		SessionID: a.acpSessionID,
-		ToolCall: PermissionToolCall{
+		ToolCall: proto.PermissionToolCall{
 			ToolCallID: "hitl-" + actionID,
 			Title:      title,
 			Kind:       "other",
@@ -386,7 +445,7 @@ func (a *HITLApprover) Request(ctx context.Context, r hitl.Request) (hitl.Decisi
 		}, nil
 	}
 	switch optID {
-	case OptionAllowOnce, OptionAllowAlways:
+	case proto.OptionAllowOnce, proto.OptionAllowAlways:
 		return hitl.Decision{
 			Approved: true,
 			Approver: "acp",

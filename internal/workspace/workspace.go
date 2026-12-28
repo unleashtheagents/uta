@@ -94,6 +94,12 @@ type Workspace struct {
 	// ignoredBaseline holds the ignored paths present when MarkBaseline
 	// ran, so Integrate can tell which ones the subtask added afterwards.
 	ignoredBaseline map[string]bool
+	// hydratedPaths holds slash-separated paths relative to Workspace.Dir that
+	// HydrateDeps materialized (symlink or CoW clone). Dropped from the
+	// throwaway staging index in stageWorkspace so symlinked dep dirs are
+	// never staged past trailing-slash .gitignore rules (e.g. "node_modules/")
+	// and never merged back.
+	hydratedPaths []string
 }
 
 // Info describes a workspace on disk, for listing and cleaning up.
@@ -302,10 +308,12 @@ func (m *Manager) Create(ctx context.Context, name string) (*Workspace, error) {
 }
 
 // CreateWithOptions creates a workspace like Create, applies .worktreeinclude
-// unless opts.DisableInclude is set, and runs opts.SetupCmd when explicitly
-// provided by the caller. If bootstrap or setup fails after checkout, the
-// created workspace (with metadata recorded for cleanup) is returned alongside
-// the BootstrapResult and error.
+// unless opts.DisableInclude is set, hydrates dependency directories when
+// opts.HydrateDeps is set (using CoW reflinks when opts.CoW or
+// UTA_ISOLATION_COW=1 is enabled), and runs opts.SetupCmd / opts.SetupCmds
+// when explicitly provided by the caller. If bootstrap or setup fails after
+// checkout, the created workspace (with metadata recorded for cleanup) is
+// returned alongside the BootstrapResult and error.
 func (m *Manager) CreateWithOptions(ctx context.Context, name string, opts WorktreeBootstrapOptions) (*Workspace, BootstrapResult, error) {
 	base, wsName, dir, err := m.reserve(ctx, name)
 	if err != nil {
@@ -341,21 +349,64 @@ func (m *Manager) CreateWithOptions(ctx context.Context, name string, opts Workt
 	}
 
 	bRes, bErr := ApplyWorktreeIncludeWithOptions(m.top, ws.Root, opts)
+	if bErr == nil && m.prefix != "" && !bRes.Found {
+		// If Root is a subdirectory of the repository and no repo-root
+		// manifest exists, honor a subdirectory .worktreeinclude safely.
+		subRes, subErr := ApplyWorktreeIncludeWithOptions(m.root, ws.Dir, opts)
+		if subErr != nil {
+			ws.Bootstrap = subRes
+			return ws, subRes, subErr
+		}
+		if subRes.Found {
+			bRes = subRes
+		}
+	}
 	ws.Bootstrap = bRes
 	if bErr != nil {
 		return ws, bRes, bErr
 	}
-	if strings.TrimSpace(opts.SetupCmd) != "" {
-		setupOpts := opts
-		setupOpts.Env = append(append([]string(nil), "UTA_MAIN_WORKDIR="+m.root), opts.Env...)
-		sRes, sErr := RunSetupCommandWithOptions(ctx, ws.Dir, setupOpts)
-		bRes.Setup = &sRes
+
+	if opts.HydrateDeps {
+		hRes := HydrateDeps(m.root, ws.Dir, HydrateOptions{
+			CoW:  opts.CoW,
+			Dirs: opts.HydrateDirs,
+			Env:  opts.Env,
+		})
+		bRes.Hydrate = &hRes
 		ws.Bootstrap = bRes
-		if sErr != nil {
-			return ws, bRes, sErr
+		for _, entry := range hRes.Hydrated {
+			ws.hydratedPaths = append(ws.hydratedPaths, entry.Dir)
+		}
+	}
+
+	if setupCmds := opts.setupCommands(); len(setupCmds) > 0 {
+		setupOpts := opts
+		setupOpts.Env = withDefaultEnv(opts.Env, "UTA_MAIN_WORKDIR", m.root)
+		for _, command := range setupCmds {
+			setupOpts.SetupCmd = command
+			sRes, sErr := RunSetupCommandWithOptions(ctx, ws.Dir, setupOpts)
+			bRes.Setup = &sRes
+			bRes.SetupResults = append(bRes.SetupResults, sRes)
+			ws.Bootstrap = bRes
+			if sErr != nil {
+				return ws, bRes, sErr
+			}
 		}
 	}
 	return ws, bRes, nil
+}
+
+func withDefaultEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return append([]string(nil), env...)
+		}
+	}
+	out := make([]string, 0, len(env)+1)
+	out = append(out, prefix+value)
+	out = append(out, env...)
+	return out
 }
 
 // reserve takes the snapshot and claims an empty directory for the

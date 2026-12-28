@@ -13,6 +13,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/improve"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/sentinel"
@@ -21,7 +22,7 @@ import (
 
 // orchestrationPreambleConfig bundles the CLI handles and runtime hooks shared
 // by uta's orchestration entry points: run, resume, improve, audit, issue,
-// MCP, and web runs.
+// mission, shell, pr, verify, discuss, eval, optimize, MCP, and web runs.
 type orchestrationPreambleConfig struct {
 	Cmd             *cobra.Command
 	App             *App
@@ -39,13 +40,20 @@ type orchestrationPreambleConfig struct {
 	ModePreloaded bool
 
 	// Surface seals the entry surface (cli, shell, mcp, acp, web) onto the
-	// target request when non-empty and not already set.
+	// target request when not already set, defaulting to principal.SurfaceCLI
+	// when empty.
 	Surface string
 
 	// AutoApprove sets autoApprove=true on the post-profile toolGate (e.g.
 	// `uta run -y` or confirmed `uta issue`). Explicit deny rules and
 	// profile allowed/denied filtering still apply first.
 	AutoApprove bool
+
+	// PreApprove supplies optional extra pre-approve tool patterns for targets
+	// that do not carry a PreApproveTools slice (such as MissionRequest from
+	// `uta shell`). Always filtered through the target's post-profile
+	// AllowedTools/DeniedTools before being handed to ToolGate.
+	PreApprove []string
 
 	// Optional overrides for unit tests or specialized callers.
 	HITL         hitl.Approver
@@ -61,6 +69,7 @@ type orchestrationPreambleConfig struct {
 type orchestrationPreambleResult struct {
 	Mode          *profile.MissionProfile
 	EffectiveMode string
+	Surface       string
 	Vibe          string
 	HITL          hitl.Approver
 	ToolGate      provider.ToolGate
@@ -85,6 +94,8 @@ type preambleTarget interface {
 	setVibe(vibe string)
 	setSurface(surface string)
 	preApproveList() []string
+	capabilityRules() (allowed, denied []string)
+	workdir() string
 }
 
 type runPreambleTarget struct{ req *engine.RunRequest }
@@ -123,6 +134,12 @@ func (t *runPreambleTarget) setSurface(surface string) {
 
 func (t *runPreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
 
+func (t *runPreambleTarget) capabilityRules() (allowed, denied []string) {
+	return t.req.AllowedTools, t.req.DeniedTools
+}
+
+func (t *runPreambleTarget) workdir() string { return t.req.Workdir }
+
 type resumePreambleTarget struct{ req *engine.ResumeRequest }
 
 func forResumeRequest(req *engine.ResumeRequest) preambleTarget {
@@ -160,6 +177,12 @@ func (t *resumePreambleTarget) setSurface(surface string) {
 }
 
 func (t *resumePreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
+
+func (t *resumePreambleTarget) capabilityRules() (allowed, denied []string) {
+	return t.req.AllowedTools, t.req.DeniedTools
+}
+
+func (t *resumePreambleTarget) workdir() string { return t.req.Workdir }
 
 type improvePreambleTarget struct{ req *improve.LoopRequest }
 
@@ -200,6 +223,12 @@ func (t *improvePreambleTarget) setSurface(surface string) {
 }
 
 func (t *improvePreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
+
+func (t *improvePreambleTarget) capabilityRules() (allowed, denied []string) {
+	return t.req.AllowedTools, t.req.DeniedTools
+}
+
+func (t *improvePreambleTarget) workdir() string { return t.req.Workdir }
 
 type auditPreambleTarget struct{ req *engine.ReflectorRequest }
 
@@ -253,6 +282,181 @@ func (t *auditPreambleTarget) setSurface(surface string) {
 
 func (t *auditPreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
 
+func (t *auditPreambleTarget) capabilityRules() (allowed, denied []string) {
+	return t.req.AllowedTools, t.req.DeniedTools
+}
+
+func (t *auditPreambleTarget) workdir() string { return t.req.Workdir }
+
+type missionPreambleTarget struct {
+	req         *engine.MissionRequest
+	modeAllowed []string
+	modeDenied  []string
+	mcpPatterns []string
+}
+
+// forMissionRequest adapts engine.MissionRequest to applyOrchestrationPreamble.
+// A mission's own budget declaration stays authoritative (mode token/USD caps
+// are not overlaid), while --mode env, trajectory attribution, MCP servers,
+// capability rules, ToolGate, Surface, and Sentinel are uniformly wired.
+func forMissionRequest(req *engine.MissionRequest) preambleTarget {
+	return &missionPreambleTarget{req: req}
+}
+
+func (t *missionPreambleTarget) applyProfile(mode *profile.MissionProfile) {
+	if t.req == nil || mode == nil {
+		return
+	}
+	t.req.Env = engine.MergeProfileEnv(t.req.Env, mode.Env)
+	t.req.ModeName = mode.Name
+	t.modeAllowed = append([]string(nil), mode.AllowedTools...)
+	t.modeDenied = append([]string(nil), mode.DeniedTools...)
+}
+
+func (t *missionPreambleTarget) applyMCP(ctx context.Context, mode *profile.MissionProfile, errw io.Writer) string {
+	if t.req == nil {
+		return ""
+	}
+	cfgPath, patterns, probes := engine.ProbeAndWriteMCPConfig(ctx, mode)
+	warnMCPProbes(errw, probes)
+	t.req.MCPConfigPath = cfgPath
+	t.mcpPatterns = patterns
+	return cfgPath
+}
+
+func (t *missionPreambleTarget) setHITL(h hitl.Approver) {
+	if t.req == nil || h == nil {
+		return
+	}
+	// Missions keep HITL nil by default so `gate human` suspends with
+	// ErrMissionSuspended under HITLStateDir instead of blocking on stdin.
+	// Populate HITLStateDir from the default *hitl.Gate when unset, and only
+	// attach non-*hitl.Gate approvers (e.g. explicit StaticApprover in tests).
+	if g, ok := h.(*hitl.Gate); ok {
+		if t.req.HITLStateDir == "" && g.StateDir != "" {
+			t.req.HITLStateDir = g.StateDir
+		}
+		return
+	}
+	if t.req.HITL == nil {
+		t.req.HITL = h
+	}
+}
+
+func (t *missionPreambleTarget) setToolGate(g provider.ToolGate) {
+	if t.req != nil && t.req.ToolGate == nil {
+		t.req.ToolGate = g
+	}
+}
+
+func (t *missionPreambleTarget) setVibe(string) {}
+
+func (t *missionPreambleTarget) setSurface(surface string) {
+	if t.req != nil && t.req.Surface == "" && surface != "" {
+		t.req.Surface = surface
+	}
+}
+
+func (t *missionPreambleTarget) preApproveList() []string { return t.mcpPatterns }
+
+func (t *missionPreambleTarget) capabilityRules() (allowed, denied []string) {
+	if t.req == nil {
+		return nil, nil
+	}
+	var polAllowed, polDenied []string
+	if t.req.Policy != nil {
+		polAllowed = append([]string(nil), t.req.Policy.AllowedTools...)
+		if len(polAllowed) > 0 && t.req.Program != nil && t.req.Program.Mission != nil {
+			for _, ws := range t.req.Program.Mission.CapRaises() {
+				if ws != nil && strings.TrimSpace(ws.Cap) != "" {
+					polAllowed = append(polAllowed, ws.Cap)
+				}
+			}
+		}
+		polDenied = append([]string(nil), t.req.Policy.DeniedTools...)
+	}
+
+	// Deny always unions both the mission's declared policy and any active --mode.
+	denied = make([]string, 0, len(polDenied)+len(t.modeDenied))
+	denied = append(denied, polDenied...)
+	denied = append(denied, t.modeDenied...)
+
+	switch {
+	case len(polAllowed) > 0 && len(t.modeAllowed) > 0:
+		allowed = engine.IntersectAllowedTools(polAllowed, t.modeAllowed)
+		if len(allowed) == 0 {
+			// Disjoint allow-lists must fail closed instead of opening all tools.
+			allowed = []string{"__uta_no_tools_allowed__"}
+		}
+	case len(polAllowed) > 0:
+		allowed = polAllowed
+	case len(t.modeAllowed) > 0:
+		allowed = append([]string(nil), t.modeAllowed...)
+	}
+	return allowed, denied
+}
+
+func (t *missionPreambleTarget) workdir() string {
+	if t.req == nil {
+		return ""
+	}
+	return t.req.Workdir
+}
+
+type discussionPreambleTarget struct{ req *engine.DiscussionRequest }
+
+// forDiscussionRequest adapts engine.DiscussionRequest to
+// applyOrchestrationPreamble, applying --mode env, token/USD budgets,
+// capability rules, Surface, ToolGate validation, and Sentinel supervision.
+func forDiscussionRequest(req *engine.DiscussionRequest) preambleTarget {
+	return &discussionPreambleTarget{req: req}
+}
+
+func (t *discussionPreambleTarget) applyProfile(mode *profile.MissionProfile) {
+	if t.req == nil || mode == nil {
+		return
+	}
+	t.req.Env = engine.MergeProfileEnv(t.req.Env, mode.Env)
+	t.req.ModeName = mode.Name
+	t.req.MaxTokens = int64(mode.Policies.TokenBudget)
+	t.req.MaxUSDCents = int64(mode.Policies.DollarBudgetCents)
+	t.req.PerCallMaxTokens = int64(mode.Policies.PerCallBudget)
+	t.req.AllowedTools = append([]string(nil), mode.AllowedTools...)
+	t.req.DeniedTools = append([]string(nil), mode.DeniedTools...)
+}
+
+func (t *discussionPreambleTarget) applyMCP(context.Context, *profile.MissionProfile, io.Writer) string {
+	return ""
+}
+
+func (t *discussionPreambleTarget) setHITL(hitl.Approver) {}
+
+func (t *discussionPreambleTarget) setToolGate(provider.ToolGate) {}
+
+func (t *discussionPreambleTarget) setVibe(string) {}
+
+func (t *discussionPreambleTarget) setSurface(surface string) {
+	if t.req != nil && t.req.Surface == "" && surface != "" {
+		t.req.Surface = surface
+	}
+}
+
+func (t *discussionPreambleTarget) preApproveList() []string { return nil }
+
+func (t *discussionPreambleTarget) capabilityRules() (allowed, denied []string) {
+	if t.req == nil {
+		return nil, nil
+	}
+	return t.req.AllowedTools, t.req.DeniedTools
+}
+
+func (t *discussionPreambleTarget) workdir() string {
+	if t.req == nil {
+		return ""
+	}
+	return t.req.Workdir
+}
+
 // effectiveModeName returns mode.Name when a profile is active, or
 // profile.DefaultProfileName ("default") when running in the implicit default
 // mode (--mode unset).
@@ -297,6 +501,9 @@ func applyOrchestrationPreamble(
 	if cfg.Stdin != nil {
 		stdin = cfg.Stdin
 	}
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
 
 	mode := cfg.Mode
 	if !cfg.ModePreloaded && mode == nil && cfg.Cmd != nil && cfg.App != nil {
@@ -330,21 +537,37 @@ func applyOrchestrationPreamble(
 		target.setHITL(hitlApprover)
 	}
 
+	var allowedTools, deniedTools []string
+	if target != nil {
+		allowedTools, deniedTools = target.capabilityRules()
+	}
+
+	workdir := cfg.Workdir
+	if strings.TrimSpace(workdir) == "" && target != nil {
+		workdir = target.workdir()
+	}
+
 	var tg provider.ToolGate
 	if cfg.ToolGate != nil {
 		tg = cfg.ToolGate
 	} else if cfg.App != nil && !cfg.SkipToolGate {
 		var preApprove []string
 		if target != nil {
-			preApprove = target.preApproveList()
+			preApprove = append(preApprove, target.preApproveList()...)
 		}
-		built, err := newToolGate(cfg.App, cfg.Workdir, preApprove, stdin, errw)
+		if len(cfg.PreApprove) > 0 {
+			filtered := engine.IntersectAllowedTools(cfg.PreApprove, allowedTools)
+			filtered = engine.SubtractDeniedTools(filtered, deniedTools)
+			preApprove = append(preApprove, filtered...)
+		}
+		built, err := newToolGate(cfg.App, workdir, preApprove, stdin, errw)
 		if err != nil {
 			if mcpConfigPath != "" {
 				_ = os.Remove(mcpConfigPath)
 			}
 			return nil, fmt.Errorf("permissions: %w", err)
 		}
+		built.SetCapabilityRules(allowedTools, deniedTools)
 		if cfg.AutoApprove {
 			built.autoApprove = true
 		}
@@ -354,8 +577,12 @@ func applyOrchestrationPreamble(
 		target.setToolGate(tg)
 	}
 
-	if target != nil && cfg.Surface != "" {
-		target.setSurface(cfg.Surface)
+	surface := strings.TrimSpace(cfg.Surface)
+	if surface == "" {
+		surface = principal.SurfaceCLI
+	}
+	if target != nil {
+		target.setSurface(surface)
 	}
 
 	effMode := effectiveModeName(mode)
@@ -388,6 +615,7 @@ func applyOrchestrationPreamble(
 	return &orchestrationPreambleResult{
 		Mode:          mode,
 		EffectiveMode: effMode,
+		Surface:       surface,
 		Vibe:          vibe,
 		HITL:          hitlApprover,
 		ToolGate:      tg,
@@ -443,6 +671,7 @@ func runRetrospectiveCheck(ctx context.Context, cfg retrospectiveConfig) {
 		Registry: cfg.App.Registry,
 		Recorder: cfg.Recorder,
 		Bus:      cfg.Bus,
+		Usage:    cfg.App.Usage,
 	}, improve.RetroRequest{
 		ModeName:       cfg.Mode.Name,
 		ProjectRoot:    cfg.App.ProjectRoot,

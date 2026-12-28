@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -32,6 +33,7 @@ type RetroDeps struct {
 	Registry *provider.Registry
 	Recorder *trajectory.Recorder // optional; nil = skip trajectory writes
 	Bus      *trajectory.Bus      // optional; nil = skip live publish
+	Usage    engine.UsageHook     // optional; nil = skip spend cap / usage tracking
 }
 
 // RetroRequest configures one cadence check. When Every is 0, ModeName is
@@ -125,6 +127,16 @@ func MaybeRetrospective(ctx context.Context, deps RetroDeps, req RetroRequest) (
 
 	prompt := renderRetroPrompt(req.ModeName, req.PromptTemplate, recent, deps.Store)
 
+	if deps.Usage != nil {
+		if limitErr := deps.Usage.BeforeCall(ctx, prov.Name()); limitErr != nil {
+			emitRetro(deps, req.PriorSessionID, trajectory.RetrospectiveCompleted, map[string]any{
+				"mode":  req.ModeName,
+				"error": limitErr.Error(),
+			})
+			return res, fmt.Errorf("retrospective: spend limit: %w", limitErr)
+		}
+	}
+
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -143,9 +155,24 @@ func MaybeRetrospective(ctx context.Context, deps RetroDeps, req RetroRequest) (
 		Workdir: req.Workdir,
 		Env:     req.Env,
 		Timeout: timeout,
+		Role:    provider.RoleSynthesis,
 	}, events)
 	close(events)
 	<-drainDone
+
+	if deps.Usage != nil && (result.TokensIn > 0 || result.TokensOut > 0 || result.ApproxUSDCents > 0 || result.ExactUSD > 0) {
+		deps.Usage.AfterCall(ctx, engine.UsageRecord{
+			Ts:        time.Now(),
+			Provider:  prov.Name(),
+			Role:      provider.RoleSynthesis,
+			SessionID: req.PriorSessionID,
+			TokensIn:  result.TokensIn,
+			TokensOut: result.TokensOut,
+			USDCents:  result.ApproxUSDCents,
+			USD:       result.ExactUSD,
+			Err:       runErr,
+		})
+	}
 
 	if runErr != nil {
 		emitRetro(deps, req.PriorSessionID, trajectory.RetrospectiveCompleted, map[string]any{

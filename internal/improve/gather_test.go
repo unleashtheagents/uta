@@ -1,8 +1,13 @@
 package improve
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/unleashtheagents/uta/internal/engine"
+	"github.com/unleashtheagents/uta/internal/provider"
 )
 
 func TestParseIdeas_StrictJSON(t *testing.T) {
@@ -199,5 +204,89 @@ func TestSafeMap_NilBecomesEmpty(t *testing.T) {
 	}
 	if len(out) != 0 {
 		t.Fatalf("safeMap(nil) returned %v; want empty map", out)
+	}
+}
+
+type improveUsageHookStub struct {
+	beforeErr error
+	before    []string
+	after     []engine.UsageRecord
+}
+
+func (h *improveUsageHookStub) BeforeCall(_ context.Context, name string) error {
+	h.before = append(h.before, name)
+	return h.beforeErr
+}
+
+func (h *improveUsageHookStub) AfterCall(_ context.Context, rec engine.UsageRecord) {
+	h.after = append(h.after, rec)
+}
+
+type gatherUsageProviderStub struct {
+	name   string
+	called int
+	res    provider.RunResult
+	err    error
+}
+
+func (p *gatherUsageProviderStub) Name() string { return p.name }
+func (p *gatherUsageProviderStub) Detect(context.Context) provider.Detection {
+	return provider.Detection{Available: true}
+}
+func (p *gatherUsageProviderStub) RunHeadless(context.Context, string, provider.RunOptions, chan<- provider.Event) (provider.RunResult, error) {
+	p.called++
+	return p.res, p.err
+}
+
+func TestGatherer_UsageBeforeCallBlocksAndAfterCallRecords(t *testing.T) {
+	// 1. Spend cap block prevents provider invocation and wraps ErrQuota.
+	reg := provider.NewRegistry()
+	prov := &gatherUsageProviderStub{
+		name: "gemini",
+		res: provider.RunResult{
+			FinalText:      `{"ideas":[{"title":"t","body":"b","severity":"low"}]}`,
+			SessionID:      "g-1",
+			TokensIn:       300,
+			TokensOut:      150,
+			ApproxUSDCents: 4,
+			ExactUSD:       0.04,
+		},
+	}
+	if err := reg.Register(prov, false); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	blockedHook := &improveUsageHookStub{beforeErr: provider.ErrQuota}
+	gBlocked := &Gatherer{Registry: reg, Usage: blockedHook}
+	if _, err := gBlocked.Run(context.Background(), GatherRequest{WorkerName: "gemini", Workdir: t.TempDir()}); !errors.Is(err, provider.ErrQuota) {
+		t.Fatalf("expected ErrQuota when BeforeCall fails, got %v", err)
+	}
+	if prov.called != 0 {
+		t.Fatalf("provider should not run when BeforeCall refuses, called=%d", prov.called)
+	}
+
+	// 2. Allowed call records usage via AfterCall (testing per-request Usage override too).
+	okHook := &improveUsageHookStub{}
+	gOK := &Gatherer{Registry: reg}
+	res, err := gOK.Run(context.Background(), GatherRequest{
+		WorkerName: "gemini",
+		Workdir:    t.TempDir(),
+		Usage:      okHook,
+	})
+	if err != nil {
+		t.Fatalf("Gatherer.Run: %v", err)
+	}
+	if len(res.Ideas) != 1 || res.Ideas[0].Title != "t" {
+		t.Fatalf("unexpected ideas: %+v", res.Ideas)
+	}
+	if len(okHook.before) != 1 || okHook.before[0] != "gemini" {
+		t.Errorf("BeforeCall = %v, want [gemini]", okHook.before)
+	}
+	if len(okHook.after) != 1 {
+		t.Fatalf("AfterCall count = %d, want 1", len(okHook.after))
+	}
+	rec := okHook.after[0]
+	if rec.Provider != "gemini" || rec.TokensIn != 300 || rec.TokensOut != 150 || rec.USDCents != 4 || rec.USD != 0.04 {
+		t.Errorf("unexpected UsageRecord: %+v", rec)
 	}
 }

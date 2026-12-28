@@ -1,4 +1,4 @@
-package cli
+package web
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
+	"github.com/unleashtheagents/uta/internal/limits"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
@@ -22,15 +23,62 @@ import (
 )
 
 const (
-	maxWebRunSubtasks           = 64
-	webRunStartTimeout          = 3 * time.Second
-	defaultMaxConcurrentWebRuns = 8
+	maxRunSubtasks  = 64
+	runStartTimeout = 3 * time.Second
+	// DefaultMaxConcurrentRuns caps concurrent supervisor runs / live forks
+	// launched through the web control plane.
+	DefaultMaxConcurrentRuns = 8
 )
 
-// ---------------------------------------------------------------------------
-// Active run registry
+func (s *Server) registerRunRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/runs/active", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONRedacted(w, http.StatusOK, map[string]any{
+			"runs": s.activeRuns.List(),
+		})
+	})
+	mux.HandleFunc("POST /api/runs", s.handleRunLaunch)
+	mux.HandleFunc("POST /api/runs/{id}/cancel", s.handleRunCancel)
+	mux.HandleFunc("POST /api/missions/check", handleMissionCheck)
+}
 
-type webActiveRun struct {
+// ---------------------------------------------------------------------------
+// Usage Guard Fallback
+
+type usageGuardAdapter struct{ *limits.Guard }
+
+func (g usageGuardAdapter) BeforeCall(ctx context.Context, name string) error {
+	return g.Guard.BeforeCall(ctx, name)
+}
+
+func (g usageGuardAdapter) AfterCall(ctx context.Context, rec engine.UsageRecord) {
+	g.Guard.AfterCall(ctx, limits.Entry{
+		Ts: rec.Ts, Provider: rec.Provider, Role: string(rec.Role), SessionID: rec.SessionID,
+		TokensIn: rec.TokensIn, TokensOut: rec.TokensOut, USDCents: rec.USDCents, USD: rec.USD,
+	})
+}
+
+func (s *Server) resolveUsageGuard() engine.UsageHook {
+	if s.deps.Usage != nil {
+		return s.deps.Usage
+	}
+	if strings.TrimSpace(s.deps.GlobalHome) == "" {
+		return nil
+	}
+	cfg, err := limits.Load(limits.File(s.deps.GlobalHome))
+	if err != nil {
+		fmt.Fprintln(s.errOut(), "warn: spend limits:", err)
+	}
+	return usageGuardAdapter{&limits.Guard{
+		Config: cfg,
+		Ledger: &limits.Ledger{Path: limits.LedgerFile(s.deps.GlobalHome)},
+	}}
+}
+
+// ---------------------------------------------------------------------------
+// Active Run Registry
+
+// ActiveRun describes an in-flight supervisor run managed by this server.
+type ActiveRun struct {
 	SessionID string    `json:"session_id"`
 	Goal      string    `json:"goal"`
 	Worker    string    `json:"worker"`
@@ -39,27 +87,31 @@ type webActiveRun struct {
 	cancel    context.CancelFunc
 }
 
-type webActiveRunRegistry struct {
+// ActiveRunRegistry tracks active runs and enforces a concurrency semaphore cap.
+type ActiveRunRegistry struct {
 	mu   sync.Mutex
-	runs map[string]*webActiveRun
+	runs map[string]*ActiveRun
 	sem  chan struct{}
 }
 
-func newWebActiveRunRegistry() *webActiveRunRegistry {
-	return newWebActiveRunRegistryWithLimit(defaultMaxConcurrentWebRuns)
+// NewActiveRunRegistry constructs an ActiveRunRegistry with DefaultMaxConcurrentRuns.
+func NewActiveRunRegistry() *ActiveRunRegistry {
+	return NewActiveRunRegistryWithLimit(DefaultMaxConcurrentRuns)
 }
 
-func newWebActiveRunRegistryWithLimit(limit int) *webActiveRunRegistry {
+// NewActiveRunRegistryWithLimit constructs an ActiveRunRegistry with a custom concurrency limit.
+func NewActiveRunRegistryWithLimit(limit int) *ActiveRunRegistry {
 	if limit <= 0 {
-		limit = defaultMaxConcurrentWebRuns
+		limit = DefaultMaxConcurrentRuns
 	}
-	return &webActiveRunRegistry{
-		runs: map[string]*webActiveRun{},
+	return &ActiveRunRegistry{
+		runs: map[string]*ActiveRun{},
 		sem:  make(chan struct{}, limit),
 	}
 }
 
-func (reg *webActiveRunRegistry) acquireSlot() bool {
+// AcquireSlot attempts non-blocking acquisition of a concurrent-run semaphore slot.
+func (reg *ActiveRunRegistry) AcquireSlot() bool {
 	if reg == nil || reg.sem == nil {
 		return true
 	}
@@ -71,7 +123,8 @@ func (reg *webActiveRunRegistry) acquireSlot() bool {
 	}
 }
 
-func (reg *webActiveRunRegistry) releaseSlot() {
+// ReleaseSlot releases a previously acquired concurrent-run slot.
+func (reg *ActiveRunRegistry) ReleaseSlot() {
 	if reg == nil || reg.sem == nil {
 		return
 	}
@@ -81,7 +134,8 @@ func (reg *webActiveRunRegistry) releaseSlot() {
 	}
 }
 
-func (reg *webActiveRunRegistry) register(run *webActiveRun) {
+// Register records an active run by session ID.
+func (reg *ActiveRunRegistry) Register(run *ActiveRun) {
 	if reg == nil || run == nil || run.SessionID == "" {
 		return
 	}
@@ -90,7 +144,8 @@ func (reg *webActiveRunRegistry) register(run *webActiveRun) {
 	reg.mu.Unlock()
 }
 
-func (reg *webActiveRunRegistry) unregister(sessionID string) {
+// Unregister removes a completed or cancelled run.
+func (reg *ActiveRunRegistry) Unregister(sessionID string) {
 	if reg == nil || sessionID == "" {
 		return
 	}
@@ -99,7 +154,8 @@ func (reg *webActiveRunRegistry) unregister(sessionID string) {
 	reg.mu.Unlock()
 }
 
-func (reg *webActiveRunRegistry) cancel(sessionID string) bool {
+// Cancel invokes the cancel function for sessionID if currently active.
+func (reg *ActiveRunRegistry) Cancel(sessionID string) bool {
 	if reg == nil || sessionID == "" {
 		return false
 	}
@@ -117,17 +173,18 @@ func (reg *webActiveRunRegistry) cancel(sessionID string) bool {
 	return true
 }
 
-func (reg *webActiveRunRegistry) list() []webActiveRun {
+// List returns active runs sorted newest-first.
+func (reg *ActiveRunRegistry) List() []ActiveRun {
 	if reg == nil {
-		return []webActiveRun{}
+		return []ActiveRun{}
 	}
 	reg.mu.Lock()
-	out := make([]webActiveRun, 0, len(reg.runs))
+	out := make([]ActiveRun, 0, len(reg.runs))
 	for _, r := range reg.runs {
 		if r == nil {
 			continue
 		}
-		out = append(out, webActiveRun{
+		out = append(out, ActiveRun{
 			SessionID: r.SessionID,
 			Goal:      r.Goal,
 			Worker:    r.Worker,
@@ -148,16 +205,8 @@ func (reg *webActiveRunRegistry) list() []webActiveRun {
 // ---------------------------------------------------------------------------
 // Active Run Launch & Cancel
 
-func handleWebRunLaunch(
-	serverCtx context.Context,
-	w http.ResponseWriter,
-	r *http.Request,
-	app *App,
-	hub *webNotifyHub,
-	errOut io.Writer,
-	activeRuns *webActiveRunRegistry,
-) {
-	if !isSameOriginLocalRequest(r) {
+func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
+	if !IsSameOriginLocalRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
@@ -177,17 +226,17 @@ func handleWebRunLaunch(
 		writeJSONError(w, http.StatusBadRequest, "goal is required")
 		return
 	}
-	if req.MaxSubtasks < 0 || req.MaxSubtasks > maxWebRunSubtasks {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("max_subtasks must be between 0 and %d", maxWebRunSubtasks))
+	if req.MaxSubtasks < 0 || req.MaxSubtasks > maxRunSubtasks {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("max_subtasks must be between 0 and %d", maxRunSubtasks))
 		return
 	}
-	if app == nil || app.Registry == nil {
+	if s.deps.Registry == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "no provider registry available")
 		return
 	}
 
-	dets := app.Registry.DetectAll(r.Context())
-	avail := availableProviders(app.Registry.Names(), dets)
+	dets := s.deps.Registry.DetectAll(r.Context())
+	avail := availableProviders(s.deps.Registry.Names(), dets)
 	worker := strings.TrimSpace(req.Worker)
 	if worker != "" {
 		if !containsString(avail, worker) {
@@ -195,7 +244,7 @@ func handleWebRunLaunch(
 			return
 		}
 	} else {
-		worker = defaultWorker(avail)
+		worker = s.defaultWorker(avail)
 		if worker == "" {
 			writeJSONError(w, http.StatusServiceUnavailable, "no available providers detected")
 			return
@@ -205,7 +254,7 @@ func handleWebRunLaunch(
 	var modeProf *profile.MissionProfile
 	modeName := strings.TrimSpace(req.Mode)
 	if modeName != "" {
-		profiles, _ := profile.LoadAll(app.GlobalHome, app.ProjectRoot)
+		profiles, _ := profile.LoadAll(s.deps.GlobalHome, s.deps.ProjectRoot)
 		found, err := profile.Find(profiles, modeName)
 		if err != nil || found == nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unknown mode %q", modeName))
@@ -214,36 +263,32 @@ func handleWebRunLaunch(
 		modeProf = found
 	}
 
-	if !activeRuns.acquireSlot() {
+	if !s.activeRuns.AcquireSlot() {
 		writeJSONError(w, http.StatusTooManyRequests, "maximum concurrent web runs reached; cancel or wait for an active run to finish")
 		return
 	}
 
-	workdir := webWorkdir(app)
+	workdir := s.workdir()
 	bus := trajectory.NewBus()
-	rec := trajectory.NewRecorder(app.Store)
+	rec := trajectory.NewRecorder(s.deps.Store)
 	var memStore *memory.Store
 	var wbStore *whiteboard.Store
-	if app.Store != nil && app.Store.DB != nil {
-		memStore = memory.NewFromEnv(app.Store.DB)
-		wbStore = whiteboard.New(app.Store.DB)
-	}
-	usage := app.Usage
-	if usage == nil && app.GlobalHome != "" {
-		usage = loadUsageGuard(app.GlobalHome, errOut)
+	if s.deps.Store != nil && s.deps.Store.DB != nil {
+		memStore = memory.NewFromEnv(s.deps.Store.DB)
+		wbStore = whiteboard.New(s.deps.Store.DB)
 	}
 	sup := engine.New(engine.Deps{
-		Store:      app.Store,
-		Blobs:      app.Blobs,
+		Store:      s.deps.Store,
+		Blobs:      s.deps.Blobs,
 		Recorder:   rec,
 		Bus:        bus,
-		Registry:   app.Registry,
+		Registry:   s.deps.Registry,
 		Memory:     memStore,
 		Whiteboard: wbStore,
-		Usage:      usage,
+		Usage:      s.resolveUsageGuard(),
 	})
 
-	runCtx, cancelRun := context.WithCancel(serverCtx)
+	runCtx, cancelRun := context.WithCancel(s.ctx)
 	runReq := engine.RunRequest{
 		Goal:        goal,
 		WorkerName:  worker,
@@ -251,28 +296,26 @@ func handleWebRunLaunch(
 		Surface:     principal.SurfaceWeb,
 		MaxSubtasks: req.MaxSubtasks,
 		Workdir:     workdir,
-		Env:         app.ProjectSubtaskEnv(),
-		HITL:        &hitl.Gate{StateDir: app.StateDir, ForceAsync: true, Stderr: io.Discard},
+		Env:         s.deps.SubtaskEnv,
+		HITL:        &hitl.Gate{StateDir: s.deps.StateDir, ForceAsync: true, Stderr: io.Discard},
 	}
 	if req.Isolate {
 		runReq.Isolation = engine.Isolation{Mode: engine.IsolationWorktree}
 	}
 
-	preamble, err := applyOrchestrationPreamble(runCtx, orchestrationPreambleConfig{
-		App:           app,
-		Bus:           bus,
-		Recorder:      rec,
-		Cancel:        cancelRun,
-		Workdir:       workdir,
-		Mode:          modeProf,
-		ModePreloaded: true,
-		HITL:          runReq.HITL,
-		ErrOut:        errOut,
-	}, forRunRequest(&runReq))
+	cleanupRun, err := s.configureRun(runCtx, &runReq, RunConfigOptions{
+		Bus:      bus,
+		Recorder: rec,
+		Cancel:   cancelRun,
+		Workdir:  workdir,
+		Mode:     modeProf,
+		HITL:     runReq.HITL,
+		ErrOut:   s.errOut(),
+	})
 	if err != nil {
 		cancelRun()
 		bus.Shutdown()
-		activeRuns.releaseSlot()
+		s.activeRuns.ReleaseSlot()
 		writeJSONError(w, http.StatusInternalServerError, "orchestration setup failed: "+err.Error())
 		return
 	}
@@ -302,7 +345,7 @@ func handleWebRunLaunch(
 			stillRunning := !finished
 			stateMu.Unlock()
 			if stillRunning {
-				activeRuns.register(&webActiveRun{
+				s.activeRuns.Register(&ActiveRun{
 					SessionID: id,
 					Goal:      goal,
 					Worker:    worker,
@@ -320,7 +363,7 @@ func handleWebRunLaunch(
 			if ev.SessionID != "" {
 				recordSID(ev.SessionID)
 			}
-			hub.notify()
+			s.hub.Notify()
 		}
 	}()
 
@@ -331,13 +374,13 @@ func handleWebRunLaunch(
 			sid := createdID
 			stateMu.Unlock()
 			if sid != "" {
-				activeRuns.unregister(sid)
+				s.activeRuns.Unregister(sid)
 			}
-			preamble.Close()
+			cleanupRun()
 			cancelRun()
 			bus.Shutdown()
-			activeRuns.releaseSlot()
-			hub.notify()
+			s.activeRuns.ReleaseSlot()
+			s.hub.Notify()
 		}()
 		res, rerr := sup.Run(runCtx, runReq)
 		if res.SessionID != "" {
@@ -361,35 +404,29 @@ func handleWebRunLaunch(
 		})
 	case rerr := <-earlyErrCh:
 		writeJSONError(w, http.StatusInternalServerError, "run launch failed: "+rerr.Error())
-	case <-time.After(webRunStartTimeout):
+	case <-time.After(runStartTimeout):
 		cancelRun()
 		writeJSONError(w, http.StatusServiceUnavailable, "timed out waiting for run session to start")
 	}
 }
 
-func handleWebRunCancel(
-	w http.ResponseWriter,
-	r *http.Request,
-	app *App,
-	hub *webNotifyHub,
-	activeRuns *webActiveRunRegistry,
-) {
-	if !isSameOriginLocalRequest(r) {
+func (s *Server) handleRunCancel(w http.ResponseWriter, r *http.Request) {
+	if !IsSameOriginLocalRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
 	rawID := strings.TrimSpace(r.PathValue("id"))
-	if !isSafeHITLID(rawID) {
+	if !isSafeID(rawID) {
 		writeJSONError(w, http.StatusBadRequest, "invalid session id")
 		return
 	}
 	targetID := rawID
-	if !activeRuns.cancel(targetID) {
-		if app != nil && app.Store != nil {
-			if resolved, err := app.Store.ResolveSessionID(rawID); err == nil {
+	if !s.activeRuns.Cancel(targetID) {
+		if s.deps.Store != nil {
+			if resolved, err := s.deps.Store.ResolveSessionID(rawID); err == nil {
 				targetID = resolved
-				if activeRuns.cancel(targetID) {
-					hub.notify()
+				if s.activeRuns.Cancel(targetID) {
+					s.hub.Notify()
 					writeJSONRedacted(w, http.StatusOK, map[string]any{
 						"ok":         true,
 						"session_id": targetID,
@@ -402,7 +439,7 @@ func handleWebRunCancel(
 		writeJSONError(w, http.StatusNotFound, "session is not actively running under this server")
 		return
 	}
-	hub.notify()
+	s.hub.Notify()
 	writeJSONRedacted(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"session_id": targetID,
@@ -413,15 +450,16 @@ func handleWebRunCancel(
 // ---------------------------------------------------------------------------
 // Steer Static Check
 
-type webSteerDiag struct {
+// SteerDiag describes a single syntax or semantic diagnostic from POST /api/missions/check.
+type SteerDiag struct {
 	Severity string `json:"severity"`
 	Message  string `json:"message"`
 	Line     int    `json:"line,omitempty"`
 	Col      int    `json:"col,omitempty"`
 }
 
-func handleWebMissionCheck(w http.ResponseWriter, r *http.Request) {
-	if !isSameOriginLocalRequest(r) {
+func handleMissionCheck(w http.ResponseWriter, r *http.Request) {
+	if !IsSameOriginLocalRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
@@ -449,7 +487,7 @@ func handleWebMissionCheck(w http.ResponseWriter, r *http.Request) {
 
 	prog, parseDiag := steer.Parse(name, req.Source)
 	if parseDiag != nil {
-		out := []webSteerDiag{{
+		out := []SteerDiag{{
 			Severity: "error",
 			Message:  parseDiag.Msg,
 			Line:     parseDiag.Pos.Line,
@@ -465,7 +503,7 @@ func handleWebMissionCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	diags := steer.Check(prog, req.Source)
-	out := make([]webSteerDiag, 0, len(diags))
+	out := make([]SteerDiag, 0, len(diags))
 	errCount, warnCount := 0, 0
 	for _, d := range diags {
 		sev := "error"
@@ -475,7 +513,7 @@ func handleWebMissionCheck(w http.ResponseWriter, r *http.Request) {
 		} else {
 			errCount++
 		}
-		out = append(out, webSteerDiag{
+		out = append(out, SteerDiag{
 			Severity: sev,
 			Message:  d.Msg,
 			Line:     d.Pos.Line,

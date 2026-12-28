@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/provider"
 )
 
@@ -16,18 +17,22 @@ import (
 // Board.Insert.
 type Gatherer struct {
 	Registry *provider.Registry
+	// Usage, when set, enforces user-level spend caps (BeforeCall) and records
+	// token/USD consumption (AfterCall) around each gatherer invocation.
+	Usage engine.UsageHook
 }
 
 // GatherRequest configures one gather call.
 type GatherRequest struct {
-	WorkerName string        // provider to invoke; defaults to "gemini" because of its context-window advantage
-	Goal       string        // optional extra steering ("focus on test coverage", etc.)
-	Workdir    string        // exposed to the worker
-	Env        []string      // extra env (e.g. UTA_PROJECT_ROOT)
-	Timeout    time.Duration // per-call timeout; default 10m
-	MaxIdeas   int           // hard cap on the number of ideas returned; default 15
-	Tags       []string      // tags applied to every produced idea
-	Existing   []*Idea       // already-known ideas; the gatherer is told to avoid duplicates
+	WorkerName string           // provider to invoke; defaults to "gemini" because of its context-window advantage
+	Goal       string           // optional extra steering ("focus on test coverage", etc.)
+	Workdir    string           // exposed to the worker
+	Env        []string         // extra env (e.g. UTA_PROJECT_ROOT)
+	Timeout    time.Duration    // per-call timeout; default 10m
+	MaxIdeas   int              // hard cap on the number of ideas returned; default 15
+	Tags       []string         // tags applied to every produced idea
+	Existing   []*Idea          // already-known ideas; the gatherer is told to avoid duplicates
+	Usage      engine.UsageHook // optional per-request spend tracker override (falls back to Gatherer.Usage)
 }
 
 // GatherResult is what the gatherer returns. Ideas are NOT yet persisted —
@@ -105,21 +110,49 @@ func (g *Gatherer) Run(ctx context.Context, req GatherRequest) (*GatherResult, e
 	}
 	prompt := fmt.Sprintf(gatherPrompt, workdir, extraGoal, req.MaxIdeas, renderExisting(req.Existing))
 
+	usage := req.Usage
+	if usage == nil {
+		usage = g.Usage
+	}
+	if usage != nil {
+		if limitErr := usage.BeforeCall(ctx, prov.Name()); limitErr != nil {
+			return nil, fmt.Errorf("gatherer call: %w", limitErr)
+		}
+	}
+
 	subCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 
 	events := make(chan provider.Event, 64)
+	drainDone := make(chan struct{})
 	go func() {
 		for range events {
 		}
+		close(drainDone)
 	}() // drain — caller doesn't subscribe; bus integration is a v0.6.x stretch
 
 	result, err := prov.RunHeadless(subCtx, prompt, provider.RunOptions{
 		Workdir: workdir,
 		Env:     req.Env,
 		Timeout: req.Timeout,
+		Role:    provider.RoleWorker,
 	}, events)
 	close(events)
+	<-drainDone
+
+	if usage != nil && (result.TokensIn > 0 || result.TokensOut > 0 || result.ApproxUSDCents > 0 || result.ExactUSD > 0) {
+		usage.AfterCall(ctx, engine.UsageRecord{
+			Ts:        time.Now(),
+			Provider:  prov.Name(),
+			Role:      provider.RoleWorker,
+			SessionID: result.SessionID,
+			TokensIn:  result.TokensIn,
+			TokensOut: result.TokensOut,
+			USDCents:  result.ApproxUSDCents,
+			USD:       result.ExactUSD,
+			Err:       err,
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("gatherer call: %w", err)
 	}

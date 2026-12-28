@@ -1,4 +1,4 @@
-package cli
+package web
 
 import (
 	"bytes"
@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/unleashtheagents/uta/internal/redact"
@@ -24,10 +23,15 @@ const maxWorktreeDiffBytes = 256 * 1024 // 256 KiB cap for diff responses
 
 var safeWorktreeIDRe = regexp.MustCompile(`^wt-[0-9a-f]{12}$`)
 
-// ---------------------------------------------------------------------------
-// Worktrees & Checkpoints
+func (s *Server) registerWorktreeRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/worktrees", s.handleWorktreesList)
+	mux.HandleFunc("GET /api/worktrees/{id}/diff", s.handleWorktreeDiff)
+	mux.HandleFunc("POST /api/worktrees/{id}/integrate", s.handleWorktreeIntegrate)
+	mux.HandleFunc("POST /api/worktrees/{id}/discard", s.handleWorktreeDiscard)
+}
 
-type webWorktreeRow struct {
+// WorktreeRow describes one git worktree returned by GET /api/worktrees.
+type WorktreeRow struct {
 	ID           string `json:"id"`
 	Path         string `json:"path"`
 	Branch       string `json:"branch"`
@@ -39,7 +43,8 @@ type webWorktreeRow struct {
 	Deletions    int    `json:"deletions"`
 }
 
-type webWorktreeDiffFile struct {
+// WorktreeDiffFile summarizes per-file line additions/deletions in a worktree diff.
+type WorktreeDiffFile struct {
 	Path      string `json:"path"`
 	Additions int    `json:"additions"`
 	Deletions int    `json:"deletions"`
@@ -64,16 +69,16 @@ func runGit(ctx context.Context, dir string, args ...string) ([]byte, string, er
 	return stdout.Bytes(), strings.TrimSpace(stderr.String()), err
 }
 
-func listGitWorktrees(ctx context.Context, workdir string) (bool, []webWorktreeRow) {
+func listGitWorktrees(ctx context.Context, workdir string) (bool, []WorktreeRow) {
 	if strings.TrimSpace(workdir) == "" {
-		return false, []webWorktreeRow{}
+		return false, []WorktreeRow{}
 	}
 	if _, err := exec.LookPath("git"); err != nil {
-		return false, []webWorktreeRow{}
+		return false, []WorktreeRow{}
 	}
 	topOut, _, err := runGit(ctx, workdir, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return false, []webWorktreeRow{}
+		return false, []WorktreeRow{}
 	}
 	mainTop := strings.TrimSpace(string(topOut))
 	if resolved, rerr := filepath.EvalSymlinks(mainTop); rerr == nil {
@@ -82,17 +87,17 @@ func listGitWorktrees(ctx context.Context, workdir string) (bool, []webWorktreeR
 
 	out, _, err := runGit(ctx, workdir, "worktree", "list", "--porcelain")
 	if err != nil {
-		return false, []webWorktreeRow{}
+		return false, []WorktreeRow{}
 	}
 
 	blocks := strings.Split(strings.TrimSpace(string(out)), "\n\n")
-	rows := make([]webWorktreeRow, 0, len(blocks))
+	rows := make([]WorktreeRow, 0, len(blocks))
 	for i, blk := range blocks {
 		blk = strings.TrimSpace(blk)
 		if blk == "" {
 			continue
 		}
-		var wt webWorktreeRow
+		var wt WorktreeRow
 		for _, line := range strings.Split(blk, "\n") {
 			switch {
 			case strings.HasPrefix(line, "worktree "):
@@ -158,8 +163,8 @@ func inspectWorktreeStats(ctx context.Context, wtPath string) (dirty bool, files
 	return dirty, filesChanged, additions, deletions
 }
 
-func parseGitNumstat(raw string) []webWorktreeDiffFile {
-	out := []webWorktreeDiffFile{}
+func parseGitNumstat(raw string) []WorktreeDiffFile {
+	out := []WorktreeDiffFile{}
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimRight(line, "\r")
 		if line == "" {
@@ -171,7 +176,7 @@ func parseGitNumstat(raw string) []webWorktreeDiffFile {
 		}
 		adds, _ := strconv.Atoi(parts[0])
 		dels, _ := strconv.Atoi(parts[1])
-		out = append(out, webWorktreeDiffFile{
+		out = append(out, WorktreeDiffFile{
 			Path:      parts[2],
 			Additions: adds,
 			Deletions: dels,
@@ -180,7 +185,7 @@ func parseGitNumstat(raw string) []webWorktreeDiffFile {
 	return out
 }
 
-func findWorktreeByID(ctx context.Context, workdir, id string) (target *webWorktreeRow, main *webWorktreeRow, available bool) {
+func findWorktreeByID(ctx context.Context, workdir, id string) (target *WorktreeRow, main *WorktreeRow, available bool) {
 	if !safeWorktreeIDRe.MatchString(id) {
 		return nil, nil, true
 	}
@@ -214,17 +219,17 @@ func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
 	return cut, true
 }
 
-func handleWebWorktreesList(w http.ResponseWriter, r *http.Request, app *App) {
-	avail, rows := listGitWorktrees(r.Context(), webWorkdir(app))
+func (s *Server) handleWorktreesList(w http.ResponseWriter, r *http.Request) {
+	avail, rows := listGitWorktrees(r.Context(), s.workdir())
 	writeJSONRedacted(w, http.StatusOK, map[string]any{
 		"available": avail,
 		"worktrees": rows,
 	})
 }
 
-func handleWebWorktreeDiff(w http.ResponseWriter, r *http.Request, app *App) {
+func (s *Server) handleWorktreeDiff(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	target, _, avail := findWorktreeByID(r.Context(), webWorkdir(app), id)
+	target, _, avail := findWorktreeByID(r.Context(), s.workdir(), id)
 	if !avail || target == nil {
 		writeJSONError(w, http.StatusNotFound, "worktree not found")
 		return
@@ -251,7 +256,7 @@ func handleWebWorktreeDiff(w http.ResponseWriter, r *http.Request, app *App) {
 				p := strings.TrimSpace(strings.TrimPrefix(line, "?? "))
 				if p != "" && !seen[p] {
 					seen[p] = true
-					files = append(files, webWorktreeDiffFile{Path: p})
+					files = append(files, WorktreeDiffFile{Path: p})
 				}
 			}
 		}
@@ -270,13 +275,13 @@ func handleWebWorktreeDiff(w http.ResponseWriter, r *http.Request, app *App) {
 	})
 }
 
-func handleWebWorktreeIntegrate(w http.ResponseWriter, r *http.Request, app *App, hub *webNotifyHub) {
-	if !isSameOriginLocalRequest(r) {
+func (s *Server) handleWorktreeIntegrate(w http.ResponseWriter, r *http.Request) {
+	if !IsSameOriginLocalRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	target, mainWT, avail := findWorktreeByID(r.Context(), webWorkdir(app), id)
+	target, mainWT, avail := findWorktreeByID(r.Context(), s.workdir(), id)
 	if !avail || target == nil {
 		writeJSONError(w, http.StatusNotFound, "worktree not found")
 		return
@@ -322,7 +327,7 @@ func handleWebWorktreeIntegrate(w http.ResponseWriter, r *http.Request, app *App
 		return
 	}
 
-	hub.notify()
+	s.hub.Notify()
 	writeJSONRedacted(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"id":     target.ID,
@@ -333,8 +338,8 @@ func handleWebWorktreeIntegrate(w http.ResponseWriter, r *http.Request, app *App
 	})
 }
 
-func handleWebWorktreeDiscard(w http.ResponseWriter, r *http.Request, app *App, hub *webNotifyHub) {
-	if !isSameOriginLocalRequest(r) {
+func (s *Server) handleWorktreeDiscard(w http.ResponseWriter, r *http.Request) {
+	if !IsSameOriginLocalRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
@@ -349,7 +354,7 @@ func handleWebWorktreeDiscard(w http.ResponseWriter, r *http.Request, app *App, 
 	}
 
 	id := strings.TrimSpace(r.PathValue("id"))
-	target, mainWT, avail := findWorktreeByID(r.Context(), webWorkdir(app), id)
+	target, mainWT, avail := findWorktreeByID(r.Context(), s.workdir(), id)
 	if !avail || target == nil {
 		writeJSONError(w, http.StatusNotFound, "worktree not found")
 		return
@@ -367,7 +372,7 @@ func handleWebWorktreeDiscard(w http.ResponseWriter, r *http.Request, app *App, 
 		return
 	}
 
-	runDir := webWorkdir(app)
+	runDir := s.workdir()
 	if mainWT != nil && mainWT.Path != "" {
 		runDir = mainWT.Path
 	}
@@ -390,61 +395,11 @@ func handleWebWorktreeDiscard(w http.ResponseWriter, r *http.Request, app *App, 
 		return
 	}
 
-	hub.notify()
+	s.hub.Notify()
 	writeJSONRedacted(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"id":     target.ID,
 		"branch": target.Branch,
 		"status": "discarded",
-	})
-}
-
-type webCheckpointRow struct {
-	ID        int64     `json:"id"`
-	SessionID string    `json:"session_id"`
-	SubtaskID string    `json:"subtask_id,omitempty"`
-	Seq       int64     `json:"seq"`
-	Ts        time.Time `json:"ts"`
-	Tool      string    `json:"tool"`
-	Path      string    `json:"path"`
-	Workdir   string    `json:"workdir"`
-	Existed   bool      `json:"existed"`
-	BeforeRef string    `json:"before_ref,omitempty"`
-}
-
-func handleWebSessionCheckpoints(w http.ResponseWriter, r *http.Request, app *App) {
-	rawID := strings.TrimSpace(r.PathValue("id"))
-	if !isSafeHITLID(rawID) {
-		writeJSONError(w, http.StatusBadRequest, "invalid session id")
-		return
-	}
-	resolvedID, err := app.Store.ResolveSessionID(rawID)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, err.Error())
-		return
-	}
-	cps, err := app.Store.ListFileCheckpoints(resolvedID)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	rows := make([]webCheckpointRow, 0, len(cps))
-	for _, cp := range cps {
-		rows = append(rows, webCheckpointRow{
-			ID:        cp.ID,
-			SessionID: cp.SessionID,
-			SubtaskID: cp.SubtaskID,
-			Seq:       cp.Seq,
-			Ts:        cp.Ts,
-			Tool:      cp.Tool,
-			Path:      cp.Path,
-			Workdir:   cp.Workdir,
-			Existed:   cp.Existed,
-			BeforeRef: cp.BeforeRef,
-		})
-	}
-	writeJSONRedacted(w, http.StatusOK, map[string]any{
-		"session_id":  resolvedID,
-		"checkpoints": rows,
 	})
 }

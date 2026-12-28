@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,8 +12,10 @@ import (
 	"time"
 
 	"github.com/unleashtheagents/uta/internal/config"
+	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/optimize"
 	"github.com/unleashtheagents/uta/internal/profile"
+	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
 )
 
@@ -284,5 +287,84 @@ cases:
 		if !c.Measured || c.PassRate != 1.0 {
 			t.Errorf("expected measured PassRate=1.0 for candidate %s, got %+v", c.ID, c)
 		}
+	}
+}
+
+type optimizeUsageHookStub struct {
+	beforeErr error
+	before    []string
+	after     []engine.UsageRecord
+}
+
+func (h *optimizeUsageHookStub) BeforeCall(_ context.Context, name string) error {
+	h.before = append(h.before, name)
+	return h.beforeErr
+}
+
+func (h *optimizeUsageHookStub) AfterCall(_ context.Context, rec engine.UsageRecord) {
+	h.after = append(h.after, rec)
+}
+
+type optimizeReflectProviderStub struct {
+	name   string
+	called int
+	opts   provider.RunOptions
+}
+
+func (p *optimizeReflectProviderStub) Name() string { return p.name }
+func (p *optimizeReflectProviderStub) Detect(context.Context) provider.Detection {
+	return provider.Detection{Available: true}
+}
+func (p *optimizeReflectProviderStub) RunHeadless(_ context.Context, _ string, opts provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+	p.called++
+	p.opts = opts
+	return provider.RunResult{
+		FinalText:      "reflected advice",
+		SessionID:      "opt-sess-1",
+		TokensIn:       120,
+		TokensOut:      80,
+		ApproxUSDCents: 3,
+		ExactUSD:       0.025,
+	}, nil
+}
+
+func TestMakeProviderReflectFunc_EnforcesUsageBeforeAndAfterCall(t *testing.T) {
+	// 1. BeforeCall refusal blocks provider execution and preserves ErrQuota.
+	provBlocked := &optimizeReflectProviderStub{name: "nebius"}
+	hookBlocked := &optimizeUsageHookStub{beforeErr: provider.ErrQuota}
+	fnBlocked := makeProviderReflectFunc(provBlocked, t.TempDir(), hookBlocked, nil, nil)
+	if _, err := fnBlocked(context.Background(), "reflect"); !errors.Is(err, provider.ErrQuota) {
+		t.Fatalf("expected ErrQuota when BeforeCall blocks, got %v", err)
+	}
+	if provBlocked.called != 0 {
+		t.Fatalf("provider must not be invoked when BeforeCall fails, called=%d", provBlocked.called)
+	}
+	if len(hookBlocked.before) != 1 || hookBlocked.before[0] != "nebius" {
+		t.Errorf("BeforeCall args = %v", hookBlocked.before)
+	}
+
+	// 2. Allowed call records AfterCall usage and forwards env + role.
+	provOK := &optimizeReflectProviderStub{name: "nebius"}
+	hookOK := &optimizeUsageHookStub{}
+	fnOK := makeProviderReflectFunc(provOK, t.TempDir(), hookOK, nil, []string{"UTA_PROJECT_ROOT=/tmp/p"})
+	out, err := fnOK(context.Background(), "reflect")
+	if err != nil {
+		t.Fatalf("reflect call failed: %v", err)
+	}
+	if out != "reflected advice" {
+		t.Errorf("out = %q", out)
+	}
+	if provOK.opts.Role != provider.RoleSynthesis {
+		t.Errorf("Role = %q, want synthesis", provOK.opts.Role)
+	}
+	if !containsString(provOK.opts.Env, "UTA_PROJECT_ROOT=/tmp/p") {
+		t.Errorf("Env missing project root: %v", provOK.opts.Env)
+	}
+	if len(hookOK.after) != 1 {
+		t.Fatalf("AfterCall count = %d, want 1", len(hookOK.after))
+	}
+	rec := hookOK.after[0]
+	if rec.Provider != "nebius" || rec.TokensIn != 120 || rec.TokensOut != 80 || rec.USDCents != 3 || rec.USD != 0.025 {
+		t.Errorf("unexpected UsageRecord: %+v", rec)
 	}
 }

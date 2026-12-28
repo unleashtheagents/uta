@@ -13,10 +13,13 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
+	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/improve"
+	"github.com/unleashtheagents/uta/internal/policy"
 	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/steer"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 )
@@ -512,5 +515,407 @@ func TestRunRetrospectiveCheck_TriggersOnFailedSessionAndResolvesInheritedWorker
 	}
 	if len(retros) != 1 {
 		t.Fatalf("retrospectives count = %d, want 1", len(retros))
+	}
+}
+
+func TestApplyOrchestrationPreamble_SetCapabilityRulesEnforcedSynchronously(t *testing.T) {
+	app := newPreambleTestApp(t)
+	if err := policy.Save(policy.ProjectFile(app.ProjectRoot), policy.File{
+		Allow: []string{"write_file", "edit_file", "run_command"},
+	}); err != nil {
+		t.Fatalf("policy.Save: %v", err)
+	}
+
+	auditMode := &profile.MissionProfile{
+		Name:         "audit-readonly",
+		AllowedTools: []string{"Read", "read_file", "run_command(go vet*)"},
+		DeniedTools:  []string{"write_file(.env*)", "Bash(rm -rf *)"},
+	}
+
+	runReq := engine.RunRequest{
+		Workdir:         app.ProjectRoot,
+		PreApproveTools: []string{"*"},
+	}
+	res, err := applyOrchestrationPreamble(context.Background(), orchestrationPreambleConfig{
+		App:           app,
+		Workdir:       app.ProjectRoot,
+		Mode:          auditMode,
+		ModePreloaded: true,
+		AutoApprove:   true, // -y must NEVER override profile AllowedTools / DeniedTools
+		Stdin:         strings.NewReader(""),
+		ErrOut:        &bytes.Buffer{},
+	}, forRunRequest(&runReq))
+	if err != nil {
+		t.Fatalf("applyOrchestrationPreamble: %v", err)
+	}
+	defer res.Close()
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		tool      string
+		args      string
+		wantAllow bool
+		wantSrc   string
+	}{
+		{"write blocked by allow-list", "write_file", `{"path":"main.go","content":"x"}`, false, "profile"},
+		{"edit blocked by allow-list", "edit_file", `{"path":"main.go","target":"a","replacement":"b"}`, false, "profile"},
+		{"multiline rm blocked by deny-list", "run_command", `{"command":"rm -rf /tmp/x\necho ok"}`, false, "profile"},
+		{"go vet permitted", "run_command", `{"command":"go vet ./..."}`, true, ""},
+		{"read_file permitted", "read_file", `{"path":"main.go"}`, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := runReq.ToolGate.Check(ctx, provider.ToolRequest{
+				SessionID: "s1", SubtaskID: "sub1", Tool: tc.tool, Arguments: tc.args, Isolated: true,
+			})
+			if err != nil {
+				t.Fatalf("Check(%s): %v", tc.tool, err)
+			}
+			if d.Allow != tc.wantAllow {
+				t.Fatalf("Check(%s) Allow=%v, want %v (decision=%+v)", tc.tool, d.Allow, tc.wantAllow, d)
+			}
+			if tc.wantSrc != "" && d.Source != tc.wantSrc {
+				t.Fatalf("Check(%s) Source=%q, want %q", tc.tool, d.Source, tc.wantSrc)
+			}
+		})
+	}
+
+	// Deny-only profile still blocks canonicalized path escapes even with -y + policy allow.
+	denyOnly := &profile.MissionProfile{
+		Name:        "deny-env",
+		DeniedTools: []string{"write_file(.env*)"},
+	}
+	denyReq := engine.RunRequest{Workdir: app.ProjectRoot, PreApproveTools: []string{"*"}}
+	denyRes, err := applyOrchestrationPreamble(context.Background(), orchestrationPreambleConfig{
+		App:           app,
+		Workdir:       app.ProjectRoot,
+		Mode:          denyOnly,
+		ModePreloaded: true,
+		AutoApprove:   true,
+		Stdin:         strings.NewReader(""),
+		ErrOut:        &bytes.Buffer{},
+	}, forRunRequest(&denyReq))
+	if err != nil {
+		t.Fatalf("deny-only preamble: %v", err)
+	}
+	defer denyRes.Close()
+
+	for _, p := range []string{`{"path":"./.env","content":"K=1"}`, `{"path":"sub/../.env.local","content":"K=1"}`} {
+		d, err := denyReq.ToolGate.Check(ctx, provider.ToolRequest{
+			SessionID: "s1", SubtaskID: "sub1", Tool: "write_file", Arguments: p, Isolated: true,
+		})
+		if err != nil {
+			t.Fatalf("Check(%s): %v", p, err)
+		}
+		if d.Allow || d.Source != "profile" {
+			t.Fatalf("expected profile deny for %s, got %+v", p, d)
+		}
+	}
+	if d, err := denyReq.ToolGate.Check(ctx, provider.ToolRequest{
+		SessionID: "s1", SubtaskID: "sub1", Tool: "write_file", Arguments: `{"path":"main.go","content":"ok"}`, Isolated: true,
+	}); err != nil || !d.Allow {
+		t.Fatalf("expected main.go allowed under deny-only profile, got %+v err=%v", d, err)
+	}
+}
+
+func TestApplyOrchestrationPreamble_ForMissionRequest(t *testing.T) {
+	app := newPreambleTestApp(t)
+	if err := policy.Save(policy.ProjectFile(app.ProjectRoot), policy.File{
+		Allow: []string{"write_file", "run_command"},
+	}); err != nil {
+		t.Fatalf("policy.Save: %v", err)
+	}
+
+	prog, pd := steer.Parse("raise.steer", `
+agent fn deploy(q: Text) -> Text
+  prompt """DEPLOY ${q}"""
+
+mission raise {
+  policy dev
+  budget 10k tokens
+  with cap "Bash(git push*)" from policy release {
+    let out = deploy("v2")
+  }
+  emit out
+}
+`)
+	if pd != nil {
+		t.Fatalf("steer.Parse: %s", pd.Render())
+	}
+
+	pol := &profile.MissionProfile{
+		Name:         "dev",
+		AllowedTools: []string{"read_file"},
+		DeniedTools:  []string{"write_file(.env*)"},
+	}
+	mode := &profile.MissionProfile{
+		Name:        "ops-mode",
+		Env:         map[string]string{"OPS_ENV": "active"},
+		DeniedTools: []string{"Bash(rm -rf *)"},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bus := trajectory.NewBus()
+	defer bus.Shutdown()
+
+	req := engine.MissionRequest{
+		Program: prog,
+		Workdir: app.ProjectRoot,
+		Policy:  pol,
+	}
+	res, err := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+		App:           app,
+		Bus:           bus,
+		Recorder:      trajectory.NewRecorder(app.Store),
+		Cancel:        cancel,
+		Workdir:       app.ProjectRoot,
+		Mode:          mode,
+		ModePreloaded: true,
+		Surface:       principal.SurfaceShell,
+		PreApprove:    []string{"read_file", "write_file"},
+		Stdin:         strings.NewReader(""),
+		ErrOut:        &bytes.Buffer{},
+	}, forMissionRequest(&req))
+	if err != nil {
+		t.Fatalf("forMissionRequest preamble: %v", err)
+	}
+	defer res.Close()
+
+	if req.ModeName != "ops-mode" {
+		t.Errorf("ModeName = %q, want ops-mode", req.ModeName)
+	}
+	if !containsString(req.Env, "OPS_ENV=active") {
+		t.Errorf("Env missing OPS_ENV=active: %v", req.Env)
+	}
+	if req.Surface != principal.SurfaceShell {
+		t.Errorf("Surface = %q, want %q", req.Surface, principal.SurfaceShell)
+	}
+	// Default *hitl.Gate must populate HITLStateDir while keeping req.HITL nil
+	// so `gate human` suspends with ErrMissionSuspended.
+	if req.HITL != nil {
+		t.Errorf("MissionRequest.HITL must stay nil for default gate suspension, got %T", req.HITL)
+	}
+	if req.HITLStateDir != app.StateDir {
+		t.Errorf("HITLStateDir = %q, want %q", req.HITLStateDir, app.StateDir)
+	}
+	if res.Sentinel == nil {
+		t.Fatal("expected Sentinel to be started")
+	}
+	if req.ToolGate == nil {
+		t.Fatal("expected MissionRequest.ToolGate to be wired")
+	}
+
+	// Capability rules combine Policy.AllowedTools + CapRaises + mode.DeniedTools.
+	if d, _ := req.ToolGate.Check(ctx, provider.ToolRequest{Tool: "read_file", Arguments: `{"path":"a.go"}`, Isolated: true}); !d.Allow {
+		t.Errorf("read_file should be allowed: %+v", d)
+	}
+	if d, _ := req.ToolGate.Check(ctx, provider.ToolRequest{Tool: "run_command", Arguments: `{"command":"git push origin main"}`, Isolated: true}); !d.Allow {
+		t.Errorf("with-cap raised Bash(git push*) should be allowed: %+v", d)
+	}
+	if d, _ := req.ToolGate.Check(ctx, provider.ToolRequest{Tool: "write_file", Arguments: `{"path":"a.go","content":"x"}`, Isolated: true}); d.Allow || d.Source != "profile" {
+		t.Errorf("write_file not in Policy.AllowedTools must be denied by profile: %+v", d)
+	}
+	if d, _ := req.ToolGate.Check(ctx, provider.ToolRequest{Tool: "run_command", Arguments: `{"command":"rm -rf /tmp/x"}`, Isolated: true}); d.Allow || d.Source != "profile" {
+		t.Errorf("mode-denied rm -rf must be denied by profile: %+v", d)
+	}
+
+	// Explicit non-*hitl.Gate approver (e.g. StaticApprover) IS attached to MissionRequest.HITL.
+	staticReq := engine.MissionRequest{Workdir: app.ProjectRoot}
+	staticRes, err := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+		App:           app,
+		Workdir:       app.ProjectRoot,
+		ModePreloaded: true,
+		HITL:          &hitl.StaticApprover{Approve: true},
+		Stdin:         strings.NewReader(""),
+		ErrOut:        &bytes.Buffer{},
+	}, forMissionRequest(&staticReq))
+	if err != nil {
+		t.Fatalf("static HITL mission preamble: %v", err)
+	}
+	defer staticRes.Close()
+	if staticReq.HITL == nil {
+		t.Errorf("expected explicit StaticApprover to be attached to MissionRequest.HITL")
+	}
+
+	// Disjoint Policy.AllowedTools and mode.AllowedTools must fail closed.
+	disjointReq := engine.MissionRequest{
+		Workdir: app.ProjectRoot,
+		Policy:  &profile.MissionProfile{Name: "p1", AllowedTools: []string{"read_file"}},
+	}
+	disjointRes, err := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+		App:           app,
+		Workdir:       app.ProjectRoot,
+		Mode:          &profile.MissionProfile{Name: "m2", AllowedTools: []string{"write_file"}},
+		ModePreloaded: true,
+		Stdin:         strings.NewReader(""),
+		ErrOut:        &bytes.Buffer{},
+	}, forMissionRequest(&disjointReq))
+	if err != nil {
+		t.Fatalf("disjoint mission preamble: %v", err)
+	}
+	defer disjointRes.Close()
+	if d, _ := disjointReq.ToolGate.Check(ctx, provider.ToolRequest{Tool: "read_file", Arguments: `{"path":"a.go"}`, Isolated: true}); d.Allow || d.Source != "profile" {
+		t.Errorf("disjoint policy+mode allow-lists must fail closed for read_file, got %+v", d)
+	}
+	if d, _ := disjointReq.ToolGate.Check(ctx, provider.ToolRequest{Tool: "write_file", Arguments: `{"path":"a.go"}`, Isolated: true}); d.Allow || d.Source != "profile" {
+		t.Errorf("disjoint policy+mode allow-lists must fail closed for write_file, got %+v", d)
+	}
+}
+
+func TestApplyOrchestrationPreamble_ForDiscussionRequest(t *testing.T) {
+	app := newPreambleTestApp(t)
+	mode := &profile.MissionProfile{
+		Name:         "debate-mode",
+		Env:          map[string]string{"DEBATE_FLAG": "yes"},
+		AllowedTools: []string{"read_file"},
+		DeniedTools:  []string{"Bash(rm *)"},
+		Policies: profile.Policies{
+			TokenBudget:       50000,
+			PerCallBudget:     10000,
+			DollarBudgetCents: 250,
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bus := trajectory.NewBus()
+	defer bus.Shutdown()
+
+	req := engine.DiscussionRequest{
+		Topic:   "Monolith vs microservices",
+		Workdir: app.ProjectRoot,
+	}
+	res, err := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+		App:           app,
+		Bus:           bus,
+		Recorder:      trajectory.NewRecorder(app.Store),
+		Cancel:        cancel,
+		Workdir:       app.ProjectRoot,
+		Mode:          mode,
+		ModePreloaded: true,
+		Stdin:         strings.NewReader(""),
+		ErrOut:        &bytes.Buffer{},
+	}, forDiscussionRequest(&req))
+	if err != nil {
+		t.Fatalf("forDiscussionRequest preamble: %v", err)
+	}
+	defer res.Close()
+
+	if req.ModeName != "debate-mode" {
+		t.Errorf("ModeName = %q, want debate-mode", req.ModeName)
+	}
+	if !containsString(req.Env, "DEBATE_FLAG=yes") {
+		t.Errorf("Env missing DEBATE_FLAG=yes: %v", req.Env)
+	}
+	if req.MaxTokens != 50000 || req.PerCallMaxTokens != 10000 || req.MaxUSDCents != 250 {
+		t.Errorf("budgets = (%d, %d, %d), want (50000, 10000, 250)", req.MaxTokens, req.PerCallMaxTokens, req.MaxUSDCents)
+	}
+	if len(req.AllowedTools) != 1 || req.AllowedTools[0] != "read_file" {
+		t.Errorf("AllowedTools = %v, want [read_file]", req.AllowedTools)
+	}
+	if len(req.DeniedTools) != 1 || req.DeniedTools[0] != "Bash(rm *)" {
+		t.Errorf("DeniedTools = %v, want [Bash(rm *)]", req.DeniedTools)
+	}
+	if req.Surface != principal.SurfaceCLI {
+		t.Errorf("Surface = %q, want %q", req.Surface, principal.SurfaceCLI)
+	}
+	if res.Sentinel == nil {
+		t.Errorf("expected Sentinel to be started for discussion")
+	}
+	if res.ToolGate == nil {
+		t.Fatal("expected ToolGate to be constructed for discussion")
+	}
+	if d, _ := res.ToolGate.Check(ctx, provider.ToolRequest{Tool: "write_file", Arguments: `{"path":"a.go"}`, Isolated: true}); d.Allow || d.Source != "profile" {
+		t.Errorf("discussion ToolGate should enforce AllowedTools, got %+v", d)
+	}
+}
+
+func TestApplyOrchestrationPreamble_SurfaceDefaultAndPreservation(t *testing.T) {
+	app := newPreambleTestApp(t)
+	cfg := orchestrationPreambleConfig{
+		App:           app,
+		Workdir:       app.ProjectRoot,
+		ModePreloaded: true,
+		Stdin:         strings.NewReader(""),
+		ErrOut:        &bytes.Buffer{},
+	}
+
+	// Unset cfg.Surface + unset req.Surface defaults to principal.SurfaceCLI across all targets.
+	runReq := engine.RunRequest{Workdir: app.ProjectRoot}
+	resumeReq := engine.ResumeRequest{Workdir: app.ProjectRoot}
+	loopReq := improve.LoopRequest{Workdir: app.ProjectRoot}
+	auditReq := engine.ReflectorRequest{Workdir: app.ProjectRoot}
+	missionReq := engine.MissionRequest{Workdir: app.ProjectRoot}
+	discussReq := engine.DiscussionRequest{Workdir: app.ProjectRoot}
+
+	for name, target := range map[string]preambleTarget{
+		"run":        forRunRequest(&runReq),
+		"resume":     forResumeRequest(&resumeReq),
+		"improve":    forImproveRequest(&loopReq),
+		"audit":      forAuditRequest(&auditReq),
+		"mission":    forMissionRequest(&missionReq),
+		"discussion": forDiscussionRequest(&discussReq),
+	} {
+		res, err := applyOrchestrationPreamble(context.Background(), cfg, target)
+		if err != nil {
+			t.Fatalf("%s preamble: %v", name, err)
+		}
+		res.Close()
+		if res.Surface != principal.SurfaceCLI {
+			t.Errorf("%s res.Surface = %q, want %q", name, res.Surface, principal.SurfaceCLI)
+		}
+	}
+	for name, got := range map[string]string{
+		"run":        runReq.Surface,
+		"resume":     resumeReq.Surface,
+		"improve":    loopReq.Surface,
+		"audit":      auditReq.Surface,
+		"mission":    missionReq.Surface,
+		"discussion": discussReq.Surface,
+	} {
+		if got != principal.SurfaceCLI {
+			t.Errorf("%s req.Surface = %q, want %q", name, got, principal.SurfaceCLI)
+		}
+	}
+
+	// Pre-set req.Surface (e.g. principal.SurfaceWeb) must NOT be overwritten by default CLI surface.
+	webReq := engine.RunRequest{Workdir: app.ProjectRoot, Surface: principal.SurfaceWeb}
+	webRes, err := applyOrchestrationPreamble(context.Background(), cfg, forRunRequest(&webReq))
+	if err != nil {
+		t.Fatalf("web preamble: %v", err)
+	}
+	webRes.Close()
+	if webReq.Surface != principal.SurfaceWeb {
+		t.Errorf("pre-set Surface overwritten: got %q, want %q", webReq.Surface, principal.SurfaceWeb)
+	}
+}
+
+func TestApplyOrchestrationPreamble_ToolGateErrorNeverDiscarded(t *testing.T) {
+	app := newPreambleTestApp(t)
+	if err := os.WriteFile(policy.ProjectFile(app.ProjectRoot), []byte("allow: [unclosed\n"), 0o644); err != nil {
+		t.Fatalf("write invalid permissions.yaml: %v", err)
+	}
+
+	cfg := orchestrationPreambleConfig{
+		App:           app,
+		Workdir:       app.ProjectRoot,
+		ModePreloaded: true,
+		Stdin:         strings.NewReader(""),
+		ErrOut:        &bytes.Buffer{},
+	}
+
+	runReq := engine.RunRequest{Workdir: app.ProjectRoot}
+	missionReq := engine.MissionRequest{Workdir: app.ProjectRoot}
+	discussReq := engine.DiscussionRequest{Workdir: app.ProjectRoot}
+
+	for name, target := range map[string]preambleTarget{
+		"run":        forRunRequest(&runReq),
+		"mission":    forMissionRequest(&missionReq),
+		"discussion": forDiscussionRequest(&discussReq),
+	} {
+		if _, err := applyOrchestrationPreamble(context.Background(), cfg, target); err == nil || !strings.Contains(err.Error(), "permissions:") {
+			t.Errorf("%s: expected permissions error, got %v", name, err)
+		}
 	}
 }

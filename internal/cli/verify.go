@@ -15,11 +15,10 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
-	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/sandbox"
-	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/verifyguard"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
@@ -168,9 +167,19 @@ type verifyConfig struct {
 	deniedTools   []string
 	mcpConfigPath string
 	modeName      string
+	surface       string
 	toolGate      provider.ToolGate
 	// guard watches the checks during repair turns; nil switches it off.
 	guard *verifyguard.Guard
+}
+
+func (c verifyConfig) verifyEnv() []string {
+	var env []string
+	if c.app != nil {
+		env = append(env, c.app.ProjectSubtaskEnv()...)
+	}
+	env = append(env, c.env...)
+	return env
 }
 
 // runVerifyRepair is the production wiring: it executes cfg.cmd in the
@@ -178,12 +187,13 @@ type verifyConfig struct {
 // (no planner, no synthesis) as the repair — so the loop stays cheap even
 // on a slow local model. Returns true when the check ultimately passes.
 func runVerifyRepair(ctx context.Context, cfg verifyConfig) bool {
+	checkEnv := cfg.verifyEnv()
 	v := verifyRunner{
 		cmdLabel:   cfg.cmd,
 		maxRepairs: cfg.maxRepairs,
 		out:        cfg.errw,
 		verify: func(ctx context.Context) (int, string) {
-			return execVerifyCommand(ctx, cfg.cmd, cfg.workdir, cfg.timeout)
+			return execVerifyCommandWithEnv(ctx, cfg.cmd, cfg.workdir, checkEnv, cfg.timeout)
 		},
 		repair: func(ctx context.Context, failure string) error {
 			return runRepairTurn(ctx, cfg, failure)
@@ -201,6 +211,13 @@ func runVerifyRepair(ctx context.Context, cfg verifyConfig) bool {
 // reports a synthetic non-zero code so the loop treats it as a failure to
 // be repaired (or, more likely, surfaced).
 func execVerifyCommand(ctx context.Context, cmdline, workdir string, timeout time.Duration) (int, string) {
+	return execVerifyCommandWithEnv(ctx, cmdline, workdir, nil, timeout)
+}
+
+// execVerifyCommandWithEnv runs the check in workdir with extra environment
+// variables (such as ProjectSubtaskEnv / UTA_MAIN_WORKDIR) forwarded into both
+// sandbox rule resolution and the command itself.
+func execVerifyCommandWithEnv(ctx context.Context, cmdline, workdir string, env []string, timeout time.Duration) (int, string) {
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
@@ -213,8 +230,8 @@ func execVerifyCommand(ctx context.Context, cmdline, workdir string, timeout tim
 	// The operator chose the command, but it executes what the worker just
 	// wrote, so it runs in the sandbox like the worker's own commands
 	// (docs/sandbox.md; `checks: false` in the rules turns this off).
-	if sb := sandbox.Current(); sb.Checks(workdir, nil) {
-		sc, serr := sb.Command(cctx, workdir, nil, shell, flag, cmdline)
+	if sb := sandbox.Current(); sb.Checks(workdir, env) {
+		sc, serr := sb.Command(cctx, workdir, env, shell, flag, cmdline)
 		if serr != nil {
 			return 1, "[uta] could not run verify command: " + serr.Error()
 		}
@@ -223,6 +240,9 @@ func execVerifyCommand(ctx context.Context, cmdline, workdir string, timeout tim
 	} else {
 		c = exec.CommandContext(cctx, shell, flag, cmdline)
 		c.Dir = workdir
+		if len(env) > 0 {
+			c.Env = append(os.Environ(), env...)
+		}
 	}
 	var buf bytes.Buffer
 	c.Stdout, c.Stderr = &buf, &buf
@@ -266,25 +286,64 @@ func runRepairTurn(ctx context.Context, cfg verifyConfig, failure string) error 
 // synthesis) and returns its session id. It is the unit both repair loops
 // are built from: `--verify` and `uta pr watch`.
 func runWorkerTurn(ctx context.Context, cfg verifyConfig, goal, title, prompt string) (string, error) {
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	defer turnCancel()
+
+	errw := cfg.errw
+	if errw == nil {
+		errw = io.Discard
+	}
+
 	bus := trajectory.NewBus()
-	rdr := NewRenderer(cfg.errw, cfg.noColor)
+	rdr := NewRenderer(errw, cfg.noColor)
 	rdr.ShowGoal(goal, cfg.worker)
 	renderDone := rdr.Subscribe(bus)
 
 	recorder := trajectory.NewRecorder(cfg.app.Store)
-	sent := sentinel.NewSentinel(sentinel.Config{
-		BudgetWallClock: cfg.timeout,
-		PublishOnBus:    bus,
-		Recorder:        recorder,
-	})
-	go sent.Watch(ctx, bus)
 
-	tg := cfg.toolGate
-	if tg == nil && cfg.app != nil {
-		if built, terr := newToolGate(cfg.app, cfg.workdir, cfg.preApprove, cfg.stdin, cfg.errw); terr == nil {
-			tg = built
-		}
+	surface := strings.TrimSpace(cfg.surface)
+	if surface == "" {
+		surface = principal.SurfaceCLI
 	}
+
+	req := engine.RunRequest{
+		Goal:            goal,
+		WorkerName:      cfg.worker,
+		MaxParallel:     1,
+		SubtaskTimeout:  cfg.timeout,
+		Workdir:         cfg.workdir,
+		Env:             cfg.verifyEnv(),
+		PreApproveTools: append([]string(nil), cfg.preApprove...),
+		AllowedTools:    append([]string(nil), cfg.allowedTools...),
+		DeniedTools:     append([]string(nil), cfg.deniedTools...),
+		MCPConfigPath:   cfg.mcpConfigPath,
+		ModeName:        cfg.modeName,
+		Surface:         surface,
+		SkipSynthesis:   true,
+		PreSetSubtasks: []engine.SubtaskSpec{{
+			ID: "repair", Title: title, Prompt: prompt,
+		}},
+	}
+
+	preamble, perr := applyOrchestrationPreamble(turnCtx, orchestrationPreambleConfig{
+		App:             cfg.app,
+		Bus:             bus,
+		Recorder:        recorder,
+		Cancel:          turnCancel,
+		Workdir:         cfg.workdir,
+		BudgetWallClock: cfg.timeout,
+		ModePreloaded:   true,
+		Surface:         surface,
+		ToolGate:        cfg.toolGate,
+		Stdin:           cfg.stdin,
+		ErrOut:          errw,
+	}, forRunRequest(&req))
+	if perr != nil {
+		bus.Shutdown()
+		<-renderDone
+		return "", perr
+	}
+	defer preamble.Close()
 
 	sup := engine.New(engine.Deps{
 		Store:      cfg.app.Store,
@@ -297,25 +356,7 @@ func runWorkerTurn(ctx context.Context, cfg verifyConfig, goal, title, prompt st
 		Whiteboard: whiteboard.New(cfg.app.Store.DB),
 	})
 
-	res, err := sup.Run(ctx, engine.RunRequest{
-		Goal:            goal,
-		WorkerName:      cfg.worker,
-		MaxParallel:     1,
-		SubtaskTimeout:  cfg.timeout,
-		Workdir:         cfg.workdir,
-		Env:             cfg.env,
-		PreApproveTools: cfg.preApprove,
-		AllowedTools:    cfg.allowedTools,
-		DeniedTools:     cfg.deniedTools,
-		MCPConfigPath:   cfg.mcpConfigPath,
-		ModeName:        cfg.modeName,
-		ToolGate:        tg,
-		SkipSynthesis:   true,
-		PreSetSubtasks: []engine.SubtaskSpec{{
-			ID: "repair", Title: title, Prompt: prompt,
-		}},
-		HITL: &hitl.Gate{StateDir: cfg.app.StateDir, Stdin: cfg.stdin, Stderr: cfg.errw},
-	})
+	res, err := sup.Run(turnCtx, req)
 
 	bus.Shutdown()
 	<-renderDone

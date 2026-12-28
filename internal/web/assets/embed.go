@@ -1,6 +1,6 @@
-// Package web embeds the zero-build-step local control-plane UI assets
+// Package assets embeds the zero-build-step local control-plane UI assets
 // served by `uta serve --web`.
-package web
+package assets
 
 import "embed"
 

@@ -2,7 +2,7 @@
 
 `uta serve --web` launches `uta`'s self-contained, zero-build, loopback-bound
 HTTP Control Plane (`http://127.0.0.1:8080`) compiled directly into the single
-Go binary via `//go:embed` (`internal/cli/web/`). It ships zero npm runtime
+Go binary via `//go:embed` (`internal/web/assets/`). It ships zero npm runtime
 dependencies and zero external CDN requests, streams live telemetry over
 Server-Sent Events (SSE) with `Last-Event-ID` reconnection and polling fallback,
 and co-hosts **Streamable HTTP MCP (`2025-11-25`)** on `/mcp`, **A2A Discovery
@@ -37,7 +37,7 @@ worktrees, and PRs to that workspace.
 ## Architecture, Theme & Desktop Alerts
 
 - **Zero-build single-binary embed:** All HTML, CSS, SVG, fonts (`Fraunces`,
-  `Geist`, `IBM Plex Mono`), and ES modules live under `internal/cli/web/` and
+  `Geist`, `IBM Plex Mono`), and ES modules live under `internal/web/assets/` and
   run completely offline.
 - **Design system:** Dark obsidian canvas by default (`#08080b` canvas,
   `#0d0d12` / `#14141b` / `#1c1c26` surfaces, `#7c5cff` accent violet, `#5cffa8`
@@ -133,7 +133,7 @@ POST /api/sessions/fork
 - **`"execute": false` (with `"dry_run": false`)** persists a prepared forked
   child session and returns a copyable CLI `resume_cmd`.
 
-### 3. Offline `.html` Audit Snapshot Export (`internal/cli/web/js/snapshot.js`)
+### 3. Offline `.html` Audit Snapshot Export (`internal/web/assets/js/snapshot.js`)
 
 In `#/sessions/<id>`, clicking **Export Snapshot** compiles the session's
 summary, topological SVG DAG, subtask waterfall, token/USD totals, and SHA-256

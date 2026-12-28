@@ -1,6 +1,6 @@
 //go:build darwin
 
-package engine
+package workspace
 
 import (
 	"errors"
@@ -14,7 +14,7 @@ func runOSCoWClone(src, tmpDst string) error {
 	// copy, zero extra blocks (avoids subprocess fork/exec of `cp -cR`).
 	if err := unix.Clonefile(src, tmpDst, 0); err != nil {
 		if isClonefileUnsupported(err) {
-			return fmt.Errorf("clonefile: %w: %w", errCoWUnsupported, err)
+			return fmt.Errorf("clonefile: %w: %w", ErrCoWUnsupported, err)
 		}
 		return fmt.Errorf("clonefile: %w", err)
 	}

@@ -1,12 +1,10 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -254,8 +252,11 @@ func (s *Supervisor) openIsolation(ctx context.Context, sessionID string, req Ru
 	if len(runID) > 8 {
 		runID = runID[:8]
 	}
+	// Options.Include carries git pathspecs that are staged into snapshots AND
+	// merged back into the main tree during Integrate. Copy-only .worktreeinclude
+	// files are handled exclusively by workspace.ApplyWorktreeIncludeWithOptions
+	// during CreateWithOptions (symlink-escape & .git protected, never merged back).
 	include := append([]string(nil), req.Isolation.Include...)
-	include = append(include, loadWorktreeInclude(req.Workdir)...)
 	for _, p := range orchestratorCarried {
 		// Next to the working directory and at the repository top: the two
 		// places rule discovery reads them from.
@@ -292,39 +293,46 @@ func (s *Supervisor) runInWorkspace(
 
 	note := ""
 	for attempt := 0; ; attempt++ {
-		ws, err := iso.mgr.Create(ctx, spec.ID)
-		if err != nil {
-			return provider.RunResult{}, fmt.Errorf("%w: %w", ErrWorkspace, err)
-		}
-		s.emit(sessionID, subtaskID, trajectory.WorkspaceCreated, map[string]any{
-			"spec_id": spec.ID, "dir": ws.Dir, "base": ws.Base, "attempt": attempt,
-		})
-
 		slot := iso.nextSlot.Add(1)
 		portBase := 19000 + int(slot)*20
-		wreq := req
-		wreq.Workdir = ws.Dir
-		wreq.Env = append(append([]string(nil), req.Env...),
+		workerEnv := append(append([]string(nil), req.Env...),
 			"UTA_MAIN_WORKDIR="+iso.mgr.Root(),
-			"UTA_WORKSPACE="+ws.Dir,
 			"UTA_WORKER_ID="+spec.ID,
 			"UTA_WORKER_SLOT="+strconv.FormatInt(slot, 10),
 			"UTA_WORKER_PORT_BASE="+strconv.Itoa(portBase),
 		)
+
+		// Create worktree with unified workspace bootstrap:
+		//   1. Copy-only .worktreeinclude (symlink-escape & .git protected)
+		//   2. Zero-copy dependency hydration (symlinks or APFS/Linux CoW clones
+		//      when UTA_ISOLATION_COW=1; disabled via UTA_ISOLATION_HYDRATE_DEPS=0)
+		//   3. Opt-in setup commands (sanitized git env + bounded timeout)
+		ws, bRes, err := iso.mgr.CreateWithOptions(ctx, spec.ID, workspace.WorktreeBootstrapOptions{
+			HydrateDeps: true,
+			CoW:         workspace.CoWEnabledFromEnv(workerEnv),
+			SetupCmds:   iso.cfg.Setup,
+			Env:         workerEnv,
+		})
+		if ws != nil {
+			s.emit(sessionID, subtaskID, trajectory.WorkspaceCreated, map[string]any{
+				"spec_id": spec.ID, "dir": ws.Dir, "base": ws.Base, "attempt": attempt,
+			})
+		}
+		if err != nil {
+			if ws != nil {
+				s.finishWorkspace(ctx, sessionID, subtaskID, spec, iso, ws, true)
+			}
+			if bRes.Setup != nil {
+				return provider.RunResult{}, fmt.Errorf("%w: setup failed: %w", ErrWorkspace, err)
+			}
+			return provider.RunResult{}, fmt.Errorf("%w: %w", ErrWorkspace, err)
+		}
+
+		wreq := req
+		wreq.Workdir = ws.Dir
+		wreq.Env = append(append([]string(nil), workerEnv...), "UTA_WORKSPACE="+ws.Dir)
 		wreq.isolated = true
 
-		// Zero-copy dependency hydration: link heavy ignored dependency dirs
-		// (node_modules, .venv, venv, vendor) before MarkBaseline so test gates
-		// run immediately in fresh worktrees without merging dependencies back.
-		hydrateWorkspaceDeps(iso.mgr.Root(), ws.Dir, wreq.Env)
-
-		if out, serr := runWorkspaceSetup(ctx, iso.cfg.Setup, ws.Dir, wreq.Env); serr != nil {
-			s.finishWorkspace(ctx, sessionID, subtaskID, spec, iso, ws, true)
-			if out != "" {
-				return provider.RunResult{}, fmt.Errorf("%w: setup failed: %w\n%s", ErrWorkspace, serr, out)
-			}
-			return provider.RunResult{}, fmt.Errorf("%w: setup failed: %w", ErrWorkspace, serr)
-		}
 		iso.mgr.MarkBaseline(ctx, ws)
 
 		res, err := fn(wreq, note)
@@ -461,88 +469,6 @@ func conflictNote(c *workspace.ConflictError) string {
 		"another worker changed the same parts of these files: " + list + ". " +
 		"Your working directory has been reset to the project's current state, which contains " +
 		"their changes and none of yours. Do the task again on top of what is there now."
-}
-
-// runWorkspaceSetup runs the operator's setup commands in a fresh
-// workspace. It returns the failing command's output tail with the error.
-func runWorkspaceSetup(ctx context.Context, commands []string, dir string, env []string) (string, error) {
-	for _, command := range commands {
-		if strings.TrimSpace(command) == "" {
-			continue
-		}
-		cmd := exec.CommandContext(ctx, "sh", "-c", command)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), env...)
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &out
-		if err := runCommand(cmd); err != nil {
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
-			tail := out.String()
-			if len(tail) > 2000 {
-				tail = "..." + tail[len(tail)-2000:]
-			}
-			return tail, fmt.Errorf("%q: %w", command, err)
-		}
-	}
-	return "", nil
-}
-
-// loadWorktreeInclude reads optional .worktreeinclude patterns (one relative
-// pathspec per line, '#' comments ignored) from workdir.
-func loadWorktreeInclude(workdir string) []string {
-	if strings.TrimSpace(workdir) == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(filepath.Join(workdir, ".worktreeinclude"))
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		out = append(out, line)
-	}
-	return out
-}
-
-// hydrateWorkspaceDeps populates wsDir with heavy ignored dependency
-// directories (node_modules, .venv, venv, vendor) present in mainRoot when
-// absent in wsDir:
-//   - Default: fast zero-copy symlinks.
-//   - When UTA_ISOLATION_COW=1: true Copy-on-Write directory clones (`cp -cR`
-//     on macOS APFS, `cp -R --reflink=always` on Linux Btrfs/XFS), falling
-//     back automatically to symlinks when the filesystem does not support CoW.
-//
-// Called right before MarkBaseline so Integrate treats them as pre-existing
-// ignored baseline entries and never merges them back.
-func hydrateWorkspaceDeps(mainRoot, wsDir string, env []string) {
-	for _, kv := range env {
-		if kv == "UTA_ISOLATION_HYDRATE_DEPS=0" || kv == "UTA_ISOLATION_HYDRATE_DEPS=off" {
-			return
-		}
-	}
-	if os.Getenv("UTA_ISOLATION_HYDRATE_DEPS") == "0" {
-		return
-	}
-	cow := cowHydrationEnabled(env)
-	for _, dep := range []string{"node_modules", ".venv", "venv", "vendor"} {
-		src := filepath.Join(mainRoot, dep)
-		st, err := os.Stat(src)
-		if err != nil || !st.IsDir() {
-			continue
-		}
-		dst := filepath.Join(wsDir, dep)
-		if _, derr := os.Lstat(dst); derr == nil {
-			continue
-		}
-		hydrateSingleDepCoWOrSymlink(src, dst, cow, cowClonerFunc)
-	}
 }
 
 // resolveWorkspaceConflictsWithReferee asks the synthesizer/judge provider to

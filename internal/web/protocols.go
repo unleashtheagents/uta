@@ -1,4 +1,4 @@
-package cli
+package web
 
 import (
 	"bytes"
@@ -13,9 +13,480 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/unleashtheagents/uta/internal/acp"
 	"github.com/unleashtheagents/uta/internal/mcp"
 	"github.com/unleashtheagents/uta/internal/redact"
 )
+
+// mutatingMCPTools lists registered MCP tools that execute providers, spend
+// tokens, or write to persistent SQLite state. POST /api/mcp/invoke and A2A
+// message/send require {"confirm": true} before running any tool in this map.
+var mutatingMCPTools = map[string]string{
+	"uta_run":            "launches a supervisor run that can invoke providers, modify workspace files, and spend tokens",
+	"uta_mission_run":    "executes a steer mission program that invokes providers and spends tokens",
+	"uta_audit":          "runs a Reflector audit across the target directory using providers and spending tokens",
+	"uta_ideas_add":      "writes a new entry to the project improvement backlog database",
+	"uta_whiteboard_set": "writes a new key/value entry to the inter-agent whiteboard database",
+}
+
+func (s *Server) registerProtocolRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/mcp/schema", s.handleMCPSchema)
+	mux.HandleFunc("POST /api/mcp/invoke", s.handleMCPInvoke)
+	mux.HandleFunc("GET /api/mcp/resource", s.handleMCPResource)
+	mux.HandleFunc("GET /api/acp/config", s.handleACPConfig)
+	mux.HandleFunc("GET /api/a2a/card", s.handleA2ACard)
+	mux.HandleFunc("POST /api/a2a/rpc", s.handleA2ARPC)
+}
+
+// ---------------------------------------------------------------------------
+// MCP Schema, Invoke & Resource Endpoints
+
+func callMCPJSONRPC(ctx context.Context, srv *mcp.Server, method string, params any) (*mcp.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var paramsRaw json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return nil, err
+		}
+		paramsRaw = b
+	}
+	resp := srv.HandleMessage(ctx, mcp.Message{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  method,
+		Params:  paramsRaw,
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, fmt.Errorf("mcp server returned no response for %s", method)
+	}
+	return resp, nil
+}
+
+func listLiveMCPTools(ctx context.Context, srv *mcp.Server) ([]mcp.Tool, error) {
+	msg, err := callMCPJSONRPC(ctx, srv, "tools/list", nil)
+	if err != nil {
+		return nil, err
+	}
+	if msg.Error != nil {
+		return nil, fmt.Errorf("tools/list: %s", msg.Error.Message)
+	}
+	var body struct {
+		Tools []mcp.Tool `json:"tools"`
+	}
+	if err := json.Unmarshal(msg.Result, &body); err != nil {
+		return nil, err
+	}
+	if body.Tools == nil {
+		return []mcp.Tool{}, nil
+	}
+	return body.Tools, nil
+}
+
+func (s *Server) handleMCPSchema(w http.ResponseWriter, r *http.Request) {
+	srv := s.MCPServer()
+	tools := []any{}
+	resources := []any{}
+	templates := []any{}
+	prompts := []any{}
+
+	if msg, err := callMCPJSONRPC(r.Context(), srv, "tools/list", nil); err == nil && msg.Error == nil {
+		var body struct {
+			Tools []any `json:"tools"`
+		}
+		if json.Unmarshal(msg.Result, &body) == nil && body.Tools != nil {
+			tools = body.Tools
+		}
+	}
+	if msg, err := callMCPJSONRPC(r.Context(), srv, "resources/list", nil); err == nil && msg.Error == nil {
+		var body struct {
+			Resources []any `json:"resources"`
+		}
+		if json.Unmarshal(msg.Result, &body) == nil && body.Resources != nil {
+			resources = body.Resources
+		}
+	}
+	if msg, err := callMCPJSONRPC(r.Context(), srv, "resources/templates/list", nil); err == nil && msg.Error == nil {
+		var body struct {
+			ResourceTemplates []any `json:"resourceTemplates"`
+		}
+		if json.Unmarshal(msg.Result, &body) == nil && body.ResourceTemplates != nil {
+			templates = body.ResourceTemplates
+		}
+	}
+	if msg, err := callMCPJSONRPC(r.Context(), srv, "prompts/list", nil); err == nil && msg.Error == nil {
+		var body struct {
+			Prompts []any `json:"prompts"`
+		}
+		if json.Unmarshal(msg.Result, &body) == nil && body.Prompts != nil {
+			prompts = body.Prompts
+		}
+	}
+
+	writeJSONRedacted(w, http.StatusOK, map[string]any{
+		"protocol_version":   mcp.ProtocolVersion,
+		"tools":              tools,
+		"resources":          resources,
+		"resource_templates": templates,
+		"prompts":            prompts,
+	})
+}
+
+func (s *Server) handleMCPInvoke(w http.ResponseWriter, r *http.Request) {
+	if !IsSameOriginLocalRequest(r) {
+		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	var req struct {
+		Tool      string          `json:"tool"`
+		Arguments json.RawMessage `json:"arguments"`
+		Confirm   bool            `json:"confirm"`
+	}
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
+		writeDecodeJSONError(w, err)
+		return
+	}
+	toolName := strings.TrimSpace(req.Tool)
+	if toolName == "" {
+		writeJSONError(w, http.StatusBadRequest, "tool is required")
+		return
+	}
+
+	args := bytes.TrimSpace(req.Arguments)
+	if len(args) == 0 || bytes.Equal(args, []byte("null")) {
+		args = json.RawMessage("{}")
+	} else if !json.Valid(args) || args[0] != '{' {
+		writeJSONError(w, http.StatusBadRequest, "arguments must be a JSON object")
+		return
+	}
+
+	srv := s.MCPServer()
+	tools, err := listLiveMCPTools(r.Context(), srv)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	exists := false
+	for _, t := range tools {
+		if t.Name == toolName {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		writeJSONError(w, http.StatusNotFound, "unknown tool: "+toolName)
+		return
+	}
+
+	reason, isMutating := mutatingMCPTools[toolName]
+	if isMutating && !req.Confirm {
+		writeJSONRedacted(w, http.StatusConflict, map[string]any{
+			"error":            fmt.Sprintf("tool %q has side effects (%s); pass \"confirm\": true to invoke", toolName, reason),
+			"tool":             toolName,
+			"requires_confirm": true,
+		})
+		return
+	}
+
+	start := time.Now()
+	msg, err := callMCPJSONRPC(r.Context(), srv, "tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": json.RawMessage(args),
+	})
+	durMS := time.Since(start).Milliseconds()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if msg.Error != nil {
+		switch msg.Error.Code {
+		case mcp.CodeMethodNotFound:
+			writeJSONError(w, http.StatusNotFound, msg.Error.Message)
+		case mcp.CodeInvalidParams:
+			writeJSONError(w, http.StatusBadRequest, msg.Error.Message)
+		default:
+			writeJSONError(w, http.StatusInternalServerError, msg.Error.Message)
+		}
+		return
+	}
+
+	var res mcp.ToolResult
+	if err := json.Unmarshal(msg.Result, &res); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "decode tool result: "+err.Error())
+		return
+	}
+
+	textParts := make([]string, 0, len(res.Content))
+	cleanBlocks := make([]mcp.Content, len(res.Content))
+	for i, c := range res.Content {
+		cleanText, _ := redact.String(c.Text)
+		cleanBlocks[i] = mcp.Content{
+			Type: c.Type,
+			Text: cleanText,
+		}
+		if cleanText != "" {
+			textParts = append(textParts, cleanText)
+		}
+	}
+	cleanResult := mcp.ToolResult{
+		Content: cleanBlocks,
+		IsError: res.IsError,
+	}
+
+	if isMutating && !res.IsError {
+		s.hub.Notify()
+	}
+
+	writeJSONRedacted(w, http.StatusOK, map[string]any{
+		"ok":          !res.IsError,
+		"tool":        toolName,
+		"is_error":    res.IsError,
+		"duration_ms": durMS,
+		"content":     strings.Join(textParts, "\n"),
+		"raw":         cleanResult,
+	})
+}
+
+func (s *Server) handleMCPResource(w http.ResponseWriter, r *http.Request) {
+	uri := strings.TrimSpace(r.URL.Query().Get("uri"))
+	if uri == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing uri query parameter")
+		return
+	}
+
+	srv := s.MCPServer()
+	start := time.Now()
+	msg, err := callMCPJSONRPC(r.Context(), srv, "resources/read", map[string]any{
+		"uri": uri,
+	})
+	durMS := time.Since(start).Milliseconds()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if msg.Error != nil {
+		switch msg.Error.Code {
+		case mcp.CodeResourceNotFound:
+			writeJSONError(w, http.StatusNotFound, msg.Error.Message)
+		case mcp.CodeInvalidParams:
+			writeJSONError(w, http.StatusBadRequest, msg.Error.Message)
+		default:
+			writeJSONError(w, http.StatusInternalServerError, msg.Error.Message)
+		}
+		return
+	}
+
+	var body struct {
+		Contents []mcp.ResourceContents `json:"contents"`
+	}
+	if err := json.Unmarshal(msg.Result, &body); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "decode resource contents: "+err.Error())
+		return
+	}
+	if body.Contents == nil {
+		body.Contents = []mcp.ResourceContents{}
+	}
+	for i := range body.Contents {
+		cleanText, _ := redact.String(body.Contents[i].Text)
+		body.Contents[i].Text = cleanText
+	}
+
+	writeJSONRedacted(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"uri":         uri,
+		"duration_ms": durMS,
+		"contents":    body.Contents,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// ACP Editor Config (GET /api/acp/config)
+
+func (s *Server) handleACPConfig(w http.ResponseWriter, _ *http.Request) {
+	clients := map[string]json.RawMessage{}
+	if s.deps.ACPConfig != nil {
+		for _, name := range []string{"zed", "jetbrains", "neovim"} {
+			if snippet, ok := s.deps.ACPConfig(name); ok {
+				clients[name] = json.RawMessage(snippet)
+			}
+		}
+	}
+	writeJSONRedacted(w, http.StatusOK, map[string]any{
+		"command":          "uta",
+		"args":             []string{"serve", "--acp"},
+		"protocol_version": acp.DefaultProtocolVersion,
+		"clients":          clients,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// A2A Agent Card (GET /.well-known/agent-card.json & GET /api/a2a/card)
+
+type a2aAgentCard struct {
+	Name               string           `json:"name"`
+	Description        string           `json:"description"`
+	Version            string           `json:"version"`
+	URL                string           `json:"url"`
+	RPCEndpoint        string           `json:"rpc_endpoint,omitempty"`
+	Capabilities       a2aCapabilities  `json:"capabilities"`
+	DefaultInputModes  []string         `json:"defaultInputModes"`
+	DefaultOutputModes []string         `json:"defaultOutputModes"`
+	Skills             []a2aSkill       `json:"skills"`
+	Extensions         []a2aExtension   `json:"extensions"`
+	Provider           *a2aProviderInfo `json:"provider,omitempty"`
+}
+
+type a2aProviderInfo struct {
+	Organization string `json:"organization"`
+	URL          string `json:"url"`
+}
+
+type a2aCapabilities struct {
+	Streaming              bool `json:"streaming"`
+	PushNotifications      bool `json:"pushNotifications"`
+	StateTransitionHistory bool `json:"stateTransitionHistory"`
+}
+
+type a2aSkill struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Tags        []string `json:"tags,omitempty"`
+	InputModes  []string `json:"inputModes,omitempty"`
+	OutputModes []string `json:"outputModes,omitempty"`
+}
+
+type a2aExtension struct {
+	URI         string         `json:"uri"`
+	Description string         `json:"description,omitempty"`
+	Params      map[string]any `json:"params,omitempty"`
+}
+
+func safeLoopbackBaseURL(r *http.Request) string {
+	scheme := "http"
+	if r != nil && r.TLS != nil {
+		scheme = "https"
+	}
+	if r != nil && IsLocalhostHost(r.Host) {
+		return scheme + "://" + strings.TrimSpace(r.Host)
+	}
+	return "http://127.0.0.1:8080"
+}
+
+func mcpToolTags(name string) []string {
+	tags := []string{"mcp"}
+	if _, mut := mutatingMCPTools[name]; mut {
+		tags = append(tags, "mutating")
+	} else {
+		tags = append(tags, "read-only")
+	}
+	switch {
+	case strings.HasPrefix(name, "uta_whiteboard_"):
+		tags = append(tags, "whiteboard")
+	case strings.HasPrefix(name, "uta_ideas_") || strings.HasPrefix(name, "uta_improve_"):
+		tags = append(tags, "ideas")
+	case strings.HasPrefix(name, "uta_mission_"):
+		tags = append(tags, "steer")
+	case strings.HasPrefix(name, "uta_sessions_") || strings.HasPrefix(name, "uta_trajectory_"):
+		tags = append(tags, "sessions")
+	case strings.HasPrefix(name, "uta_providers_"):
+		tags = append(tags, "providers")
+	case name == "uta_audit":
+		tags = append(tags, "audit")
+	case name == "uta_run":
+		tags = append(tags, "orchestration")
+	}
+	return tags
+}
+
+func (s *Server) handleA2ACard(w http.ResponseWriter, r *http.Request) {
+	srv := s.MCPServer()
+	tools, err := listLiveMCPTools(r.Context(), srv)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	skills := make([]a2aSkill, 0, len(tools))
+	for _, t := range tools {
+		skills = append(skills, a2aSkill{
+			ID:          t.Name,
+			Name:        t.Name,
+			Description: t.Description,
+			Tags:        mcpToolTags(t.Name),
+			InputModes:  []string{"application/json"},
+			OutputModes: []string{"text/plain", "application/json"},
+		})
+	}
+
+	baseURL := safeLoopbackBaseURL(r)
+
+	card := a2aAgentCard{
+		Name:        "uta",
+		Description: "Local-first multi-agent orchestration supervisor, steer mission runtime, and verifiable trajectory control plane.",
+		Version:     s.version(),
+		URL:         baseURL,
+		RPCEndpoint: "/api/a2a/rpc",
+		Capabilities: a2aCapabilities{
+			Streaming:              true,
+			PushNotifications:      false,
+			StateTransitionHistory: true,
+		},
+		DefaultInputModes:  []string{"text/plain"},
+		DefaultOutputModes: []string{"text/plain", "application/json"},
+		Skills:             skills,
+		Extensions: []a2aExtension{
+			{
+				URI:         "urn:uta:protocol:mcp",
+				Description: "Model Context Protocol (JSON-RPC 2.0 over stdio or Streamable HTTP)",
+				Params: map[string]any{
+					"protocol_version":  mcp.ProtocolVersion,
+					"stdio_command":     "uta serve --mcp",
+					"http_command":      "uta serve --mcp-http",
+					"http_endpoint":     baseURL + "/mcp",
+					"schema_endpoint":   baseURL + "/api/mcp/schema",
+					"invoke_endpoint":   baseURL + "/api/mcp/invoke",
+					"resource_endpoint": baseURL + "/api/mcp/resource",
+				},
+			},
+			{
+				URI:         "urn:uta:protocol:acp",
+				Description: "Agent Client Protocol (JSON-RPC 2.0 over stdio for Zed, JetBrains, Neovim)",
+				Params: map[string]any{
+					"protocol_version": acp.DefaultProtocolVersion,
+					"command":          "uta serve --acp",
+					"config_endpoint":  baseURL + "/api/acp/config",
+				},
+			},
+			{
+				URI:         "urn:uta:protocol:ag-ui",
+				Description: "Server-Sent Events stream for live trajectory, session, and HITL updates",
+				Params: map[string]any{
+					"stream_endpoint": baseURL + "/api/ag-ui/stream",
+					"transport":       "text/event-stream",
+				},
+			},
+		},
+		Provider: &a2aProviderInfo{
+			Organization: "unleashtheagents",
+			URL:          "https://github.com/unleashtheagents/uta",
+		},
+	}
+
+	writeJSONRedacted(w, http.StatusOK, card)
+}
+
+// ---------------------------------------------------------------------------
+// A2A JSON-RPC Endpoint (POST /api/a2a/rpc) & Bounded Task Registry
 
 const (
 	a2aCodeParseError         = -32700
@@ -292,17 +763,12 @@ func writeA2ARPCError(w http.ResponseWriter, id json.RawMessage, code int, messa
 	})
 }
 
-func handleWebA2ARPC(w http.ResponseWriter, r *http.Request, app *App, hub *webNotifyHub, tasks *a2aTaskRegistry) {
-	var once sync.Once
-	var srv *mcp.Server
-	handleWebA2ARPCWithMCP(w, r, app, hub, tasks, func() *mcp.Server {
-		once.Do(func() { srv = newConfiguredMCPServer(app) })
-		return srv
-	})
+func (s *Server) handleA2ARPC(w http.ResponseWriter, r *http.Request) {
+	s.handleA2ARPCWithTasks(w, r, s.a2aTasks)
 }
 
-func handleWebA2ARPCWithMCP(w http.ResponseWriter, r *http.Request, app *App, hub *webNotifyHub, tasks *a2aTaskRegistry, getMCP func() *mcp.Server) {
-	if !isSameOriginLocalRequest(r) {
+func (s *Server) handleA2ARPCWithTasks(w http.ResponseWriter, r *http.Request, tasks *a2aTaskRegistry) {
+	if !IsSameOriginLocalRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
@@ -327,9 +793,9 @@ func handleWebA2ARPCWithMCP(w http.ResponseWriter, r *http.Request, app *App, hu
 
 	switch req.Method {
 	case "message/send":
-		handleA2AMessageSend(w, r, getMCP, hub, tasks, req.ID, req.Params)
+		s.handleA2AMessageSend(w, r, tasks, req.ID, req.Params)
 	case "tasks/get":
-		handleA2ATasksGet(w, app, tasks, req.ID, req.Params)
+		s.handleA2ATasksGet(w, tasks, req.ID, req.Params)
 	case "tasks/cancel":
 		handleA2ATasksCancel(w, tasks, req.ID, req.Params)
 	default:
@@ -486,14 +952,14 @@ func applyDataPart(data map[string]any, spec *a2aSendSpec) error {
 	return nil
 }
 
-func handleA2AMessageSend(w http.ResponseWriter, r *http.Request, getMCP func() *mcp.Server, hub *webNotifyHub, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
+func (s *Server) handleA2AMessageSend(w http.ResponseWriter, r *http.Request, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
 	spec, err := parseA2AMessageSendParams(rawParams)
 	if err != nil {
 		writeA2ARPCError(w, rpcID, a2aCodeInvalidParams, err.Error())
 		return
 	}
 
-	srv := getMCP()
+	srv := s.MCPServer()
 	tools, err := listLiveMCPTools(r.Context(), srv)
 	if err != nil {
 		writeA2ARPCError(w, rpcID, a2aCodeInternalError, err.Error())
@@ -653,8 +1119,8 @@ func handleA2AMessageSend(w http.ResponseWriter, r *http.Request, getMCP func() 
 	if res.IsError {
 		state = a2aTaskStateFailed
 	}
-	if isMutating && !res.IsError && hub != nil {
-		hub.notify()
+	if isMutating && !res.IsError {
+		s.hub.Notify()
 	}
 
 	task := tasks.finish(taskID, a2aTask{
@@ -722,7 +1188,7 @@ func mapSessionStatusToA2A(status string) string {
 	}
 }
 
-func handleA2ATasksGet(w http.ResponseWriter, app *App, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
+func (s *Server) handleA2ATasksGet(w http.ResponseWriter, tasks *a2aTaskRegistry, rpcID json.RawMessage, rawParams json.RawMessage) {
 	id, err := parseA2ATaskIDParam(rawParams)
 	if err != nil {
 		writeA2ARPCError(w, rpcID, a2aCodeInvalidParams, err.Error())
@@ -734,12 +1200,12 @@ func handleA2ATasksGet(w http.ResponseWriter, app *App, tasks *a2aTaskRegistry, 
 		return
 	}
 
-	if app == nil || app.Store == nil {
+	if s.deps.Store == nil {
 		writeA2ARPCError(w, rpcID, a2aCodeTaskNotFound, "task not found: "+id)
 		return
 	}
 
-	sess, err := app.Store.GetSession(id)
+	sess, err := s.deps.Store.GetSession(id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeA2ARPCError(w, rpcID, a2aCodeTaskNotFound, "task not found: "+id)
@@ -760,7 +1226,7 @@ func handleA2ATasksGet(w http.ResponseWriter, app *App, tasks *a2aTaskRegistry, 
 		"worker": sess.Worker,
 		"status": sess.Status,
 	}
-	if rep, rerr := verifyStoredSession(app.Store, sess.ID, ""); rerr == nil {
+	if rep, rerr := verifyStoredSession(s.deps.Store, sess.ID, ""); rerr == nil {
 		meta["ledger_status"] = string(rep.Status)
 		meta["ledger_events"] = rep.Events
 		if rep.Head != "" {

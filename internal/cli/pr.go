@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -17,116 +16,12 @@ import (
 	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/ghpr"
-	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
-	"github.com/unleashtheagents/uta/internal/profile"
-	"github.com/unleashtheagents/uta/internal/sentinel"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
-
-type prRunSetup struct {
-	cmd       *cobra.Command
-	app       *App
-	bus       *trajectory.Bus
-	recorder  *trajectory.Recorder
-	cancel    context.CancelFunc
-	wallClock time.Duration
-	stdin     io.Reader
-	errw      io.Writer
-}
-
-// configurePRRunRequest wires MissionProfile, MCP bridge, ToolGate, HITL, and
-// Sentinel onto req in strict security order:
-//  1. resolveActiveMode + engine.ApplyProfile (strips disallowed/denied tools
-//     from req.PreApproveTools and merges profile env/budgets/HITL triggers),
-//  2. engine.ApplyMCPBridge (appends probed MCP tool patterns and writes any
-//     temporary MCP config file),
-//  3. newToolGate using the post-profile req.PreApproveTools (never raw CLI
-//     preApprove, so mode-denied tools cannot remain pre-approved),
-//  4. hitl.Gate and sentinel.NewSentinel.
-//
-// Callers must invoke the returned cleanup function after any follow-up local
-// --verify repair loop finishes so temporary MCP config files are removed.
-func configurePRRunRequest(
-	ctx context.Context,
-	setup prRunSetup,
-	req *engine.RunRequest,
-) (*profile.MissionProfile, func(), error) {
-	errw := setup.errw
-	stdin := setup.stdin
-	if setup.cmd != nil {
-		if errw == nil {
-			errw = setup.cmd.ErrOrStderr()
-		}
-		if stdin == nil {
-			stdin = setup.cmd.InOrStdin()
-		}
-	}
-	if errw == nil {
-		errw = io.Discard
-	}
-	if stdin == nil {
-		stdin = strings.NewReader("")
-	}
-
-	var mode *profile.MissionProfile
-	if setup.cmd != nil && setup.app != nil {
-		var merr error
-		mode, merr = resolveActiveMode(setup.cmd, setup.app)
-		if merr != nil {
-			return nil, nil, merr
-		}
-	}
-
-	// Apply profile BEFORE building ToolGate so DeniedTools/AllowedTools strip
-	// disallowed entries from req.PreApproveTools first.
-	engine.ApplyProfile(req, mode)
-
-	cleanup := func() {}
-	if mode != nil && len(mode.MCPServers) > 0 {
-		probes := engine.ApplyMCPBridge(ctx, req, mode)
-		for _, p := range probes {
-			if diag := engine.FormatMCPProbeError(p); diag != "" {
-				fmt.Fprintln(errw, "warn:", diag)
-			}
-		}
-		if req.MCPConfigPath != "" {
-			mcpPath := req.MCPConfigPath
-			cleanup = func() { _ = os.Remove(mcpPath) }
-		}
-	}
-
-	if req.ToolGate == nil && setup.app != nil {
-		tg, terr := newToolGate(setup.app, req.Workdir, req.PreApproveTools, stdin, errw)
-		if terr != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("permissions: %w", terr)
-		}
-		req.ToolGate = tg
-	}
-
-	if req.HITL == nil && setup.app != nil {
-		req.HITL = &hitl.Gate{
-			StateDir: setup.app.StateDir,
-			Stdin:    stdin,
-			Stderr:   errw,
-		}
-	}
-
-	if setup.bus != nil {
-		sent := sentinel.NewSentinel(sentinel.Config{
-			BudgetWallClock: setup.wallClock,
-			PublishOnBus:    setup.bus,
-			Recorder:        setup.recorder,
-			Cancel:          setup.cancel,
-		})
-		go sent.Watch(ctx, setup.bus)
-	}
-
-	return mode, cleanup, nil
-}
 
 func newPRCmd() *cobra.Command {
 	return newPRCmdWithRunner(nil)
@@ -351,22 +246,25 @@ Examples:
 				Isolation:       isoFlags.resolve(cmd, app, wfIsolation),
 			}
 
-			mode, cleanup, perr := configurePRRunRequest(ctx, prRunSetup{
-				cmd:       cmd,
-				app:       app,
-				bus:       bus,
-				recorder:  recorder,
-				cancel:    cancel,
-				wallClock: runTimeout,
-				stdin:     cmd.InOrStdin(),
-				errw:      cmd.ErrOrStderr(),
-			}, &req)
+			preamble, perr := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+				Cmd:             cmd,
+				App:             app,
+				Bus:             bus,
+				Recorder:        recorder,
+				Cancel:          cancel,
+				Workdir:         workdir,
+				BudgetWallClock: runTimeout,
+				Surface:         principal.SurfaceCLI,
+				Stdin:           cmd.InOrStdin(),
+				ErrOut:          cmd.ErrOrStderr(),
+			}, forRunRequest(&req))
 			if perr != nil {
 				bus.Shutdown()
 				<-renderDone
 				return perr
 			}
-			defer cleanup()
+			defer preamble.Close()
+			mode := preamble.Mode
 
 			// Workflow gates get the same protection as --verify: a retry
 			// that weakens the checks is undone and does not pass the gate.
@@ -417,6 +315,7 @@ Examples:
 					deniedTools:   req.DeniedTools,
 					mcpConfigPath: req.MCPConfigPath,
 					modeName:      req.ModeName,
+					surface:       req.Surface,
 					toolGate:      req.ToolGate,
 				})
 				if !ok {

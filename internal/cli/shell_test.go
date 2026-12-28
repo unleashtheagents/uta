@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/unleashtheagents/uta/internal/engine"
+	"github.com/unleashtheagents/uta/internal/policy"
+	"github.com/unleashtheagents/uta/internal/principal"
+	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
@@ -735,5 +739,182 @@ func TestUtaShell_ExecTurnRoutingIndicator(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "[uta] route: director dag") {
 		t.Errorf("expected '[uta] route: director dag' in stderr, got:\n%s", errBuf.String())
+	}
+}
+
+type shellInspectProvider struct {
+	name          string
+	lastRunOpts   provider.RunOptions
+	lastResOpts   provider.RunOptions
+	runCalls      int
+	resumeCalls   int
+	toolGateCheck func(g provider.ToolGate)
+}
+
+func (p *shellInspectProvider) Name() string { return p.name }
+func (p *shellInspectProvider) Detect(context.Context) provider.Detection {
+	return provider.Detection{Available: true, BinaryPath: "stub", Version: "1.0"}
+}
+func (p *shellInspectProvider) RunHeadless(_ context.Context, _ string, opts provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+	p.runCalls++
+	p.lastRunOpts = opts
+	if p.toolGateCheck != nil {
+		p.toolGateCheck(opts.ToolGate)
+	}
+	return provider.RunResult{FinalText: "ok", SessionID: "prov-sess-1"}, nil
+}
+func (p *shellInspectProvider) ResumeHeadless(_ context.Context, sessionID, _ string, opts provider.RunOptions, _ chan<- provider.Event) (provider.RunResult, error) {
+	p.resumeCalls++
+	p.lastResOpts = opts
+	if p.toolGateCheck != nil {
+		p.toolGateCheck(opts.ToolGate)
+	}
+	return provider.RunResult{FinalText: "resumed", SessionID: sessionID}, nil
+}
+
+func TestUtaShell_PostProfileToolGateOrderingAndSurface(t *testing.T) {
+	app := newPreambleTestApp(t)
+	prov := &shellInspectProvider{name: "inspect"}
+	if err := app.Registry.Register(prov, false); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	mode := &profile.MissionProfile{
+		Name:         "restricted-shell",
+		AllowedTools: []string{"write_file"},
+		DeniedTools:  []string{"run_command"},
+	}
+
+	var outBuf, errBuf strings.Builder
+	sh := &utaShell{
+		app:            app,
+		out:            &outBuf,
+		errw:           &errBuf,
+		stdin:          strings.NewReader(""),
+		noColor:        true,
+		worker:         "inspect",
+		workdir:        app.ProjectRoot,
+		mode:           mode,
+		models:         map[string]string{},
+		preApprove:     []string{"write_file", "run_command", "edit_file"},
+		direct:         true,
+		maxParallel:    2,
+		maxSubtasks:    4,
+		subtaskTimeout: 10 * time.Second,
+		runTimeout:     30 * time.Second,
+	}
+
+	// Turn 1: fresh Run.
+	if err := sh.ExecTurn(context.Background(), "hello"); err != nil {
+		t.Fatalf("ExecTurn 1: %v", err)
+	}
+	// Turn 2: Resume attached session.
+	if err := sh.ExecTurn(context.Background(), "follow up"); err != nil {
+		t.Fatalf("ExecTurn 2 (resume): %v", err)
+	}
+
+	if prov.runCalls != 1 || prov.resumeCalls != 1 {
+		t.Fatalf("calls = (run=%d, resume=%d), want (1, 1)", prov.runCalls, prov.resumeCalls)
+	}
+
+	ctx := context.Background()
+	for label, opts := range map[string]provider.RunOptions{
+		"run":    prov.lastRunOpts,
+		"resume": prov.lastResOpts,
+	} {
+		if opts.ToolGate == nil {
+			t.Fatalf("%s: ToolGate is nil", label)
+		}
+		if d, _ := opts.ToolGate.Check(ctx, req("run_command", `{"command":"echo hi"}`, "echo hi")); d.Allow || d.Source != "profile" {
+			t.Errorf("%s: mode-denied run_command leaked into ToolGate: %+v", label, d)
+		}
+		if d, _ := opts.ToolGate.Check(ctx, req("edit_file", `{"path":"a.go"}`, "a.go")); d.Allow || d.Source != "profile" {
+			t.Errorf("%s: non-allowed edit_file leaked into ToolGate: %+v", label, d)
+		}
+		if d, _ := opts.ToolGate.Check(ctx, provider.ToolRequest{
+			SessionID: "s1", SubtaskID: "sub1", Tool: "write_file", Arguments: `{"path":"a.go","content":"x"}`, Isolated: true,
+		}); !d.Allow || d.Source != "pre-approve" {
+			t.Errorf("%s: allowed write_file should be pre-approved: %+v", label, d)
+		}
+	}
+
+	sessions, err := app.Store.ListSessions(10, 0, "")
+	if err != nil || len(sessions) < 2 {
+		t.Fatalf("ListSessions: len=%d err=%v", len(sessions), err)
+	}
+	for _, s := range sessions {
+		led, lerr := app.Store.LedgerSession(s.ID)
+		if lerr != nil {
+			t.Fatalf("LedgerSession(%s): %v", s.ID, lerr)
+		}
+		if led.Surface != principal.SurfaceShell {
+			t.Errorf("session %s Surface = %q, want %q", s.ID, led.Surface, principal.SurfaceShell)
+		}
+	}
+}
+
+func TestUtaShell_RunMissionFile_SurfaceAndPermissionsError(t *testing.T) {
+	app := newPreambleTestApp(t)
+	prov := &shellInspectProvider{name: "inspect"}
+	if err := app.Registry.Register(prov, false); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	steerPath := filepath.Join(app.ProjectRoot, "hello.steer")
+	steerSrc := `
+agent fn greet(name: Text) -> Text
+  prompt """hi ${name}"""
+mission hi {
+  budget 10k tokens
+  emit greet("world")
+}
+`
+	if err := os.WriteFile(steerPath, []byte(steerSrc), 0o644); err != nil {
+		t.Fatalf("write steer: %v", err)
+	}
+
+	var outBuf, errBuf strings.Builder
+	sh := &utaShell{
+		app:     app,
+		out:     &outBuf,
+		errw:    &errBuf,
+		stdin:   strings.NewReader(""),
+		noColor: true,
+		worker:  "inspect",
+		workdir: app.ProjectRoot,
+		mode: &profile.MissionProfile{
+			Name:        "shell-mode",
+			DeniedTools: []string{"Bash(rm -rf *)"},
+		},
+		models: map[string]string{},
+	}
+
+	if err := sh.RunMissionFile(context.Background(), steerPath, false); err != nil {
+		t.Fatalf("RunMissionFile: %v", err)
+	}
+	if prov.lastRunOpts.ToolGate == nil {
+		t.Fatal("mission ToolGate was not wired")
+	}
+	if d, _ := prov.lastRunOpts.ToolGate.Check(context.Background(), req("run_command", `{"command":"rm -rf /tmp/x"}`, "rm -rf /tmp/x")); d.Allow || d.Source != "profile" {
+		t.Errorf("mission ToolGate must enforce mode DeniedTools, got %+v", d)
+	}
+	sessions, err := app.Store.ListSessions(5, 0, "")
+	if err != nil || len(sessions) == 0 {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	led, err := app.Store.LedgerSession(sessions[0].ID)
+	if err != nil {
+		t.Fatalf("LedgerSession: %v", err)
+	}
+	if led.Surface != principal.SurfaceShell {
+		t.Errorf("mission session Surface = %q, want %q", led.Surface, principal.SurfaceShell)
+	}
+
+	// Corrupt permissions.yaml must return an error instead of being silently discarded.
+	if err := os.WriteFile(policy.ProjectFile(app.ProjectRoot), []byte("allow: [broken\n"), 0o644); err != nil {
+		t.Fatalf("write bad permissions.yaml: %v", err)
+	}
+	if err := sh.RunMissionFile(context.Background(), steerPath, false); err == nil || !strings.Contains(err.Error(), "permissions:") {
+		t.Fatalf("expected permissions error from RunMissionFile, got %v", err)
 	}
 }

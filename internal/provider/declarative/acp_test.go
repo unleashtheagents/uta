@@ -290,4 +290,19 @@ func TestACPProvider_YAMLBuildDetectRunResumeAndPermissionBridge(t *testing.T) {
 	if !sawDenied {
 		t.Error("expected EventToolDenied when ToolGate denied session/request_permission")
 	}
+
+	// 4. AllowedTools forwarded onto ACP client blocks unlisted tools before ToolGate.
+	aevents := make(chan provider.Event, 32)
+	res3, err := prov.RunHeadless(context.Background(), "run safe tests", provider.RunOptions{
+		Workdir:      t.TempDir(),
+		AllowedTools: []string{"read_file"},
+		ToolGate:     acpTestGate{allow: true},
+	}, aevents)
+	close(aevents)
+	if err != nil {
+		t.Fatalf("RunHeadless(AllowedTools): %v", err)
+	}
+	if !strings.Contains(res3.FinalText, "perm=cancelled") {
+		t.Errorf("AllowedTools FinalText = %q, expected perm=cancelled when Bash not in AllowedTools", res3.FinalText)
+	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/ghpr"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/policy"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/redact"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -710,24 +711,36 @@ func prWatchFixWithPolicy(
 		}},
 	}
 
-	mode, cleanup, perr := configurePRRunRequest(ctx, prRunSetup{
-		cmd:       cmd,
-		app:       turn.app,
-		bus:       bus,
-		recorder:  recorder,
-		cancel:    cancel,
-		wallClock: turn.timeout,
-		stdin:     turn.stdin,
-		errw:      turn.errw,
-	}, &req)
+	runCtx := ctx
+	runCancel := cancel
+	if runCancel == nil {
+		var localCancel context.CancelFunc
+		runCtx, localCancel = context.WithCancel(ctx)
+		defer localCancel()
+		runCancel = localCancel
+	}
+
+	preamble, perr := applyOrchestrationPreamble(runCtx, orchestrationPreambleConfig{
+		Cmd:             cmd,
+		App:             turn.app,
+		Bus:             bus,
+		Recorder:        recorder,
+		Cancel:          runCancel,
+		Workdir:         turn.workdir,
+		BudgetWallClock: turn.timeout,
+		Surface:         principal.SurfaceCLI,
+		Stdin:           turn.stdin,
+		ErrOut:          turn.errw,
+	}, forRunRequest(&req))
 	if perr != nil {
 		bus.Shutdown()
 		<-renderDone
 		return "", false, "", perr
 	}
-	defer cleanup()
+	defer preamble.Close()
+	mode := preamble.Mode
 
-	result, runErr := sup.Run(ctx, req)
+	result, runErr := sup.Run(runCtx, req)
 	if result.SessionID != "" {
 		_ = state.TouchActiveSession(turn.app.StateDir, result.SessionID)
 	}
@@ -768,6 +781,7 @@ func prWatchFixWithPolicy(
 		verifyTurn.deniedTools = req.DeniedTools
 		verifyTurn.mcpConfigPath = req.MCPConfigPath
 		verifyTurn.modeName = req.ModeName
+		verifyTurn.surface = req.Surface
 		verifyTurn.toolGate = req.ToolGate
 		// The loop takes its own snapshot on the first local failure; the
 		// guard instance is the same, so it keeps watching the same files.

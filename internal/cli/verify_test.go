@@ -3,8 +3,14 @@ package cli
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/unleashtheagents/uta/internal/policy"
+	"github.com/unleashtheagents/uta/internal/principal"
+	"github.com/unleashtheagents/uta/internal/provider"
 )
 
 // scriptedVerify returns a verify func that yields the given exit codes in
@@ -153,5 +159,68 @@ func TestExecVerifyCommand(t *testing.T) {
 	}
 	if !strings.Contains(tail, "boom") {
 		t.Errorf("tail should capture stderr, got %q", tail)
+	}
+}
+
+func TestExecVerifyCommandWithEnv_ForwardsProjectEnv(t *testing.T) {
+	dir := t.TempDir()
+	code, tail := execVerifyCommandWithEnv(context.Background(), `printf '%s' "$UTA_PROJECT_ROOT"`, dir, []string{"UTA_PROJECT_ROOT=/expected/root"}, 0)
+	if code != 0 {
+		t.Fatalf("exit=%d tail=%q", code, tail)
+	}
+	if strings.TrimSpace(tail) != "/expected/root" {
+		t.Errorf("got %q, want /expected/root", tail)
+	}
+}
+
+func TestRunWorkerTurn_SurfaceCapabilityRulesAndPermissionsError(t *testing.T) {
+	app := newPreambleTestApp(t)
+	prov := &shellInspectProvider{name: "vstub"}
+	if err := app.Registry.Register(prov, false); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	var errBuf strings.Builder
+	cfg := verifyConfig{
+		workdir:      app.ProjectRoot,
+		worker:       "vstub",
+		timeout:      10 * time.Second,
+		noColor:      true,
+		app:          app,
+		stdin:        strings.NewReader(""),
+		errw:         &errBuf,
+		allowedTools: []string{"read_file"},
+		deniedTools:  []string{"Bash(rm -rf *)"},
+	}
+
+	sid, err := runWorkerTurn(context.Background(), cfg, "repair goal", "repair", "fix it")
+	if err != nil {
+		t.Fatalf("runWorkerTurn: %v", err)
+	}
+	if sid == "" {
+		t.Fatal("expected non-empty session ID")
+	}
+	led, err := app.Store.LedgerSession(sid)
+	if err != nil {
+		t.Fatalf("LedgerSession: %v", err)
+	}
+	if led.Surface != principal.SurfaceCLI {
+		t.Errorf("session Surface = %q, want %q", led.Surface, principal.SurfaceCLI)
+	}
+	if prov.lastRunOpts.ToolGate == nil {
+		t.Fatal("expected ToolGate to be wired on repair turn")
+	}
+	if d, _ := prov.lastRunOpts.ToolGate.Check(context.Background(), provider.ToolRequest{
+		Tool: "write_file", Arguments: `{"path":"a.go"}`, Isolated: true,
+	}); d.Allow || d.Source != "profile" {
+		t.Errorf("expected ToolGate to enforce AllowedTools on repair turn, got %+v", d)
+	}
+
+	// Malformed permissions.yaml must fail loudly instead of being silently discarded.
+	if err := os.WriteFile(policy.ProjectFile(app.ProjectRoot), []byte("allow: [bad\n"), 0o644); err != nil {
+		t.Fatalf("write invalid permissions.yaml: %v", err)
+	}
+	if _, err := runWorkerTurn(context.Background(), cfg, "repair goal", "repair", "fix it"); err == nil || !strings.Contains(err.Error(), "permissions:") {
+		t.Fatalf("expected permissions error from runWorkerTurn, got %v", err)
 	}
 }

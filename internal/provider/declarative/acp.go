@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/unleashtheagents/uta/internal/acp"
+	acpclient "github.com/unleashtheagents/uta/internal/acp/client"
 	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/sandbox"
@@ -222,13 +222,14 @@ func (p *ACPProvider) run(ctx context.Context, sessionID, prompt string, opts pr
 		return provider.RunResult{}, fmt.Errorf("%s start: %w: %v", p.cfg.Name, provider.ErrTransport, err)
 	}
 
-	client := acp.NewClient("uta", version.Version)
-	turnRes, turnErr := client.RunTurn(ctx, stdout, stdin, acp.TurnRequest{
+	client := acpclient.NewClient("uta", version.Version)
+	turnRes, turnErr := client.RunTurn(ctx, stdout, stdin, acpclient.TurnRequest{
 		Prompt:          prompt,
 		PriorSessionID:  sessionID,
 		Workdir:         opts.Workdir,
 		Mode:            p.cfg.Mode,
 		PreApproveTools: opts.PreApproveTools,
+		AllowedTools:    opts.AllowedTools,
 		DeniedTools:     opts.DeniedTools,
 		ToolGate:        opts.ToolGate,
 	}, events)

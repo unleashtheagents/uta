@@ -1,4 +1,8 @@
-package acp
+// Package client implements a bidirectional Agent Client Protocol (ACP)
+// JSON-RPC 2.0 stdio client that drives external ACP-compliant coding agents
+// and bridges their session/request_permission callbacks through uta's
+// capability gate and ToolGate.
+package client
 
 import (
 	"bufio"
@@ -15,8 +19,19 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/acp/proto"
 	"github.com/unleashtheagents/uta/internal/engine/capability"
 	"github.com/unleashtheagents/uta/internal/provider"
+)
+
+const (
+	// maxRawOutputBytes bounds raw stdio capture per ACP turn so a verbose
+	// external agent cannot cause unbounded memory growth.
+	maxRawOutputBytes = 4 * 1024 * 1024
+
+	// maxConcurrentPermRequests bounds concurrent session/request_permission
+	// handler goroutines per turn; excess concurrent requests fail closed.
+	maxConcurrentPermRequests = 16
 )
 
 // TurnRequest describes one prompt turn sent by Client to an external ACP agent.
@@ -88,6 +103,26 @@ func (e *turnEmitter) stop() {
 	e.mu.Unlock()
 }
 
+func appendBoundedRaw(buf *bytes.Buffer, line []byte, limit int) {
+	if buf == nil || limit <= 0 || buf.Len() >= limit {
+		return
+	}
+	rem := limit - buf.Len()
+	if len(line)+1 <= rem {
+		buf.Write(line)
+		buf.WriteByte('\n')
+		return
+	}
+	if len(line) >= rem {
+		buf.Write(line[:rem])
+		return
+	}
+	buf.Write(line)
+	if buf.Len() < limit {
+		buf.WriteByte('\n')
+	}
+}
+
 // RunTurn drives a complete ACP handshake and prompt turn over r (agent stdout)
 // and w (agent stdin):
 //  1. initialize (protocolVersion: 1, clientCapabilities)
@@ -108,14 +143,15 @@ func (c *Client) RunTurn(ctx context.Context, r io.Reader, w io.Writer, req Turn
 		finalText strings.Builder
 		nextID    atomic.Int64
 		pendingMu sync.Mutex
-		pending   = map[string]chan Message{}
+		pending   = map[string]chan proto.Message{}
 		permWG    sync.WaitGroup
+		permSem   = make(chan struct{}, maxConcurrentPermRequests)
 		gateErrMu sync.Mutex
 		gateErr   error
 	)
 	enc.SetIndent("", "")
 
-	writeMsg := func(msg *Message) error {
+	writeMsg := func(msg *proto.Message) error {
 		if msg == nil {
 			return nil
 		}
@@ -152,15 +188,14 @@ func (c *Client) RunTurn(ctx context.Context, r io.Reader, w io.Writer, req Turn
 		for sc.Scan() {
 			line := sc.Bytes()
 			rawMu.Lock()
-			rawBuf.Write(line)
-			rawBuf.WriteByte('\n')
+			appendBoundedRaw(&rawBuf, line, maxRawOutputBytes)
 			rawMu.Unlock()
 
 			trimmed := strings.TrimSpace(string(line))
 			if trimmed == "" {
 				continue
 			}
-			var msg Message
+			var msg proto.Message
 			if err := json.Unmarshal([]byte(trimmed), &msg); err != nil {
 				chunkPayload, _ := json.Marshal(map[string]string{"line": trimmed})
 				emitter.emit(provider.EventStdoutChunk, chunkPayload)
@@ -173,23 +208,41 @@ func (c *Client) RunTurn(ctx context.Context, r io.Reader, w io.Writer, req Turn
 			if msg.Method != "" && hasID {
 				switch msg.Method {
 				case "session/request_permission":
-					permWG.Add(1)
-					go func(id, params json.RawMessage) {
-						defer permWG.Done()
-						resp, gerr := evaluatePermissionRequest(ctx, id, params, req, emitter)
-						if gerr != nil {
-							gateErrMu.Lock()
-							if gateErr == nil {
-								gateErr = gerr
+					select {
+					case permSem <- struct{}{}:
+						permWG.Add(1)
+						go func(id, params json.RawMessage) {
+							defer func() {
+								<-permSem
+								permWG.Done()
+							}()
+							resp, gerr := evaluatePermissionRequest(ctx, id, params, req, emitter)
+							if gerr != nil {
+								gateErrMu.Lock()
+								if gateErr == nil {
+									gateErr = gerr
+								}
+								gateErrMu.Unlock()
 							}
-							gateErrMu.Unlock()
-						}
-						_ = writeMsg(resp)
-					}(msg.ID, msg.Params)
+							_ = writeMsg(resp)
+						}(msg.ID, msg.Params)
+					default:
+						pl, _ := json.Marshal(map[string]any{
+							"tool":   "unknown_tool",
+							"reason": "too many concurrent permission requests",
+							"source": "rate_limit",
+						})
+						emitter.emit(provider.EventToolDenied, pl)
+						_ = writeMsg(proto.OKResponse(msg.ID, map[string]any{
+							"outcome": map[string]any{
+								"outcome": "cancelled",
+							},
+						}))
+					}
 				case "ping":
-					_ = writeMsg(okResp(msg.ID, map[string]any{}))
+					_ = writeMsg(proto.OKResponse(msg.ID, map[string]any{}))
 				default:
-					_ = writeMsg(errResp(msg.ID, CodeMethodNotFound, "method not found: "+msg.Method))
+					_ = writeMsg(proto.ErrorResponse(msg.ID, proto.CodeMethodNotFound, "method not found: "+msg.Method))
 				}
 				continue
 			}
@@ -209,7 +262,7 @@ func (c *Client) RunTurn(ctx context.Context, r io.Reader, w io.Writer, req Turn
 
 			// 3. Response to an outbound client-to-agent request.
 			if hasID {
-				key := normalizeRPCID(msg.ID)
+				key := proto.IDKey(msg.ID)
 				pendingMu.Lock()
 				ch, ok := pending[key]
 				if ok {
@@ -235,7 +288,7 @@ func (c *Client) RunTurn(ctx context.Context, r io.Reader, w io.Writer, req Turn
 		if err != nil {
 			return nil, fmt.Errorf("marshal %s params: %w", method, err)
 		}
-		ch := make(chan Message, 1)
+		ch := make(chan proto.Message, 1)
 		pendingMu.Lock()
 		pending[key] = ch
 		pendingMu.Unlock()
@@ -246,7 +299,7 @@ func (c *Client) RunTurn(ctx context.Context, r io.Reader, w io.Writer, req Turn
 			pendingMu.Unlock()
 		}
 
-		reqMsg := &Message{
+		reqMsg := &proto.Message{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage(key),
 			Method:  method,
@@ -285,7 +338,7 @@ func (c *Client) RunTurn(ctx context.Context, r io.Reader, w io.Writer, req Turn
 			cleanupPending()
 			if cancelSessionID != "" {
 				cancelParams, _ := json.Marshal(map[string]string{"sessionId": cancelSessionID})
-				_ = writeMsg(&Message{
+				_ = writeMsg(&proto.Message{
 					JSONRPC: "2.0",
 					Method:  "session/cancel",
 					Params:  cancelParams,
@@ -300,7 +353,7 @@ func (c *Client) RunTurn(ctx context.Context, r io.Reader, w io.Writer, req Turn
 
 	// Step 1: initialize.
 	if _, err := call(ctx, "initialize", map[string]any{
-		"protocolVersion": ProtocolVersion,
+		"protocolVersion": proto.ProtocolVersion,
 		"clientCapabilities": map[string]any{
 			"fs": map[string]any{
 				"readTextFile":  false,
@@ -410,17 +463,6 @@ func (c *Client) RunTurn(ctx context.Context, r io.Reader, w io.Writer, req Turn
 	return res, nil
 }
 
-func normalizeRPCID(raw json.RawMessage) string {
-	s := strings.TrimSpace(string(raw))
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		var unq string
-		if json.Unmarshal(raw, &unq) == nil {
-			return unq
-		}
-	}
-	return s
-}
-
 func handleSessionUpdate(paramsRaw json.RawMessage, emitter *turnEmitter) string {
 	if len(paramsRaw) == 0 {
 		return ""
@@ -488,11 +530,11 @@ func handleSessionUpdate(paramsRaw json.RawMessage, emitter *turnEmitter) string
 
 func extractUpdateText(contentRaw json.RawMessage, fallbackText string) string {
 	if len(contentRaw) > 0 {
-		var single contentBlock
+		var single proto.ContentBlock
 		if json.Unmarshal(contentRaw, &single) == nil && (single.Type == "text" || single.Type == "") && single.Text != "" {
 			return single.Text
 		}
-		var blocks []contentBlock
+		var blocks []proto.ContentBlock
 		if json.Unmarshal(contentRaw, &blocks) == nil && len(blocks) > 0 {
 			var sb strings.Builder
 			for _, b := range blocks {
@@ -512,18 +554,12 @@ func extractUpdateText(contentRaw json.RawMessage, fallbackText string) string {
 	return fallbackText
 }
 
-type acpPermissionOption struct {
-	OptionID string `json:"optionId"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-}
-
 func evaluatePermissionRequest(
 	ctx context.Context,
 	id, paramsRaw json.RawMessage,
 	req TurnRequest,
 	emitter *turnEmitter,
-) (*Message, error) {
+) (*proto.Message, error) {
 	var p struct {
 		SessionID string `json:"sessionId"`
 		ToolCall  struct {
@@ -537,13 +573,13 @@ func evaluatePermissionRequest(
 			Arguments  json.RawMessage `json:"arguments"`
 		} `json:"toolCall"`
 		// Flat fallback fields for minimal agents/mocks.
-		Tool      string                `json:"tool"`
-		Name      string                `json:"name"`
-		Title     string                `json:"title"`
-		Kind      string                `json:"kind"`
-		Input     json.RawMessage       `json:"input"`
-		Arguments json.RawMessage       `json:"arguments"`
-		Options   []acpPermissionOption `json:"options"`
+		Tool      string                   `json:"tool"`
+		Name      string                   `json:"name"`
+		Title     string                   `json:"title"`
+		Kind      string                   `json:"kind"`
+		Input     json.RawMessage          `json:"input"`
+		Arguments json.RawMessage          `json:"arguments"`
+		Options   []proto.PermissionOption `json:"options"`
 	}
 	if len(paramsRaw) > 0 {
 		_ = json.Unmarshal(paramsRaw, &p)
@@ -558,7 +594,7 @@ func evaluatePermissionRequest(
 	toolName, argsJSON, summary := normalizeACPToolCall(name, tool, title, kind, rawIn)
 	allowOptionID := pickAllowOptionID(p.Options)
 
-	denyReply := func(reason, source string) *Message {
+	denyReply := func(reason, source string) *proto.Message {
 		pl, _ := json.Marshal(map[string]any{
 			"tool":      toolName,
 			"arguments": string(argsJSON),
@@ -567,14 +603,14 @@ func evaluatePermissionRequest(
 			"source":    source,
 		})
 		emitter.emit(provider.EventToolDenied, pl)
-		return okResp(id, map[string]any{
+		return proto.OKResponse(id, map[string]any{
 			"outcome": map[string]any{
 				"outcome": "cancelled",
 			},
 		})
 	}
-	allowReply := func() *Message {
-		return okResp(id, map[string]any{
+	allowReply := func() *proto.Message {
+		return proto.OKResponse(id, map[string]any{
 			"outcome": map[string]any{
 				"outcome":  "selected",
 				"optionId": allowOptionID,
@@ -636,7 +672,7 @@ func evaluatePermissionRequest(
 	return denyReply("mutating tool requires ToolGate or PreApproveTools", "default"), nil
 }
 
-func pickAllowOptionID(options []acpPermissionOption) string {
+func pickAllowOptionID(options []proto.PermissionOption) string {
 	for _, opt := range options {
 		k := strings.ToLower(strings.TrimSpace(opt.Kind))
 		if k == "allow_once" && opt.OptionID != "" {
@@ -764,6 +800,13 @@ func isReadOnlyACPTool(toolName, kind string) bool {
 		return true
 	}
 	return false
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
 }
 
 func firstRaw(candidates ...json.RawMessage) json.RawMessage {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 )
 
@@ -116,36 +117,20 @@ The debate is recorded as a normal session: each turn is a subtask, so
 				agentLabels = []string{agents[0], agents[1]}
 			}
 
-			// Mode plumbing: reuse ApplyProfile via a scratch RunRequest so
-			// --mode env + budget policies apply to discussions identically.
-			mode, merr := resolveActiveMode(cmd, app)
-			if merr != nil {
-				return merr
-			}
-			var rr engine.RunRequest
-			engine.ApplyProfile(&rr, mode)
-
-			subtaskEnv := append(rr.Env, app.ProjectSubtaskEnv()...)
 			if app.InProject() && workdir == "" {
 				workdir = app.ProjectRoot
 			}
 
 			req := engine.DiscussionRequest{
-				Topic:            topic,
-				Council:          council,
-				Rounds:           rounds,
-				TurnTimeout:      turnTimeout,
-				RunTimeout:       runTimeout,
-				Workdir:          workdir,
-				Env:              subtaskEnv,
-				SynthWorker:      synthName,
-				SkipSynthesis:    noSynth,
-				ModeName:         rr.ModeName,
-				MaxTokens:        rr.MaxTokens,
-				MaxUSDCents:      rr.MaxUSDCents,
-				PerCallMaxTokens: rr.PerCallMaxTokens,
-				AllowedTools:     rr.AllowedTools,
-				DeniedTools:      rr.DeniedTools,
+				Topic:         topic,
+				Council:       council,
+				Rounds:        rounds,
+				TurnTimeout:   turnTimeout,
+				RunTimeout:    runTimeout,
+				Workdir:       workdir,
+				Env:           app.ProjectSubtaskEnv(),
+				SynthWorker:   synthName,
+				SkipSynthesis: noSynth,
 			}
 
 			ctx, cancel := signalContext(cmd.Context())
@@ -153,6 +138,22 @@ The debate is recorded as a normal session: each turn is a subtask, so
 
 			bus := trajectory.NewBus()
 			defer bus.Shutdown()
+
+			recorder := trajectory.NewRecorder(app.Store)
+			preamble, perr := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+				Cmd:             cmd,
+				App:             app,
+				Bus:             bus,
+				Recorder:        recorder,
+				Cancel:          cancel,
+				Workdir:         workdir,
+				BudgetWallClock: runTimeout,
+				Surface:         principal.SurfaceCLI,
+			}, forDiscussionRequest(&req))
+			if perr != nil {
+				return perr
+			}
+			defer preamble.Close()
 
 			// Live transcript: headers to stderr, turn text to stdout as it
 			// lands, budget alerts inline. JSON mode stays machine-clean.
@@ -166,9 +167,10 @@ The debate is recorded as a normal session: each turn is a subtask, so
 			deps := engine.Deps{
 				Store:    app.Store,
 				Blobs:    app.Blobs,
-				Recorder: trajectory.NewRecorder(app.Store),
+				Recorder: recorder,
 				Bus:      bus,
-				Registry: app.Registry, Usage: app.Usage,
+				Registry: app.Registry,
+				Usage:    app.Usage,
 			}
 			start := time.Now()
 			res, runErr := engine.New(deps).Discuss(ctx, req)

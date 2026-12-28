@@ -19,13 +19,11 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
-	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/provider/builtin"
-	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/skills"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -1018,8 +1016,10 @@ func (s *utaShell) ExecTurnAs(parent context.Context, worker, goal string) error
 // which carries the prior context. Either way the resulting session becomes
 // the one the next turn continues.
 func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
-	ctx, stop := turnSignalContext(parent)
+	turnCtx, stop := turnSignalContext(parent)
 	defer stop()
+	ctx, cancel := context.WithCancel(turnCtx)
+	defer cancel()
 	if f, ok := s.stdin.(*os.File); ok {
 		restore := suppressEcho(f)
 		defer restore()
@@ -1058,13 +1058,6 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 	renderDone := rdr.Subscribe(bus)
 
 	recorder := trajectory.NewRecorder(s.app.Store)
-	sent := sentinel.NewSentinel(sentinel.Config{
-		BudgetWallClock: s.runTimeout,
-		PublishOnBus:    bus,
-		Recorder:        recorder,
-	})
-	go sent.Watch(ctx, bus)
-
 	sup := engine.New(engine.Deps{
 		Store:      s.app.Store,
 		Blobs:      s.app.Blobs,
@@ -1083,13 +1076,23 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 	if m := s.models[worker]; m != "" {
 		modelEnv = []string{m}
 	}
-	gate := &hitl.Gate{StateDir: s.app.StateDir, Stdin: s.stdin, Stderr: s.errw}
-	toolGate, err := newToolGate(s.app, s.effectiveWorkdir(), s.preApprove, s.stdin, s.errw)
-	if err != nil {
-		return fmt.Errorf("permissions: %w", err)
+
+	preambleCfg := orchestrationPreambleConfig{
+		App:             s.app,
+		Bus:             bus,
+		Recorder:        recorder,
+		Cancel:          cancel,
+		Workdir:         s.effectiveWorkdir(),
+		BudgetWallClock: s.runTimeout,
+		Mode:            s.mode,
+		ModePreloaded:   true,
+		Surface:         principal.SurfaceShell,
+		Stdin:           s.stdin,
+		ErrOut:          s.errw,
 	}
 
 	var result engine.RunResult
+	var err error
 	if s.sessionID == "" {
 		req := engine.RunRequest{
 			Goal:            goal,
@@ -1098,11 +1101,9 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 			MaxSubtasks:     s.maxSubtasks,
 			SubtaskTimeout:  s.subtaskTimeout,
 			RunTimeout:      s.runTimeout,
-			PreApproveTools: s.preApprove,
+			PreApproveTools: append([]string(nil), s.preApprove...),
 			Workdir:         s.workdir,
 			Env:             env,
-			HITL:            gate,
-			ToolGate:        toolGate,
 		}
 		if s.direct || autoDirect {
 			applyDirectMode(&req)
@@ -1119,14 +1120,14 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 				}
 			}
 		}
-		engine.ApplyProfile(&req, s.mode)
-		req.Env = append(req.Env, modelEnv...)
-		if s.mode != nil && len(s.mode.MCPServers) > 0 {
-			warnMCPProbes(s.errw, engine.ApplyMCPBridge(ctx, &req, s.mode))
-			if req.MCPConfigPath != "" {
-				defer os.Remove(req.MCPConfigPath)
-			}
+		preamble, perr := applyOrchestrationPreamble(ctx, preambleCfg, forRunRequest(&req))
+		if perr != nil {
+			bus.Shutdown()
+			<-renderDone
+			return perr
 		}
+		defer preamble.Close()
+		req.Env = append(req.Env, modelEnv...)
 		result, err = sup.Run(ctx, req)
 	} else {
 		req := engine.ResumeRequest{
@@ -1135,20 +1136,18 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 			WorkerName:      worker,
 			SubtaskTimeout:  s.subtaskTimeout,
 			RunTimeout:      s.runTimeout,
-			PreApproveTools: s.preApprove,
+			PreApproveTools: append([]string(nil), s.preApprove...),
 			Workdir:         s.workdir,
 			Env:             env,
-			HITL:            gate,
-			ToolGate:        toolGate,
 		}
-		engine.ApplyProfileToResume(&req, s.mode)
+		preamble, perr := applyOrchestrationPreamble(ctx, preambleCfg, forResumeRequest(&req))
+		if perr != nil {
+			bus.Shutdown()
+			<-renderDone
+			return perr
+		}
+		defer preamble.Close()
 		req.Env = append(req.Env, modelEnv...)
-		if s.mode != nil && len(s.mode.MCPServers) > 0 {
-			warnMCPProbes(s.errw, engine.ApplyMCPBridgeToResume(ctx, &req, s.mode))
-			if req.MCPConfigPath != "" {
-				defer os.Remove(req.MCPConfigPath)
-			}
-		}
 		result, err = sup.Resume(ctx, req)
 	}
 
@@ -1210,8 +1209,10 @@ func (s *utaShell) RunMissionFile(parent context.Context, path string, checkOnly
 		return nil
 	}
 
-	ctx, stop := turnSignalContext(parent)
+	turnCtx, stop := turnSignalContext(parent)
 	defer stop()
+	ctx, cancel := context.WithCancel(turnCtx)
+	defer cancel()
 
 	detections := s.app.Registry.DetectAll(ctx)
 	available := availableProviders(s.app.Registry.Names(), detections)
@@ -1222,11 +1223,41 @@ func (s *utaShell) RunMissionFile(parent context.Context, path string, checkOnly
 	renderDone := rdr.Subscribe(bus)
 
 	recorder := trajectory.NewRecorder(s.app.Store)
-	sent := sentinel.NewSentinel(sentinel.Config{
-		PublishOnBus: bus,
-		Recorder:     recorder,
-	})
-	go sent.Watch(ctx, bus)
+	req := engine.MissionRequest{
+		Program:       prog,
+		SourceFile:    filepath.Base(path),
+		DefaultWorker: s.worker,
+		Available:     available,
+		Workdir:       s.workdir,
+		Env:           s.app.ProjectSubtaskEnv(),
+		Policy:        policy,
+		HITLStateDir:  s.app.StateDir,
+	}
+
+	var budgetWallClock time.Duration
+	if prog.Mission.Budget != nil && prog.Mission.Budget.Deadline > 0 {
+		budgetWallClock = prog.Mission.Budget.Deadline
+	}
+	preamble, perr := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+		App:             s.app,
+		Bus:             bus,
+		Recorder:        recorder,
+		Cancel:          cancel,
+		Workdir:         s.effectiveWorkdir(),
+		BudgetWallClock: budgetWallClock,
+		Mode:            s.mode,
+		ModePreloaded:   true,
+		Surface:         principal.SurfaceShell,
+		PreApprove:      s.preApprove,
+		Stdin:           s.stdin,
+		ErrOut:          s.errw,
+	}, forMissionRequest(&req))
+	if perr != nil {
+		bus.Shutdown()
+		<-renderDone
+		return perr
+	}
+	defer preamble.Close()
 
 	sup := engine.New(engine.Deps{
 		Store:      s.app.Store,
@@ -1239,23 +1270,7 @@ func (s *utaShell) RunMissionFile(parent context.Context, path string, checkOnly
 		Whiteboard: whiteboard.New(s.app.Store.DB),
 	})
 
-	var rr engine.RunRequest
-	engine.ApplyProfile(&rr, s.mode)
-	env := append(rr.Env, s.app.ProjectSubtaskEnv()...)
-	toolGate, _ := newToolGate(s.app, s.effectiveWorkdir(), s.preApprove, s.stdin, s.errw)
-
-	res, err := sup.RunMission(ctx, engine.MissionRequest{
-		Program:       prog,
-		SourceFile:    filepath.Base(path),
-		DefaultWorker: s.worker,
-		Available:     available,
-		Workdir:       s.workdir,
-		Env:           env,
-		ModeName:      rr.ModeName,
-		Policy:        policy,
-		HITLStateDir:  s.app.StateDir,
-		ToolGate:      toolGate,
-	})
+	res, err := sup.RunMission(ctx, req)
 
 	bus.Shutdown()
 	<-renderDone

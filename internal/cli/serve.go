@@ -32,6 +32,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/version"
+	"github.com/unleashtheagents/uta/internal/web"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
@@ -228,7 +229,9 @@ func runWebServerWithOptions(ctx context.Context, app *App, port int, errOut io.
 	addr := ln.Addr().String()
 	urlStr := "http://" + addr
 
-	handler, _, _ := newWebServerHandler(ctx, app, errOut, token)
+	deps := buildWebDeps(ctx, app, errOut, token)
+	deps.MCPToken = mcpToken
+	handler := web.NewHandler(deps)
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,

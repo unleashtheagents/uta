@@ -2,6 +2,7 @@ package improve
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,11 +17,15 @@ import (
 // stubProvider is a minimal AgentProvider so MaybeRetrospective can be
 // exercised without a real CLI.
 type stubProvider struct {
-	name   string
-	output string
-	runErr error
-	called int
-	lastPr string
+	name      string
+	output    string
+	runErr    error
+	called    int
+	lastPr    string
+	tokensIn  int64
+	tokensOut int64
+	usdCents  int64
+	exactUSD  float64
 }
 
 func (s *stubProvider) Name() string { return s.name }
@@ -36,7 +41,13 @@ func (s *stubProvider) RunHeadless(
 	if s.runErr != nil {
 		return provider.RunResult{}, s.runErr
 	}
-	return provider.RunResult{FinalText: s.output}, nil
+	return provider.RunResult{
+		FinalText:      s.output,
+		TokensIn:       s.tokensIn,
+		TokensOut:      s.tokensOut,
+		ApproxUSDCents: s.usdCents,
+		ExactUSD:       s.exactUSD,
+	}, nil
 }
 
 func openTestStore(t *testing.T) *store.Store {
@@ -567,3 +578,70 @@ var errBoom = errBoomT("boom")
 type errBoomT string
 
 func (e errBoomT) Error() string { return string(e) }
+
+func TestMaybeRetrospective_UsageBeforeCallBlocksAndAfterCallRecords(t *testing.T) {
+	st := openTestStore(t)
+	reg := provider.NewRegistry()
+	prov := &stubProvider{
+		name:      "stub",
+		output:    "## Lessons\n\nRecord spend.\n",
+		tokensIn:  500,
+		tokensOut: 200,
+		usdCents:  7,
+		exactUSD:  0.07,
+	}
+	if err := reg.Register(prov, false); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	prior := seedSession(t, st, "dev", "prior", 0)
+	for i := 1; i < 5; i++ {
+		seedSession(t, st, "dev", "g", i)
+	}
+
+	// 1. BeforeCall refusal aborts before provider runs, emits RetrospectiveCompleted error, wraps ErrQuota.
+	blockedHook := &improveUsageHookStub{beforeErr: provider.ErrQuota}
+	recorder := trajectory.NewRecorder(st)
+	resBlocked, err := MaybeRetrospective(context.Background(),
+		RetroDeps{Store: st, Registry: reg, Recorder: recorder, Usage: blockedHook},
+		RetroRequest{
+			ModeName: "dev", ProjectRoot: t.TempDir(),
+			WorkerName: "stub", Every: 5, PriorSessionID: prior,
+		},
+	)
+	if !errors.Is(err, provider.ErrQuota) {
+		t.Fatalf("expected ErrQuota when BeforeCall blocks, got %v", err)
+	}
+	if prov.called != 0 {
+		t.Fatalf("provider should not be called when blocked, called=%d", prov.called)
+	}
+	if resBlocked == nil || !resBlocked.Triggered || resBlocked.Path != "" {
+		t.Errorf("unexpected blocked result: %+v", resBlocked)
+	}
+
+	// 2. Allowed run invokes AfterCall with token + USD usage and synthesis role.
+	okHook := &improveUsageHookStub{}
+	resOK, err := MaybeRetrospective(context.Background(),
+		RetroDeps{Store: st, Registry: reg, Recorder: recorder, Usage: okHook},
+		RetroRequest{
+			ModeName: "dev", ProjectRoot: t.TempDir(),
+			WorkerName: "stub", Every: 5, PriorSessionID: prior,
+		},
+	)
+	if err != nil {
+		t.Fatalf("MaybeRetrospective allowed: %v", err)
+	}
+	if !resOK.Triggered || resOK.Path == "" {
+		t.Fatalf("expected triggered retrospective with written path, got %+v", resOK)
+	}
+	if len(okHook.before) != 1 || okHook.before[0] != "stub" {
+		t.Errorf("BeforeCall = %v, want [stub]", okHook.before)
+	}
+	if len(okHook.after) != 1 {
+		t.Fatalf("AfterCall count = %d, want 1", len(okHook.after))
+	}
+	rec := okHook.after[0]
+	if rec.Provider != "stub" || rec.Role != provider.RoleSynthesis || rec.SessionID != prior ||
+		rec.TokensIn != 500 || rec.TokensOut != 200 || rec.USDCents != 7 || rec.USD != 0.07 {
+		t.Errorf("unexpected UsageRecord: %+v", rec)
+	}
+}

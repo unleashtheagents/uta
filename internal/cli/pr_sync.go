@@ -13,6 +13,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/ghpr"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/policy"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/redact"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -221,22 +222,25 @@ func executePRSync(cmd *cobra.Command, selector string, opts *prSyncOptions) err
 		GateGuard:       gateRules,
 	}
 
-	mode, cleanup, perr := configurePRRunRequest(ctx, prRunSetup{
-		cmd:       cmd,
-		app:       app,
-		bus:       bus,
-		recorder:  recorder,
-		cancel:    cancel,
-		wallClock: opts.runTimeout,
-		stdin:     cmd.InOrStdin(),
-		errw:      errw,
-	}, &req)
+	preamble, perr := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+		Cmd:             cmd,
+		App:             app,
+		Bus:             bus,
+		Recorder:        recorder,
+		Cancel:          cancel,
+		Workdir:         workdir,
+		BudgetWallClock: opts.runTimeout,
+		Surface:         principal.SurfaceCLI,
+		Stdin:           cmd.InOrStdin(),
+		ErrOut:          errw,
+	}, forRunRequest(&req))
 	if perr != nil {
 		bus.Shutdown()
 		<-renderDone
 		return perr
 	}
-	defer cleanup()
+	defer preamble.Close()
+	mode := preamble.Mode
 
 	result, runErr := sup.Run(ctx, req)
 	if result.SessionID != "" {
@@ -288,6 +292,7 @@ func executePRSync(cmd *cobra.Command, selector string, opts *prSyncOptions) err
 			deniedTools:   req.DeniedTools,
 			mcpConfigPath: req.MCPConfigPath,
 			modeName:      req.ModeName,
+			surface:       req.Surface,
 			toolGate:      req.ToolGate,
 		})
 		if !ok {
