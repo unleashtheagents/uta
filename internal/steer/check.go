@@ -2,6 +2,7 @@ package steer
 
 import (
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 )
@@ -31,7 +32,15 @@ var builtinSteerFuncs = map[string]int{
 //   - let bindings are unique and identifiers resolve
 //   - warnings: unused lets, unused agent fns, missing emit
 func Check(prog *Program, src string) []Diag {
-	c := &checker{prog: prog, lines: strings.Split(src, "\n"), refines: map[string]int{}, lensSets: map[string][]string{}, choices: map[string][]string{}}
+	c := &checker{
+		prog:         prog,
+		lines:        strings.Split(src, "\n"),
+		refines:      map[string]int{},
+		lensSets:     map[string][]string{},
+		choices:      map[string][]string{},
+		recalled:     map[string]bool{},
+		contextDecls: map[string]bool{},
+	}
 	c.run()
 	return c.diags
 }
@@ -131,6 +140,12 @@ type checker struct {
 	// it can hold, so a condition that compares it with anything else is
 	// caught as a typo instead of becoming a branch that never runs.
 	choices map[string][]string
+	// recalled tracks bindings whose value came from `recall` without an
+	// intervening `judge` (Paper No. 02 Open Question Q5).
+	recalled map[string]bool
+	// contextDecls names every `context <name> = load(...)` in the mission so
+	// agent fn prompts may interpolate ${name} directly as shared context.
+	contextDecls map[string]bool
 }
 
 func (c *checker) errAt(p Pos, format string, args ...any) {
@@ -196,6 +211,12 @@ func (c *checker) run() {
 		}
 	}
 
+	if c.prog.Mission != nil {
+		for _, cs := range c.prog.Mission.ContextDecls() {
+			c.contextDecls[cs.Name] = true
+		}
+	}
+
 	seen := map[string]Pos{}
 	for _, fn := range c.prog.Agents {
 		if prev, dup := seen[fn.Name]; dup {
@@ -232,9 +253,14 @@ func (c *checker) checkAgentFn(fn *AgentFn) {
 		params[p.Name] = true
 	}
 	for _, s := range fn.Prompt.Slots {
-		if !params[s.Name] {
+		if !params[s.Name] && !c.contextDecls[s.Name] {
+			candidates := paramNames(fn)
+			for ctxName := range c.contextDecls {
+				candidates = append(candidates, ctxName)
+			}
+			sort.Strings(candidates)
 			c.errAt(s.Pos, "prompt of agent fn %q interpolates ${%s}, which is not a parameter%s",
-				fn.Name, s.Name, suggest(s.Name, paramNames(fn)))
+				fn.Name, s.Name, suggest(s.Name, candidates))
 		}
 	}
 }
@@ -306,6 +332,22 @@ func (c *checker) checkStmts(m *Mission, stmts []Stmt, lets map[string]Pos, used
 			lets[s.Name] = s.Pos
 			c.refines[s.Name] = c.refinementOf(s.Expr)
 			c.lensSets[s.Name] = c.lensSetOf(s.Expr)
+			if c.isRecallExpr(s.Expr) {
+				c.recalled[s.Name] = true
+			} else {
+				delete(c.recalled, s.Name)
+			}
+		case *ContextStmt:
+			if problem := ValidateContextPath(s.Path); problem != "" {
+				c.errAt(s.PathPos, "context %q: %s", s.Name, problem)
+			}
+			if prev, dup := lets[s.Name]; dup {
+				c.errAt(s.Pos, "binding %q already declared at line %d (bindings are immutable in v0)", s.Name, prev.Line)
+			}
+			lets[s.Name] = s.Pos
+			c.refines[s.Name] = 0
+			delete(c.lensSets, s.Name)
+			delete(c.recalled, s.Name)
 		case *EmitStmt:
 			c.checkExpr(s.Expr, lets, used, calledFns)
 			*emitted = true
@@ -319,6 +361,7 @@ func (c *checker) checkStmts(m *Mission, stmts []Stmt, lets map[string]Pos, used
 				// A person's choice is not a judged value.
 				c.refines[s.Bind] = 0
 				delete(c.lensSets, s.Bind)
+				delete(c.recalled, s.Bind)
 				c.choices[s.Bind] = s.Options
 			}
 			if s.Options != nil {
@@ -419,6 +462,7 @@ func (c *checker) checkBranch(m *Mission, stmts []Stmt, lets map[string]Pos, use
 		delete(c.refines, name)
 		delete(c.lensSets, name)
 		delete(c.choices, name)
+		delete(c.recalled, name)
 		delete(used, name)
 	}
 }
@@ -450,12 +494,23 @@ func (c *checker) checkExpr(e Expr, lets map[string]Pos, used, calledFns map[str
 		delete(c.refines, x.Var)
 		savedLenses, hadLenses := c.lensSets[x.Var]
 		delete(c.lensSets, x.Var)
+		savedRecalled, hadRecalled := c.recalled[x.Var]
+		delete(c.recalled, x.Var)
 		c.checkExpr(x.Body, child, used, calledFns)
 		if hadRefine {
 			c.refines[x.Var] = savedRefine
 		}
 		if hadLenses {
 			c.lensSets[x.Var] = savedLenses
+		}
+		if hadRecalled {
+			c.recalled[x.Var] = savedRecalled
+		}
+	case *RecallExpr:
+		if lit, ok := x.Query.(*StringLit); ok && strings.TrimSpace(lit.Value) == "" {
+			c.errAt(lit.Pos, "recall query must not be empty")
+		} else {
+			c.checkExpr(x.Query, lets, used, calledFns)
 		}
 	case *JudgeExpr:
 		c.checkExpr(x.Value, lets, used, calledFns)
@@ -472,6 +527,7 @@ func (c *checker) checkExpr(e Expr, lets map[string]Pos, used, calledFns map[str
 				continue
 			}
 			calledFns[by.Name] = true
+			c.checkFnContextSlots(by.Pos, fn, lets, used)
 			if len(fn.Params) < 1 {
 				c.errAt(by.Pos, "judge verifier %q needs at least one parameter — the runtime appends the judged value as the last argument", fn.Name)
 			} else if len(by.Args) != len(fn.Params)-1 {
@@ -520,6 +576,7 @@ func (c *checker) checkExpr(e Expr, lets map[string]Pos, used, calledFns map[str
 			return
 		}
 		calledFns[x.Name] = true
+		c.checkFnContextSlots(x.Pos, fn, lets, used)
 		if len(x.Args) != len(fn.Params) {
 			c.errAt(x.Pos, "%s takes %d argument(s) (%s), got %d",
 				fn.Name, len(fn.Params), strings.Join(paramNames(fn), ", "), len(x.Args))
@@ -633,9 +690,84 @@ func (c *checker) checkArgRefinement(fn *AgentFn, p Param, arg Expr) {
 	if got == 0 {
 		level += " (unjudged)"
 	}
+	if c.isRecallExpr(arg) {
+		c.errAt(arg.exprPos(),
+			"%s expects %s: %s but %s is %s — recalled memory never carries verification refinements (Paper No. 02 Q5); add the missing judge step first: `let %s_judged = judge %s by <verifier>, ... require %d of %d` and pass %s_judged",
+			fn.Name, p.Name, p.TypeString(), what, level, val, val, p.Refine, p.Refine, val)
+		return
+	}
 	c.errAt(arg.exprPos(),
 		"%s expects %s: %s but %s is %s — add the missing judge step first: `let %s_judged = judge %s by <verifier>, ... require %d of %d` and pass %s_judged",
 		fn.Name, p.Name, p.TypeString(), what, level, val, val, p.Refine, p.Refine, val)
+}
+
+func (c *checker) checkFnContextSlots(callPos Pos, fn *AgentFn, lets map[string]Pos, used map[string]bool) {
+	params := make(map[string]bool, len(fn.Params))
+	for _, p := range fn.Params {
+		params[p.Name] = true
+	}
+	for _, s := range fn.Prompt.Slots {
+		if params[s.Name] || !c.contextDecls[s.Name] {
+			continue
+		}
+		if _, ok := lets[s.Name]; !ok {
+			c.errAt(callPos, "agent fn %q interpolates context ${%s} before `context %s = load(...)` is in scope", fn.Name, s.Name, s.Name)
+			continue
+		}
+		used[s.Name] = true
+	}
+}
+
+func (c *checker) isRecallExpr(e Expr) bool {
+	for {
+		switch x := e.(type) {
+		case *RecallExpr:
+			return true
+		case *RetryExpr:
+			e = x.Expr
+		case *ParForExpr:
+			saved, had := c.recalled[x.Var]
+			delete(c.recalled, x.Var)
+			rec := c.isRecallExpr(x.Body)
+			if had {
+				c.recalled[x.Var] = saved
+			}
+			return rec
+		case *Ident:
+			return c.recalled[x.Name]
+		default:
+			return false
+		}
+	}
+}
+
+// ValidateContextPath checks that a literal load("path") target is
+// non-empty, relative, and free of '..' escapes across Unix and Windows.
+// Returns "" when clean, or a human-readable reason when invalid.
+func ValidateContextPath(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return "load path must not be empty"
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "load path must not contain NUL bytes"
+	}
+	norm := strings.ReplaceAll(raw, "\\", "/")
+	if strings.HasPrefix(norm, "/") {
+		return fmt.Sprintf("path %q must be relative to the mission working directory", raw)
+	}
+	if len(norm) >= 2 && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) && norm[1] == ':' {
+		return fmt.Sprintf("path %q must be relative to the mission working directory", raw)
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return fmt.Sprintf("path %q escapes the mission working directory ('..' is not allowed)", raw)
+		}
+	}
+	clean := path.Clean(norm)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Sprintf("path %q must name a file inside the mission working directory", raw)
+	}
+	return ""
 }
 
 // checkArgLenses enforces named-lens subsumption at a call site: every

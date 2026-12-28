@@ -19,10 +19,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
-	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/policy"
-	"github.com/unleashtheagents/uta/internal/sentinel"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
@@ -331,12 +330,6 @@ func newIssueRunCmd() *cobra.Command {
 				effectivePreApprove = []string{"*"}
 			}
 
-			toolGate, err := newToolGate(app, workdir, effectivePreApprove, cmd.InOrStdin(), cmd.ErrOrStderr())
-			if err != nil {
-				return fmt.Errorf("permissions: %w", err)
-			}
-			toolGate.autoApprove = effectiveAutoApprove
-
 			iso := isoFlags.resolve(cmd, app, nil)
 			if !cmd.Flags().Changed("isolate") && !cmd.Flags().Changed("auto-isolate") && iso.Mode == "" {
 				iso.Mode = engine.IsolationAuto
@@ -351,39 +344,23 @@ func newIssueRunCmd() *cobra.Command {
 				Workdir:         workdir,
 				Env:             app.ProjectSubtaskEnv(),
 				Isolation:       iso,
-				ToolGate:        toolGate,
-				HITL: &hitl.Gate{
-					StateDir: app.StateDir,
-					Stdin:    cmd.InOrStdin(),
-					Stderr:   cmd.ErrOrStderr(),
-				},
 			}
 
-			mode, merr := resolveActiveMode(cmd, app)
-			if merr != nil {
-				return merr
-			}
-			engine.ApplyProfile(&req, mode)
-
-			if mode != nil && len(mode.MCPServers) > 0 {
-				probes := engine.ApplyMCPBridge(ctx, &req, mode)
-				for _, p := range probes {
-					if diag := engine.FormatMCPProbeError(p); diag != "" {
-						fmt.Fprintln(cmd.ErrOrStderr(), "warn:", diag)
-					}
-				}
-				if req.MCPConfigPath != "" {
-					defer os.Remove(req.MCPConfigPath)
-				}
-			}
-
-			sent := sentinel.NewSentinel(sentinel.Config{
-				BudgetWallClock: runTimeout,
-				PublishOnBus:    bus,
+			preamble, perr := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+				Cmd:             cmd,
+				App:             app,
+				Bus:             bus,
 				Recorder:        recorder,
 				Cancel:          cancel,
-			})
-			go sent.Watch(ctx, bus)
+				Workdir:         workdir,
+				BudgetWallClock: runTimeout,
+				AutoApprove:     effectiveAutoApprove,
+				Surface:         principal.SurfaceCLI,
+			}, forRunRequest(&req))
+			if perr != nil {
+				return perr
+			}
+			defer preamble.Close()
 
 			gateRules, gerr := guardFlags.rules(app, workdir)
 			if gerr != nil {
@@ -426,7 +403,7 @@ func newIssueRunCmd() *cobra.Command {
 					deniedTools:   req.DeniedTools,
 					mcpConfigPath: req.MCPConfigPath,
 					modeName:      req.ModeName,
-					toolGate:      toolGate,
+					toolGate:      preamble.ToolGate,
 				})
 				if !ok {
 					return exitWith(6)

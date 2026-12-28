@@ -6,21 +6,29 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
-	"github.com/unleashtheagents/uta/internal/acp"
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/improve"
 	"github.com/unleashtheagents/uta/internal/mcp"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/principal"
+	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/redact"
-	"github.com/unleashtheagents/uta/internal/sentinel"
+	"github.com/unleashtheagents/uta/internal/steer"
+	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/version"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
@@ -28,121 +36,294 @@ import (
 
 func newServeCmd() *cobra.Command {
 	var (
-		mcpMode     bool
-		mcpHTTPMode bool
-		acpMode     bool
-		webMode     bool
-		openBrowser bool
-		seedDemo    bool
-		port        int
-		printConfig string
+		mcpMode        bool
+		mcpHTTPMode    bool
+		acpMode        bool
+		webMode        bool
+		webOpen        bool
+		webDemo        bool
+		port           int
+		acpWorker      string
+		acpDirect      bool
+		acpPreApprove  []string
+		printConfig    string
+		printACPConfig string
 	)
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "expose uta as a server (MCP stdio/HTTP, ACP IDE Director, or SSE Web Mission Control)",
+		Short: "expose uta as a server (MCP stdio/HTTP, ACP editor stdio, or Web Dashboard)",
 		Long: `uta serve --mcp speaks JSON-RPC 2.0 over stdin/stdout per the Model
-Context Protocol spec. Pass --mcp-http to expose Streamable HTTP MCP on /mcp.
+Context Protocol 2025-11-25 spec (with 2025-06-18 / 2025-03-26 / 2024-11-05
+backward compatibility), advertising tools, resources, prompts, and HITL
+elicitation.
 
-uta serve --acp speaks the Agent Client Protocol (ACP) over stdin/stdout so
-Zed, JetBrains, Neovim, and VS Code can drive uta natively as a multi-agent
-AI Director with live DAG plans, tool call updates, and streaming answers.
+uta serve --mcp-http launches a Streamable HTTP MCP server at
+http://127.0.0.1:8081/mcp (or custom --port), enforcing localhost Host/Origin
+checks and optional UTA_MCP_TOKEN Bearer authentication.
 
-uta serve --web launches the real-time SSE Web Mission Control dashboard at
-http://127.0.0.1:8080 (plus Streamable HTTP MCP at /mcp and an A2A Agent Card
-at /.well-known/agent-card.json). Add --open to open your browser or --demo
-to seed a zero-key sample trajectory if the ledger is empty.
+uta serve --acp speaks the Agent Client Protocol (JSON-RPC 2.0 over stdio)
+for native IDE integration in Zed, JetBrains, and Neovim.
 
-For client setup, run "uta serve --print-mcp-config <client>" where
-<client> is one of: claude-code, cursor, zed, generic.`,
+uta serve --web launches an interactive local web dashboard at
+http://127.0.0.1:8080 (or custom --port) with live SSE streaming, ledger
+verification badges, subtask waterfall inspection, live Director steering,
+session forking, A2A JSON-RPC, and co-hosted /mcp.
+
+For client setup snippets, run:
+  uta serve --print-mcp-config <claude-code|cursor|zed|generic>
+  uta serve --print-acp-config <zed|jetbrains|neovim>`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if printConfig != "" && printACPConfig != "" {
+				return errors.New("pass only one of --print-mcp-config or --print-acp-config")
+			}
 			if printConfig != "" {
 				return runPrintMCPConfig(cmd, printConfig)
 			}
-			if webMode || mcpHTTPMode {
-				app, err := newApp(cmd.Context())
+			if printACPConfig != "" {
+				return runPrintACPConfig(cmd, printACPConfig)
+			}
+
+			modes := 0
+			for _, on := range []bool{mcpMode, mcpHTTPMode, acpMode, webMode} {
+				if on {
+					modes++
+				}
+			}
+			if modes > 1 {
+				return errors.New("pass only one of --mcp, --mcp-http, --acp, or --web")
+			}
+			if modes == 0 {
+				return errors.New("pass --mcp, --mcp-http, --acp, or --web to serve, or --print-mcp-config / --print-acp-config for a config snippet")
+			}
+			if webDemo && !webMode {
+				return errors.New("--demo requires --web")
+			}
+			if webOpen && !webMode {
+				return errors.New("--open requires --web")
+			}
+
+			ctx, cancel := signalContext(cmd.Context())
+			defer cancel()
+
+			if webMode && webDemo {
+				demoApp, demoDir, cleanup, err := openDemoTempApp(principal.SurfaceWeb)
 				if err != nil {
 					return err
 				}
-				defer app.Close()
-				if webMode {
-					app.Store.SetSurface(principal.SurfaceWeb)
-				} else {
-					app.Store.SetSurface(principal.SurfaceMCP)
+				defer cleanup()
+				if _, err := seedDemoData(demoApp.Store, demoApp.StateDir); err != nil {
+					return fmt.Errorf("seed demo data: %w", err)
 				}
-				if seedDemo {
-					if rows, err := app.Store.ListSessions(1, 0, ""); err == nil && len(rows) == 0 {
-						sid := seedDemoTrajectory(app)
-						fmt.Fprintf(cmd.ErrOrStderr(), "[uta web] seeded zero-key demo trajectory %s\n", shortID(sid))
-					}
+				if err := seedDemoLimits(demoApp.GlobalHome); err != nil {
+					return fmt.Errorf("seed demo budgets: %w", err)
 				}
-				ctx, cancel := signalContext(cmd.Context())
-				defer cancel()
-				return runWebServerWithOptions(ctx, app, webServerOptions{
-					Port:        port,
-					OpenBrowser: openBrowser,
-					MCPOnly:     mcpHTTPMode && !webMode,
-				}, cmd.ErrOrStderr())
+				return runWebServerWithOptions(ctx, demoApp, port, cmd.ErrOrStderr(), webServerOptions{
+					OpenBrowser: webOpen,
+					Demo:        true,
+					DemoDir:     demoDir,
+				})
 			}
-			if acpMode {
-				app, err := newApp(cmd.Context())
-				if err != nil {
-					return err
-				}
-				defer app.Close()
-				app.Store.SetSurface(principal.SurfaceACP)
-				ctx, cancel := signalContext(cmd.Context())
-				defer cancel()
-				return runACPServer(ctx, app, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
-			}
-			if !mcpMode {
-				return errors.New("pass --mcp, --mcp-http, --acp, or --web to serve (or --print-mcp-config <client>)")
-			}
+
 			app, err := newApp(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer app.Close()
-			app.Store.SetSurface(principal.SurfaceMCP)
 
-			ver, _, _ := version.Resolved()
-			server := mcp.NewServer("uta", ver)
-			registerMCPTools(server, app)
+			switch {
+			case webMode:
+				app.Store.SetSurface(principal.SurfaceWeb)
+				return runWebServerWithOptions(ctx, app, port, cmd.ErrOrStderr(), webServerOptions{
+					OpenBrowser: webOpen,
+				})
 
-			fmt.Fprintf(cmd.ErrOrStderr(), "uta MCP server ready · proto=%s · tools=%d · project=%s\n",
-				mcp.ProtocolVersion, server.ToolCount(), mcpProjectLabel(app))
+			case acpMode:
+				return runACPServer(ctx, cmd, app, acpWorker, acpDirect, acpPreApprove)
 
-			ctx, cancel := signalContext(cmd.Context())
-			defer cancel()
-			return server.Serve(ctx, cmd.InOrStdin(), cmd.OutOrStdout())
+			case mcpHTTPMode:
+				app.Store.SetSurface(principal.SurfaceMCP)
+				httpPort := port
+				if !cmd.Flags().Changed("port") {
+					httpPort = 8081
+				}
+				server := newConfiguredMCPServer(app)
+				return runMCPHTTPServer(ctx, app, server, httpPort, cmd.ErrOrStderr())
+
+			default:
+				app.Store.SetSurface(principal.SurfaceMCP)
+				server := newConfiguredMCPServer(app)
+				fmt.Fprintf(cmd.ErrOrStderr(), "uta MCP server ready · proto=%s · tools=%d · resources=%d · project=%s\n",
+					mcp.ProtocolVersion, server.ToolCount(), server.ResourceCount()+server.ResourceTemplateCount(), mcpProjectLabel(app))
+				return server.Serve(ctx, cmd.InOrStdin(), cmd.OutOrStdout())
+			}
 		},
 	}
 	cmd.Flags().BoolVar(&mcpMode, "mcp", false, "speak MCP (JSON-RPC 2.0) on stdin/stdout")
-	cmd.Flags().BoolVar(&mcpHTTPMode, "mcp-http", false, "expose Streamable HTTP MCP on http://127.0.0.1:<port>/mcp")
-	cmd.Flags().BoolVar(&acpMode, "acp", false, "speak Agent Client Protocol (ACP JSON-RPC 2.0) on stdin/stdout for Zed, JetBrains, Neovim & VS Code")
-	cmd.Flags().BoolVar(&webMode, "web", false, "launch the interactive SSE Web Mission Control HTTP server")
-	cmd.Flags().BoolVar(&openBrowser, "open", false, "automatically open Web Mission Control in the default browser")
-	cmd.Flags().BoolVar(&seedDemo, "demo", false, "seed a zero-key hash-chained demo session if no sessions exist yet")
-	cmd.Flags().IntVar(&port, "port", 8080, "HTTP server port for --web or --mcp-http mode")
-	cmd.Flags().StringVar(&printConfig, "print-mcp-config", "", "print a client config snippet (claude-code|cursor|zed|generic) and exit")
+	cmd.Flags().BoolVar(&mcpHTTPMode, "mcp-http", false, "serve MCP 2025-11-25 Streamable HTTP on 127.0.0.1:<port> (default 8081)")
+	cmd.Flags().BoolVar(&acpMode, "acp", false, "speak Agent Client Protocol (JSON-RPC 2.0) on stdin/stdout")
+	cmd.Flags().BoolVar(&webMode, "web", false, "launch the interactive web dashboard HTTP server")
+	cmd.Flags().BoolVar(&webOpen, "open", false, "open the web dashboard URL in your default browser (with --web)")
+	cmd.Flags().BoolVar(&webDemo, "demo", false, "seed an isolated offline demo DB (with --web, zero keys, ~/.uta untouched)")
+	cmd.Flags().IntVar(&port, "port", 8080, "HTTP server port (--web defaults to 8080, --mcp-http defaults to 8081)")
+	cmd.Flags().StringVar(&acpWorker, "worker", "", "default worker provider for --acp mode")
+	cmd.Flags().BoolVar(&acpDirect, "direct", false, "start --acp sessions in direct single-worker mode (/direct toggles)")
+	cmd.Flags().StringSliceVar(&acpPreApprove, "pre-approve", nil, "tools pre-approved without prompting in --acp mode")
+	cmd.Flags().StringVar(&printConfig, "print-mcp-config", "", "print an MCP client config snippet (claude-code|cursor|zed|generic) and exit")
+	cmd.Flags().StringVar(&printACPConfig, "print-acp-config", "", "print an ACP editor config snippet (zed|jetbrains|neovim) and exit")
 	return cmd
 }
 
+func newConfiguredMCPServer(app *App) *mcp.Server {
+	server := mcp.NewServer("uta", version.Version)
+	registerMCPTools(server, app)
+	registerMCPResources(server, app)
+	registerMCPPrompts(server, app)
+	return server
+}
+
+type webServerOptions struct {
+	OpenBrowser bool
+	Demo        bool
+	DemoDir     string
+}
+
+// openBrowserFunc launches rawURL in the user's default browser. Tests swap
+// this variable to assert invocation without spawning a real browser.
+var openBrowserFunc = openBrowserOS
+
+func openBrowserOS(rawURL string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", rawURL)
+	case "linux":
+		cmd = exec.Command("xdg-open", rawURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+	default:
+		return fmt.Errorf("unsupported platform %q", runtime.GOOS)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func runWebServerWithOptions(ctx context.Context, app *App, port int, errOut io.Writer, opts webServerOptions) error {
+	token := strings.TrimSpace(os.Getenv("UTA_WEB_TOKEN"))
+	authLabel := "none (localhost only)"
+	if token != "" {
+		authLabel = "bearer (UTA_WEB_TOKEN set)"
+	}
+
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return err
+	}
+	addr := ln.Addr().String()
+	urlStr := "http://" + addr
+
+	handler, _, _ := newWebServerHandler(ctx, app, errOut, token)
+	server := &http.Server{
+		Handler:      handler,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+	}
+
+	modeTag := "live"
+	if opts.Demo {
+		modeTag = "demo (offline · temp DB · ~/.uta untouched)"
+	}
+	fmt.Fprintf(errOut, "uta control plane  %s\n", urlStr)
+	fmt.Fprintf(errOut, "  mode:     %s\n", modeTag)
+	fmt.Fprintf(errOut, "  project:  %s   version: %s\n", mcpProjectLabel(app), version.Version)
+	fmt.Fprintf(errOut, "  auth:     %s\n", authLabel)
+	if opts.OpenBrowser {
+		if berr := openBrowserFunc(urlStr); berr != nil {
+			fmt.Fprintf(errOut, "  browser:  could not open automatically (%v) — open the URL above\n", berr)
+		} else {
+			fmt.Fprintf(errOut, "  browser:  opened %s\n", urlStr)
+		}
+	}
+	fmt.Fprintf(errOut, "  stop:     press Ctrl-C\n")
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
+
+	err = server.Serve(ln)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// pickWorker resolves the worker provider for MCP/server requests. When
+// requested is non-empty, it must appear in avail. Otherwise it prefers
+// defWorker (if available), falling back to defaultWorker(avail).
+func pickWorker(requested string, avail []string, defWorker string) (string, error) {
+	if len(avail) == 0 {
+		return "", errors.New("no provider on PATH")
+	}
+	if req := strings.TrimSpace(requested); req != "" {
+		if !containsString(avail, req) {
+			return "", fmt.Errorf("provider %q is not available (detected: %s)", req, strings.Join(avail, ", "))
+		}
+		return req, nil
+	}
+	if def := strings.TrimSpace(defWorker); def != "" && containsString(avail, def) {
+		return def, nil
+	}
+	return defaultWorker(avail), nil
+}
+
+func runMCPHTTPServer(ctx context.Context, app *App, s *mcp.Server, port int, errOut io.Writer) error {
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	token := strings.TrimSpace(os.Getenv("UTA_MCP_TOKEN"))
+	authLabel := "none"
+	if token != "" {
+		authLabel = "bearer"
+	}
+
+	httpSrv := &http.Server{
+		Addr:        addr,
+		Handler:     s.HTTPHandler(mcp.HTTPServerOptions{Token: token, Path: "/mcp"}),
+		ReadTimeout: 15 * time.Second,
+	}
+
+	fmt.Fprintf(errOut, "uta MCP HTTP server listening at http://%s/mcp · proto=%s · tools=%d · auth=%s · project=%s\n",
+		addr, mcp.ProtocolVersion, s.ToolCount(), authLabel, mcpProjectLabel(app))
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	}()
+
+	err := httpSrv.ListenAndServe()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
 // runPrintMCPConfig writes a ready-to-paste MCP client configuration to
-// stdout. The shape is identical to the files under examples/mcp/ so a
-// user can `uta serve --print-mcp-config claude-code > .mcp.json` and be
-// done. Returns a clear error on unknown clients.
+// stdout.
 func runPrintMCPConfig(cmd *cobra.Command, client string) error {
 	snippet, ok := mcpConfigSnippet(client)
 	if !ok {
-		return fmt.Errorf("unknown MCP/ACP client %q (want one of: claude-code, cursor, zed, generic)", client)
+		return fmt.Errorf("unknown MCP client %q (want one of: claude-code, cursor, zed, generic)", client)
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), snippet)
 	return nil
 }
 
 // mcpConfigSnippet returns the JSON body matching examples/mcp/<client>.mcp.json.
-// Kept inline (rather than embedded) so the binary stays self-contained and
-// the examples directory is the canonical, human-editable reference.
 func mcpConfigSnippet(client string) (string, bool) {
 	switch client {
 	case "claude-code", "claude":
@@ -190,6 +371,527 @@ func mcpProjectLabel(app *App) string {
 		return app.ProjectName + " (" + app.ProjectRoot + ")"
 	}
 	return "(global home)"
+}
+
+// mcpHITLApproverFor returns the MCP elicitation HITL bridge when the
+// connected client supports elicitation, falling back to an async file-backed
+// gate when app.StateDir is configured.
+func mcpHITLApproverFor(ctx context.Context, s *mcp.Server, app *App) hitl.Approver {
+	if s.CanElicit(ctx) {
+		return &mcpHITLApprover{server: s}
+	}
+	if app.StateDir != "" {
+		return &hitl.Gate{StateDir: app.StateDir, ForceAsync: true}
+	}
+	return nil
+}
+
+// mcpHITLApprover bridges uta's hitl.Approver interface to MCP 2025-11-25
+// elicitation/create when the connected MCP client advertises elicitation
+// support.
+type mcpHITLApprover struct {
+	server *mcp.Server
+}
+
+func (a *mcpHITLApprover) Request(ctx context.Context, r hitl.Request) (hitl.Decision, error) {
+	actionID := uuid.NewString()
+	msg := strings.TrimSpace(r.PromptText)
+	if msg == "" {
+		msg = fmt.Sprintf("Approve %s (%s)?", firstNonEmptyStr(r.Action, "hitl"), firstNonEmptyStr(r.Severity, "medium"))
+	}
+
+	var schema any
+	if len(r.Options) > 0 {
+		schema = map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"option": map[string]any{
+					"type":        "string",
+					"enum":        r.Options,
+					"description": "Choose one of the allowed options",
+				},
+			},
+			"required": []string{"option"},
+		}
+	} else {
+		schema = map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"approved": map[string]any{
+					"type":        "boolean",
+					"description": "Approve this action",
+				},
+				"reason": map[string]any{
+					"type":        "string",
+					"description": "Optional reason when declining",
+				},
+			},
+			"required": []string{"approved"},
+		}
+	}
+	schemaRaw, err := json.Marshal(schema)
+	if err != nil {
+		return hitl.Decision{Approver: "mcp-elicitation", ActionID: actionID}, err
+	}
+
+	el, err := a.server.Elicit(ctx, mcp.ElicitRequest{
+		Message:         msg,
+		RequestedSchema: schemaRaw,
+	})
+	if err != nil {
+		return hitl.Decision{Approver: "mcp-elicitation", ActionID: actionID, Reason: err.Error()}, err
+	}
+	if el.Action != mcp.ElicitAccept {
+		reason := "declined via MCP elicitation"
+		if el.Action == mcp.ElicitCancel {
+			reason = "cancelled via MCP elicitation"
+		}
+		if el.Content != nil {
+			if s, ok := el.Content["reason"].(string); ok && strings.TrimSpace(s) != "" {
+				reason = strings.TrimSpace(s)
+			}
+		}
+		return hitl.Decision{Approved: false, Approver: "mcp-elicitation", ActionID: actionID, Reason: reason}, nil
+	}
+
+	if len(r.Options) > 0 {
+		var opt string
+		if el.Content != nil {
+			opt, _ = el.Content["option"].(string)
+		}
+		return hitl.Decision{
+			Approved: true,
+			Approver: "mcp-elicitation",
+			ActionID: actionID,
+			Option:   strings.TrimSpace(opt),
+		}, nil
+	}
+
+	approved := true
+	if el.Content != nil {
+		if v, ok := el.Content["approved"].(bool); ok {
+			approved = v
+		}
+	}
+	if !approved {
+		reason := "declined via MCP elicitation"
+		if el.Content != nil {
+			if s, ok := el.Content["reason"].(string); ok && strings.TrimSpace(s) != "" {
+				reason = strings.TrimSpace(s)
+			}
+		}
+		return hitl.Decision{Approved: false, Approver: "mcp-elicitation", ActionID: actionID, Reason: reason}, nil
+	}
+	return hitl.Decision{Approved: true, Approver: "mcp-elicitation", ActionID: actionID}, nil
+}
+
+// ----- resource registration -----
+
+func registerMCPResources(s *mcp.Server, app *App) {
+	_ = s.RegisterResource(mcp.Resource{
+		URI:         "uta://sessions",
+		Name:        "sessions",
+		Title:       "Orchestration Sessions",
+		Description: "Recent uta orchestration sessions (redacted).",
+		MIMEType:    "application/json",
+	}, func(_ context.Context, uri string) ([]mcp.ResourceContents, error) {
+		sessions, err := app.Store.ListSessions(50, 0, "")
+		if err != nil {
+			return nil, err
+		}
+		if sessions == nil {
+			sessions = []store.Session{}
+		}
+		return []mcp.ResourceContents{{
+			URI:      uri,
+			MIMEType: "application/json",
+			Text:     redactedJSONDump(sessions),
+		}}, nil
+	})
+
+	_ = s.RegisterResource(mcp.Resource{
+		URI:         "uta://memory/facts",
+		Name:        "memory_facts",
+		Title:       "Institutional Memory Facts",
+		Description: "Active institutional memory facts recorded in SQLite (redacted).",
+		MIMEType:    "application/json",
+	}, func(_ context.Context, uri string) ([]mcp.ResourceContents, error) {
+		facts, err := queryMCPMemoryFacts(app)
+		if err != nil {
+			return nil, err
+		}
+		return []mcp.ResourceContents{{
+			URI:      uri,
+			MIMEType: "application/json",
+			Text:     redactedJSONDump(facts),
+		}}, nil
+	})
+
+	_ = s.RegisterResourceTemplate(mcp.ResourceTemplate{
+		URITemplate: "uta://sessions/{id}/trajectory",
+		Name:        "session_trajectory",
+		Title:       "Session Trajectory Events",
+		Description: "Full recorded trajectory event timeline for one session (redacted).",
+		MIMEType:    "application/json",
+	}, func(_ context.Context, uri string, params map[string]string) ([]mcp.ResourceContents, error) {
+		sid, err := app.Store.ResolveSessionID(params["id"])
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", mcp.ErrResourceNotFound, err)
+		}
+		events, err := app.Store.ListEvents(sid, 0, 0)
+		if err != nil {
+			return nil, err
+		}
+		if events == nil {
+			events = []store.EventRow{}
+		}
+		return []mcp.ResourceContents{{
+			URI:      uri,
+			MIMEType: "application/json",
+			Text:     redactedJSONDump(events),
+		}}, nil
+	})
+
+	_ = s.RegisterResourceTemplate(mcp.ResourceTemplate{
+		URITemplate: "uta://whiteboard/{key}",
+		Name:        "whiteboard_entry",
+		Title:       "Inter-Agent Whiteboard Entry",
+		Description: "Latest value for one key on the inter-agent whiteboard (redacted).",
+		MIMEType:    "application/json",
+	}, func(_ context.Context, uri string, params map[string]string) ([]mcp.ResourceContents, error) {
+		wb := whiteboard.New(app.Store.DB)
+		entry, found, err := wb.Get(params["key"])
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("%w: whiteboard key %q", mcp.ErrResourceNotFound, params["key"])
+		}
+		payload := map[string]any{
+			"id":             entry.ID,
+			"key":            entry.Key,
+			"value_json":     entry.ValueJSON,
+			"author_mode":    entry.AuthorMode,
+			"author_session": entry.AuthorSession,
+			"ts":             entry.Ts.UTC().Format(time.RFC3339Nano),
+		}
+		return []mcp.ResourceContents{{
+			URI:      uri,
+			MIMEType: "application/json",
+			Text:     redactedJSONDump(payload),
+		}}, nil
+	})
+
+	_ = s.RegisterResourceTemplate(mcp.ResourceTemplate{
+		URITemplate: "uta://context/{name}",
+		Name:        "project_context",
+		Title:       "Project Shared Context Blob",
+		Description: "Named file stored under .uta/context/ (redacted).",
+		MIMEType:    "text/plain",
+	}, func(_ context.Context, uri string, params map[string]string) ([]mcp.ResourceContents, error) {
+		safeName, err := sanitizeCtxName(params["name"])
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", mcp.ErrResourceNotFound, err)
+		}
+		ctxDir := resolveServeContextDir(app)
+		if ctxDir == "" {
+			return nil, fmt.Errorf("%w: project context directory not configured", mcp.ErrResourceNotFound)
+		}
+		data, err := os.ReadFile(filepath.Join(ctxDir, safeName))
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, fmt.Errorf("%w: context %q", mcp.ErrResourceNotFound, safeName)
+			}
+			return nil, err
+		}
+		clean, _ := redact.String(string(data))
+		return []mcp.ResourceContents{{
+			URI:      uri,
+			MIMEType: contextMIMEType(safeName),
+			Text:     clean,
+		}}, nil
+	})
+}
+
+func resolveServeContextDir(app *App) string {
+	if app.ContextDir != "" {
+		return app.ContextDir
+	}
+	if app.ProjectRoot != "" {
+		return filepath.Join(app.ProjectRoot, ".uta", "context")
+	}
+	if app.StateDir != "" {
+		return filepath.Join(app.StateDir, "context")
+	}
+	return ""
+}
+
+func contextMIMEType(name string) string {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".json":
+		return "application/json"
+	case ".md", ".markdown":
+		return "text/markdown"
+	case ".yaml", ".yml":
+		return "application/yaml"
+	default:
+		return "text/plain"
+	}
+}
+
+func queryMCPMemoryFacts(app *App) ([]map[string]any, error) {
+	if app == nil || app.Store == nil || app.Store.DB == nil {
+		return []map[string]any{}, nil
+	}
+	// Prefer active bi-temporal facts when migration 0011 is present; fall
+	// back cleanly to the base schema if valid_until does not exist yet.
+	rows, err := app.Store.DB.Query(
+		`SELECT id, COALESCE(source_mode, ''), COALESCE(source_session_id, ''), kind, body, created_at, COALESCE(tags, '')
+		   FROM institutional_facts
+		  WHERE valid_until IS NULL
+		  ORDER BY created_at DESC
+		  LIMIT 200`,
+	)
+	if err != nil {
+		rows, err = app.Store.DB.Query(
+			`SELECT id, COALESCE(source_mode, ''), COALESCE(source_session_id, ''), kind, body, created_at, COALESCE(tags, '')
+			   FROM institutional_facts
+			  ORDER BY created_at DESC
+			  LIMIT 200`,
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer rows.Close()
+
+	out := []map[string]any{}
+	for rows.Next() {
+		var (
+			id        int64
+			mode      string
+			sessionID string
+			kind      string
+			body      string
+			createdNs int64
+			tagsRaw   string
+		)
+		if err := rows.Scan(&id, &mode, &sessionID, &kind, &body, &createdNs, &tagsRaw); err != nil {
+			return nil, err
+		}
+		tags := []string{}
+		if trimmed := strings.TrimSpace(tagsRaw); trimmed != "" {
+			tags = strings.Fields(trimmed)
+		}
+		out = append(out, map[string]any{
+			"id":                id,
+			"source_mode":       mode,
+			"source_session_id": sessionID,
+			"kind":              kind,
+			"body":              body,
+			"created_at":        time.Unix(0, createdNs).UTC().Format(time.RFC3339),
+			"tags":              tags,
+		})
+	}
+	return out, rows.Err()
+}
+
+// ----- prompt registration -----
+
+type discoveredSteer struct {
+	name    string
+	relPath string
+	source  string
+	prog    *steer.Program
+}
+
+func discoverSteerPrograms(app *App) []discoveredSteer {
+	root := app.ProjectRoot
+	if root == "" {
+		root, _ = os.Getwd()
+	}
+	if root == "" {
+		return nil
+	}
+	var found []discoveredSteer
+	seenPath := map[string]bool{}
+	var walk func(dir string, depth int)
+	walk = func(dir string, depth int) {
+		if depth > 3 {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			name := e.Name()
+			full := filepath.Join(dir, name)
+			if e.IsDir() {
+				switch name {
+				case ".git", "node_modules", "vendor", "blobs", "workspaces", "hitl":
+					continue
+				}
+				walk(full, depth+1)
+				continue
+			}
+			if !strings.HasSuffix(name, ".steer") {
+				continue
+			}
+			if seenPath[full] {
+				continue
+			}
+			seenPath[full] = true
+			data, rerr := os.ReadFile(full)
+			if rerr != nil {
+				continue
+			}
+			src := string(data)
+			prog, pd := steer.Parse(name, src)
+			missionName := strings.TrimSuffix(name, ".steer")
+			if pd == nil && prog != nil && prog.Mission != nil && prog.Mission.Name != "" {
+				missionName = prog.Mission.Name
+			}
+			rel, relErr := filepath.Rel(root, full)
+			if relErr != nil {
+				rel = name
+			}
+			found = append(found, discoveredSteer{
+				name:    missionName,
+				relPath: filepath.ToSlash(rel),
+				source:  src,
+				prog:    prog,
+			})
+		}
+	}
+	walk(root, 0)
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].name != found[j].name {
+			return found[i].name < found[j].name
+		}
+		return found[i].relPath < found[j].relPath
+	})
+	return found
+}
+
+func registerMCPPrompts(s *mcp.Server, app *App) {
+	s.SetPromptProvider(
+		func(_ context.Context) ([]mcp.Prompt, error) {
+			var out []mcp.Prompt
+			profiles, _ := profile.LoadAll(app.GlobalHome, app.ProjectRoot)
+			for _, p := range profiles {
+				desc := firstLine(p.Description)
+				if desc == "" {
+					desc = fmt.Sprintf("Execute a goal under MissionProfile %q", p.Name)
+				}
+				out = append(out, mcp.Prompt{
+					Name:        "mode:" + p.Name,
+					Title:       "Mode: " + p.Name,
+					Description: desc,
+					Arguments: []mcp.PromptArgument{{
+						Name:        "goal",
+						Description: "Goal to execute under this MissionProfile",
+						Required:    true,
+					}},
+				})
+			}
+			for _, st := range discoverSteerPrograms(app) {
+				desc := fmt.Sprintf("Steer mission from %s", st.relPath)
+				if st.prog != nil && st.prog.Mission != nil {
+					desc = fmt.Sprintf("Steer mission %q (%s, budget %s)",
+						st.name, st.relPath, formatBudget(st.prog.Mission.Budget))
+				}
+				out = append(out, mcp.Prompt{
+					Name:        "steer:" + st.name,
+					Title:       "Steer Mission: " + st.name,
+					Description: desc,
+					Arguments: []mcp.PromptArgument{{
+						Name:        "worker",
+						Description: "Optional default worker provider",
+						Required:    false,
+					}},
+				})
+			}
+			return out, nil
+		},
+		func(_ context.Context, name string, args map[string]string) (mcp.PromptResult, bool, error) {
+			if strings.HasPrefix(name, "mode:") {
+				modeName := strings.TrimPrefix(name, "mode:")
+				return renderModePrompt(app, modeName, args)
+			}
+			if strings.HasPrefix(name, "steer:") {
+				steerName := strings.TrimPrefix(name, "steer:")
+				return renderSteerPrompt(app, steerName, args)
+			}
+			// Allow bare lookup when unambiguous: check steer programs first, then modes.
+			if res, ok, err := renderSteerPrompt(app, name, args); ok || err != nil {
+				return res, ok, err
+			}
+			return renderModePrompt(app, name, args)
+		},
+	)
+}
+
+func renderModePrompt(app *App, modeName string, args map[string]string) (mcp.PromptResult, bool, error) {
+	profiles, _ := profile.LoadAll(app.GlobalHome, app.ProjectRoot)
+	p, err := profile.Find(profiles, modeName)
+	if err != nil {
+		return mcp.PromptResult{}, false, nil
+	}
+	goal := strings.TrimSpace(args["goal"])
+	if goal == "" {
+		goal = "(specify a goal)"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Run the following goal using uta MissionProfile %q:\n\nGoal: %s\n", p.Name, goal)
+	if strings.TrimSpace(p.Description) != "" {
+		fmt.Fprintf(&b, "\nProfile description:\n%s\n", strings.TrimSpace(p.Description))
+	}
+	if len(p.AllowedTools) > 0 {
+		fmt.Fprintf(&b, "\nAllowed tools: %s\n", strings.Join(p.AllowedTools, ", "))
+	}
+	if len(p.DeniedTools) > 0 {
+		fmt.Fprintf(&b, "\nDenied tools: %s\n", strings.Join(p.DeniedTools, ", "))
+	}
+	if app.ProjectRoot != "" {
+		if vibe, verr := profile.ReadVibe(app.ProjectRoot, p.Name); verr == nil && strings.TrimSpace(vibe) != "" {
+			fmt.Fprintf(&b, "\nCurrent vibe:\n%s\n", strings.TrimSpace(vibe))
+		}
+	}
+	fmt.Fprintf(&b, "\nInvoke tool `uta_run` with `goal` and `mode: %q`.", p.Name)
+	cleanText, _ := redact.String(b.String())
+	return mcp.PromptResult{
+		Description: firstNonEmptyStr(firstLine(p.Description), "MissionProfile "+p.Name),
+		Messages: []mcp.PromptMessage{{
+			Role:    "user",
+			Content: mcp.Content{Type: "text", Text: cleanText},
+		}},
+	}, true, nil
+}
+
+func renderSteerPrompt(app *App, steerName string, args map[string]string) (mcp.PromptResult, bool, error) {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(steerName), ".steer")
+	for _, st := range discoverSteerPrograms(app) {
+		if st.name == trimmed || strings.TrimSuffix(filepath.Base(st.relPath), ".steer") == trimmed {
+			cleanSrc, _ := redact.String(st.source)
+			workerHint := ""
+			if w := strings.TrimSpace(args["worker"]); w != "" {
+				workerHint = fmt.Sprintf(" with worker=%q", w)
+			}
+			msg := fmt.Sprintf(
+				"Validate and execute steer mission %q (%s)%s via `uta_mission_check` / `uta_mission_run`:\n\n```steer\n%s\n```",
+				st.name, st.relPath, workerHint, strings.TrimRight(cleanSrc, "\n"),
+			)
+			return mcp.PromptResult{
+				Description: fmt.Sprintf("Steer mission %s (%s)", st.name, st.relPath),
+				Messages: []mcp.PromptMessage{{
+					Role:    "user",
+					Content: mcp.Content{Type: "text", Text: msg},
+				}},
+			}, true, nil
+		}
+	}
+	return mcp.PromptResult{}, false, nil
 }
 
 // ----- tool registration -----
@@ -351,8 +1053,6 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if err != nil {
 			return mcp.ErrorResult("list: " + err.Error())
 		}
-		// Goals are operator-typed and occasionally contain pasted
-		// credentials; scrub like the trajectory path does.
 		return mcp.TextResult(redactedJSONDump(sessions))
 	})
 
@@ -378,7 +1078,6 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if err := json.Unmarshal(args, &p); err != nil {
 			return mcp.ArgError("%v", err)
 		}
-		// Accept the short ids uta_sessions_list output displays.
 		sid, rerr := app.Store.ResolveSessionID(p.SessionID)
 		if rerr != nil {
 			return mcp.ErrorResult(rerr.Error())
@@ -387,10 +1086,6 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if err != nil {
 			return mcp.ErrorResult("events: " + err.Error())
 		}
-		// Trajectory payloads carry raw provider output — scrub
-		// secret-shaped strings before handing them to an MCP client.
-		// The client is another agent, possibly forwarding to a remote
-		// model; the same posture as `uta exportdb` applies.
 		return mcp.TextResult(redactedJSONDump(events))
 	})
 
@@ -425,21 +1120,25 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if err != nil {
 			return mcp.ErrorResult(err.Error())
 		}
-		worker := p.Worker
-		if worker == "" {
-			dets := app.Registry.DetectAll(ctx)
-			avail := availableProviders(app.Registry.Names(), dets)
-			if len(avail) == 0 {
-				return mcp.ErrorResult("no provider on PATH")
+		dets := app.Registry.DetectAll(ctx)
+		avail := availableProviders(app.Registry.Names(), dets)
+		worker, werr := pickWorker(p.Worker, avail, defaultWorker(avail))
+		if werr != nil {
+			if strings.TrimSpace(p.Worker) != "" && len(avail) > 0 {
+				return mcp.ArgError("%v", werr)
 			}
-			worker = defaultWorker(avail)
+			return mcp.ErrorResult(werr.Error())
 		}
 		t, _ := time.ParseDuration(p.Timeout)
 		if t == 0 {
 			t = 10 * time.Minute
 		}
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		bus := trajectory.NewBus()
+		defer bus.Shutdown()
 		recorder := trajectory.NewRecorder(app.Store)
+		hitlApprover := mcpHITLApproverFor(runCtx, s, app)
 		sup := engine.New(engine.Deps{
 			Store: app.Store, Blobs: app.Blobs, Recorder: recorder,
 			Bus: bus, Registry: app.Registry, Usage: app.Usage,
@@ -455,10 +1154,40 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			CriticTimeout: t,
 			RunTimeout:    t + 5*time.Minute,
 			Workdir:       p.Path,
+			Env:           app.ProjectSubtaskEnv(),
 			ContextDir:    app.ContextDir,
+			HITL:          hitlApprover,
+			Surface:       principal.SurfaceMCP,
 		}
-		result, err := sup.RunReflector(ctx, req)
-		bus.Shutdown()
+		preamble, perr := applyOrchestrationPreamble(runCtx, orchestrationPreambleConfig{
+			App:           app,
+			Bus:           bus,
+			Recorder:      recorder,
+			Cancel:        cancel,
+			Workdir:       req.Workdir,
+			ModePreloaded: true,
+			Surface:       principal.SurfaceMCP,
+			HITL:          hitlApprover,
+			Stdin:         strings.NewReader(""),
+			ErrOut:        os.Stderr,
+		}, forAuditRequest(&req))
+		if perr != nil {
+			return mcp.ErrorResult("orchestration setup failed: " + perr.Error())
+		}
+		defer preamble.Close()
+		result, err := sup.RunReflector(runCtx, req)
+		runRetrospectiveCheck(runCtx, retrospectiveConfig{
+			App:            app,
+			Recorder:       recorder,
+			Bus:            bus,
+			Mode:           preamble.Mode,
+			WorkerName:     worker,
+			Workdir:        req.Workdir,
+			Env:            req.Env,
+			Timeout:        t,
+			PriorSessionID: result.SessionID,
+			ErrOut:         os.Stderr,
+		})
 		if err != nil {
 			return mcp.ErrorResult("audit: " + err.Error())
 		}
@@ -479,6 +1208,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			"properties":{
 				"goal":{"type":"string","minLength":1},
 				"worker":{"type":"string"},
+				"mode":{"type":"string","description":"optional MissionProfile name"},
 				"max_subtasks":{"type":"integer","minimum":1,"maximum":12},
 				"timeout":{"type":"string"}
 			},
@@ -489,6 +1219,7 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		var p struct {
 			Goal        string `json:"goal"`
 			Worker      string `json:"worker"`
+			Mode        string `json:"mode"`
 			MaxSubtasks int    `json:"max_subtasks"`
 			Timeout     string `json:"timeout"`
 		}
@@ -498,14 +1229,22 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if strings.TrimSpace(p.Goal) == "" {
 			return mcp.ArgError("goal is required")
 		}
-		worker := p.Worker
-		if worker == "" {
-			dets := app.Registry.DetectAll(ctx)
-			avail := availableProviders(app.Registry.Names(), dets)
-			if len(avail) == 0 {
-				return mcp.ErrorResult("no provider on PATH")
+		var modeProf *profile.MissionProfile
+		if strings.TrimSpace(p.Mode) != "" {
+			resolved, merr := resolveModeByName(app, p.Mode)
+			if merr != nil {
+				return mcp.ArgError("%v", merr)
 			}
-			worker = defaultWorker(avail)
+			modeProf = resolved
+		}
+		dets := app.Registry.DetectAll(ctx)
+		avail := availableProviders(app.Registry.Names(), dets)
+		worker, werr := pickWorker(p.Worker, avail, defaultWorker(avail))
+		if werr != nil {
+			if strings.TrimSpace(p.Worker) != "" && len(avail) > 0 {
+				return mcp.ArgError("%v", werr)
+			}
+			return mcp.ErrorResult(werr.Error())
 		}
 		timeout, _ := time.ParseDuration(p.Timeout)
 		if timeout == 0 {
@@ -514,25 +1253,19 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		if p.MaxSubtasks == 0 {
 			p.MaxSubtasks = 4
 		}
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		hitlApprover := mcpHITLApproverFor(runCtx, s, app)
 		bus := trajectory.NewBus()
+		defer bus.Shutdown()
 		recorder := trajectory.NewRecorder(app.Store)
-		runCtx, runCancel := context.WithCancel(ctx)
-		defer runCancel()
-		sent := sentinel.NewSentinel(sentinel.Config{
-			BudgetWallClock: timeout + 5*time.Minute,
-			PublishOnBus:    bus,
-			Recorder:        recorder,
-			Cancel:          runCancel,
-		})
-		go sent.Watch(runCtx, bus)
-		toolGate, _ := newToolGate(app, app.ProjectRoot, nil, strings.NewReader(""), io.Discard)
 		sup := engine.New(engine.Deps{
 			Store: app.Store, Blobs: app.Blobs, Recorder: recorder,
 			Bus: bus, Registry: app.Registry, Usage: app.Usage,
 			Memory:     memory.NewFromEnv(app.Store.DB),
 			Whiteboard: whiteboard.New(app.Store.DB),
 		})
-		res, err := sup.Run(runCtx, engine.RunRequest{
+		runReq := engine.RunRequest{
 			Goal:           p.Goal,
 			WorkerName:     worker,
 			MaxParallel:    p.MaxSubtasks,
@@ -540,10 +1273,40 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			SubtaskTimeout: timeout,
 			RunTimeout:     timeout + 5*time.Minute,
 			Workdir:        app.ProjectRoot,
-			ToolGate:       toolGate,
-			HITL:           &hitl.Gate{StateDir: app.StateDir, ForceAsync: true, Stderr: io.Discard},
+			Env:            app.ProjectSubtaskEnv(),
+			HITL:           hitlApprover,
+			Surface:        principal.SurfaceMCP,
+		}
+		preamble, perr := applyOrchestrationPreamble(runCtx, orchestrationPreambleConfig{
+			App:           app,
+			Bus:           bus,
+			Recorder:      recorder,
+			Cancel:        cancel,
+			Workdir:       runReq.Workdir,
+			Mode:          modeProf,
+			ModePreloaded: true,
+			Surface:       principal.SurfaceMCP,
+			HITL:          hitlApprover,
+			Stdin:         strings.NewReader(""),
+			ErrOut:        os.Stderr,
+		}, forRunRequest(&runReq))
+		if perr != nil {
+			return mcp.ErrorResult("orchestration setup failed: " + perr.Error())
+		}
+		defer preamble.Close()
+		res, err := sup.Run(runCtx, runReq)
+		runRetrospectiveCheck(runCtx, retrospectiveConfig{
+			App:            app,
+			Recorder:       recorder,
+			Bus:            bus,
+			Mode:           preamble.Mode,
+			WorkerName:     runReq.WorkerName,
+			Workdir:        runReq.Workdir,
+			Env:            runReq.Env,
+			Timeout:        runReq.SubtaskTimeout,
+			PriorSessionID: res.SessionID,
+			ErrOut:         os.Stderr,
 		})
-		bus.Shutdown()
 		if err != nil {
 			return mcp.ErrorResult("run: " + err.Error())
 		}
@@ -571,8 +1334,6 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			return mcp.ArgError("%v", err)
 		}
 		prog, diags, ok := checkInlineSteer(p.Source)
-		// `policy P` resolves against the installed MissionProfiles at
-		// check time — an unknown name is a diagnostic like any other.
 		if ok {
 			if _, ds := resolveMissionPolicy(app, prog, p.Source, io.Discard); len(ds) > 0 {
 				ok = false
@@ -630,14 +1391,12 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		}
 		dets := app.Registry.DetectAll(ctx)
 		avail := availableProviders(app.Registry.Names(), dets)
-		if len(avail) == 0 {
-			return mcp.ErrorResult("no provider on PATH")
-		}
-		worker := p.Worker
-		if worker == "" {
-			worker = defaultWorker(avail)
-		} else if !containsString(avail, worker) {
-			return mcp.ArgError("provider %q is not available (detected: %s)", worker, strings.Join(avail, ", "))
+		worker, werr := pickWorker(p.Worker, avail, defaultWorker(avail))
+		if werr != nil {
+			if strings.TrimSpace(p.Worker) != "" && len(avail) > 0 {
+				return mcp.ArgError("%v", werr)
+			}
+			return mcp.ErrorResult(werr.Error())
 		}
 		if p.ResumeSession != "" {
 			resolved, err := app.Store.ResolveSessionID(p.ResumeSession)
@@ -646,27 +1405,19 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			}
 			p.ResumeSession = resolved
 		}
+		var missionHITL hitl.Approver
+		if s.CanElicit(ctx) {
+			missionHITL = &mcpHITLApprover{server: s}
+		}
 		bus := trajectory.NewBus()
-		recorder := trajectory.NewRecorder(app.Store)
-		runCtx, runCancel := context.WithCancel(ctx)
-		defer runCancel()
-		sent := sentinel.NewSentinel(sentinel.Config{
-			PublishOnBus: bus,
-			Recorder:     recorder,
-			Cancel:       runCancel,
-		})
-		go sent.Watch(runCtx, bus)
-		toolGate, _ := newToolGate(app, app.ProjectRoot, nil, strings.NewReader(""), io.Discard)
 		sup := engine.New(engine.Deps{
 			Store: app.Store, Blobs: app.Blobs,
-			Recorder:   recorder,
-			Bus:        bus,
-			Registry:   app.Registry,
-			Usage:      app.Usage,
+			Recorder: trajectory.NewRecorder(app.Store),
+			Bus:      bus, Registry: app.Registry, Usage: app.Usage,
 			Memory:     memory.NewFromEnv(app.Store.DB),
 			Whiteboard: whiteboard.New(app.Store.DB),
 		})
-		res, err := sup.RunMission(runCtx, engine.MissionRequest{
+		res, err := sup.RunMission(ctx, engine.MissionRequest{
 			Program:         prog,
 			SourceFile:      "mcp-inline.steer",
 			DefaultWorker:   worker,
@@ -675,13 +1426,12 @@ func registerMCPTools(s *mcp.Server, app *App) {
 			Env:             app.ProjectSubtaskEnv(),
 			Policy:          policy,
 			ResumeSessionID: p.ResumeSession,
+			HITL:            missionHITL,
 			HITLStateDir:    app.StateDir,
-			ToolGate:        toolGate,
+			Surface:         principal.SurfaceMCP,
 		})
 		bus.Shutdown()
 		if err != nil {
-			// A gate suspension is a re-enterable state, not a tool failure:
-			// hand the client the approve + resume recipe.
 			if errors.Is(err, engine.ErrMissionSuspended) {
 				return mcp.TextResult(jsonDump(map[string]any{
 					"session_id": res.SessionID,
@@ -713,122 +1463,23 @@ func registerMCPTools(s *mcp.Server, app *App) {
 		return mcp.TextResult(jsonDump(idea))
 	})
 
-	mustRegister(mcp.Tool{
-		Name:        "uta_whiteboard_set",
-		Description: "Post a note to the inter-agent whiteboard. The next mode's planner sees the latest note for each key in its prompt context, so this is the channel for leaving handoff hints, blockers, or shared flags. value_json must be valid JSON; key is free-form.",
-		InputSchema: json.RawMessage(`{
-			"type":"object",
-			"properties":{
-				"key":{"type":"string","minLength":1},
-				"value_json":{"type":"string","minLength":1,"description":"Raw JSON text — object, array, string literal, number, etc."},
-				"author_mode":{"type":"string","description":"Mode name on whose behalf the note is posted (e.g. \"ops\", \"dev\"). Optional."},
-				"author_session":{"type":"string","description":"Optional session id for traceability."}
-			},
-			"required":["key","value_json"],
-			"additionalProperties":false
-		}`),
-	}, func(ctx context.Context, args json.RawMessage) mcp.ToolResult {
-		var p struct {
-			Key           string `json:"key"`
-			ValueJSON     string `json:"value_json"`
-			AuthorMode    string `json:"author_mode"`
-			AuthorSession string `json:"author_session"`
-		}
-		if err := json.Unmarshal(args, &p); err != nil {
-			return mcp.ArgError("%v", err)
-		}
-		wb := whiteboard.New(app.Store.DB)
-		id, err := wb.Set(whiteboard.Entry{
-			Key:           p.Key,
-			ValueJSON:     p.ValueJSON,
-			AuthorMode:    p.AuthorMode,
-			AuthorSession: p.AuthorSession,
-		})
-		if err != nil {
-			return mcp.ErrorResult("whiteboard set: " + err.Error())
-		}
-		return mcp.TextResult(jsonDump(map[string]any{
-			"id":          id,
-			"key":         p.Key,
-			"author_mode": p.AuthorMode,
-		}))
-	})
-
-	mustRegister(mcp.Tool{
-		Name:        "uta_whiteboard_get",
-		Description: "Read the latest note for one key on the inter-agent whiteboard. Returns null when no entry exists for the key yet.",
-		InputSchema: json.RawMessage(`{
-			"type":"object",
-			"properties":{"key":{"type":"string","minLength":1}},
-			"required":["key"],
-			"additionalProperties":false
-		}`),
-	}, func(ctx context.Context, args json.RawMessage) mcp.ToolResult {
-		var p struct {
-			Key string `json:"key"`
-		}
-		if err := json.Unmarshal(args, &p); err != nil {
-			return mcp.ArgError("%v", err)
-		}
-		wb := whiteboard.New(app.Store.DB)
-		entry, found, err := wb.Get(p.Key)
-		if err != nil {
-			return mcp.ErrorResult("whiteboard get: " + err.Error())
-		}
-		if !found {
-			return mcp.TextResult(`null`)
-		}
-		return mcp.TextResult(jsonDump(map[string]any{
-			"id":             entry.ID,
-			"key":            entry.Key,
-			"value_json":     entry.ValueJSON,
-			"author_mode":    entry.AuthorMode,
-			"author_session": entry.AuthorSession,
-			"ts":             entry.Ts.UTC().Format(time.RFC3339Nano),
-		}))
-	})
-
-	mustRegister(mcp.Tool{
-		Name:        "uta_whiteboard_list",
-		Description: "List the latest note per distinct key on the inter-agent whiteboard, newest-first. Use limit to cap the response.",
-		InputSchema: json.RawMessage(`{
-			"type":"object",
-			"properties":{"limit":{"type":"integer","minimum":1,"maximum":500}},
-			"additionalProperties":false
-		}`),
-	}, func(ctx context.Context, args json.RawMessage) mcp.ToolResult {
-		var p struct {
-			Limit int `json:"limit"`
-		}
-		if len(args) > 0 {
-			if err := json.Unmarshal(args, &p); err != nil {
-				return mcp.ArgError("%v", err)
+	for _, spec := range engine.WhiteboardToolSpecs() {
+		spec := spec
+		mustRegister(mcp.Tool{
+			Name:        spec.Name,
+			Description: spec.Description,
+			InputSchema: spec.InputSchema,
+		}, func(ctx context.Context, args json.RawMessage) mcp.ToolResult {
+			wb := whiteboard.New(app.Store.DB)
+			out, err := engine.DispatchWhiteboardTool(wb, spec.Name, args)
+			if err != nil {
+				return mcp.ErrorResult(err.Error())
 			}
-		}
-		wb := whiteboard.New(app.Store.DB)
-		entries, err := wb.List(p.Limit)
-		if err != nil {
-			return mcp.ErrorResult("whiteboard list: " + err.Error())
-		}
-		out := make([]map[string]any, 0, len(entries))
-		for _, e := range entries {
-			out = append(out, map[string]any{
-				"id":             e.ID,
-				"key":            e.Key,
-				"value_json":     e.ValueJSON,
-				"author_mode":    e.AuthorMode,
-				"author_session": e.AuthorSession,
-				"ts":             e.Ts.UTC().Format(time.RFC3339Nano),
-			})
-		}
-		return mcp.TextResult(jsonDump(out))
-	})
+			return mcp.TextResult(out)
+		})
+	}
 }
 
-// redactedJSONDump marshals v like jsonDump, then scrubs secret-shaped
-// strings from the serialized form. Operating on the final JSON (rather
-// than walking the struct) means every nested payload — including raw
-// provider events — gets the same pass with no per-type plumbing.
 func redactedJSONDump(v any) string {
 	clean, _ := redact.String(jsonDump(v))
 	return clean
@@ -840,105 +1491,4 @@ func jsonDump(v any) string {
 		return fmt.Sprintf(`{"_marshal_error":%q}`, err.Error())
 	}
 	return string(b)
-}
-
-func runACPServer(ctx context.Context, app *App, in io.Reader, out, errOut io.Writer) error {
-	ver, _, _ := version.Resolved()
-	fmt.Fprintf(errOut, "uta ACP server ready · proto=%d · version=%s · project=%s\n",
-		acp.ProtocolVersion, ver, mcpProjectLabel(app))
-
-	srv := acp.NewServer("uta", ver, func(turnCtx context.Context, req acp.PromptRunRequest, bus *trajectory.Bus) (acp.PromptRunResult, error) {
-		dets := app.Registry.DetectAll(turnCtx)
-		avail := availableProviders(app.Registry.Names(), dets)
-		if len(avail) == 0 {
-			return acp.PromptRunResult{}, errors.New("no agent providers detected — run 'uta setup' or export NEBIUS_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY")
-		}
-		worker := defaultWorker(avail)
-		workdir := strings.TrimSpace(req.Cwd)
-		if workdir == "" {
-			workdir = app.ProjectRoot
-		}
-		if workdir == "" {
-			workdir, _ = os.Getwd()
-		}
-
-		recorder := trajectory.NewRecorder(app.Store)
-		runCtx, runCancel := context.WithCancel(turnCtx)
-		defer runCancel()
-		sent := sentinel.NewSentinel(sentinel.Config{
-			BudgetWallClock: 20 * time.Minute,
-			PublishOnBus:    bus,
-			Recorder:        recorder,
-			Cancel:          runCancel,
-		})
-		go sent.Watch(runCtx, bus)
-
-		toolGate, _ := newToolGate(app, workdir, nil, strings.NewReader(""), io.Discard)
-		sup := engine.New(engine.Deps{
-			Store:      app.Store,
-			Blobs:      app.Blobs,
-			Recorder:   recorder,
-			Bus:        bus,
-			Registry:   app.Registry,
-			Usage:      app.Usage,
-			Memory:     memory.NewFromEnv(app.Store.DB),
-			Whiteboard: whiteboard.New(app.Store.DB),
-		})
-
-		goal := req.Goal
-		if expanded, _ := expandFileRefs(goal, workdir); expanded != "" {
-			goal = expanded
-		}
-
-		if req.PriorSessionID != "" {
-			rreq := engine.ResumeRequest{
-				PriorSessionID: req.PriorSessionID,
-				Goal:           goal,
-				WorkerName:     worker,
-				SubtaskTimeout: 10 * time.Minute,
-				RunTimeout:     20 * time.Minute,
-				Workdir:        workdir,
-				Env:            app.ProjectSubtaskEnv(),
-				HITL:           &hitl.Gate{StateDir: app.StateDir, ForceAsync: true, Stderr: io.Discard},
-				ToolGate:       toolGate,
-			}
-			if req.Mode != "" {
-				if m, merr := resolveModeByName(app, req.Mode); merr == nil {
-					engine.ApplyProfileToResume(&rreq, m)
-				}
-			}
-			res, err := sup.Resume(runCtx, rreq)
-			return acp.PromptRunResult{
-				EngineSessionID: res.SessionID,
-				FinalAnswer:     res.FinalAnswer,
-			}, err
-		}
-
-		rreq := engine.RunRequest{
-			Goal:           goal,
-			WorkerName:     worker,
-			MaxParallel:    4,
-			MaxSubtasks:    6,
-			SubtaskTimeout: 10 * time.Minute,
-			RunTimeout:     20 * time.Minute,
-			Workdir:        workdir,
-			Env:            app.ProjectSubtaskEnv(),
-			HITL:           &hitl.Gate{StateDir: app.StateDir, ForceAsync: true, Stderr: io.Discard},
-			ToolGate:       toolGate,
-		}
-		if shouldAutoDirect(goal) {
-			applyDirectMode(&rreq)
-		}
-		if req.Mode != "" {
-			if m, merr := resolveModeByName(app, req.Mode); merr == nil {
-				engine.ApplyProfile(&rreq, m)
-			}
-		}
-		res, err := sup.Run(runCtx, rreq)
-		return acp.PromptRunResult{
-			EngineSessionID: res.SessionID,
-			FinalAnswer:     res.FinalAnswer,
-		}, err
-	})
-	return srv.Serve(ctx, in, out)
 }

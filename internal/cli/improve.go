@@ -11,10 +11,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
-	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/improve"
 	"github.com/unleashtheagents/uta/internal/memory"
-	"github.com/unleashtheagents/uta/internal/sentinel"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
@@ -116,34 +115,11 @@ means running the command again).`,
 				Whiteboard: whiteboard.New(app.Store.DB),
 			})
 
-			// Sentinel watches the WHOLE loop's trajectory bus — every
-			// iteration's events flow through it, so loop-detection and
-			// error-rate spike rules accumulate across iterations.
-			sent := sentinel.NewSentinel(sentinel.Config{
-				BudgetWallClock: budget,
-				PublishOnBus:    bus,
-				Recorder:        recorder,
-				Cancel:          cancel,
-			})
-			go sent.Watch(ctx, bus)
-
 			workdir := app.ProjectRoot
 			if workdir == "" {
 				workdir, _ = os.Getwd()
 			}
-			env := []string{}
-			if app.InProject() {
-				env = []string{
-					"UTA_PROJECT_ROOT=" + app.ProjectRoot,
-					"UTA_CONTEXT_DIR=" + app.ContextDir,
-					"UTA_PROJECT_NAME=" + app.ProjectName,
-				}
-			}
-
-			mode, err := resolveActiveMode(cmd, app)
-			if err != nil {
-				return err
-			}
+			env := app.ProjectSubtaskEnv()
 
 			board := improve.NewBoard(app.Store)
 			fmt.Fprintf(cmd.ErrOrStderr(),
@@ -173,64 +149,38 @@ means running the command again).`,
 				DryRun:          dryRun,
 				MaxRetries:      maxRetries,
 				PreApproveTools: preApprove,
-				OnIterationSession: func(sessionID string) {
-					if terr := state.TouchActiveSession(app.StateDir, sessionID); terr != nil {
-						fmt.Fprintln(cmd.ErrOrStderr(), "warn: update active thread:", terr)
-					}
-					if mode != nil && mode.RetrospectiveEvery > 0 && app.InProject() {
-						res, rerr := improve.MaybeRetrospective(ctx, improve.RetroDeps{
-							Store:    app.Store,
-							Registry: app.Registry,
-							Recorder: recorder,
-							Bus:      bus,
-						}, improve.RetroRequest{
-							ModeName:       mode.Name,
-							ProjectRoot:    app.ProjectRoot,
-							WorkerName:     worker,
-							Every:          mode.RetrospectiveEvery,
-							PromptTemplate: mode.RetrospectivePrompt,
-							Workdir:        workdir,
-							Env:            env,
-							Timeout:        perIdeaTimeout,
-							PriorSessionID: sessionID,
-						})
-						if rerr != nil {
-							fmt.Fprintln(cmd.ErrOrStderr(), "warn: retrospective:", rerr)
-						} else if res != nil && res.Path != "" {
-							fmt.Fprintf(cmd.ErrOrStderr(),
-								"[uta] retrospective for %q written to %s (after %d sessions)\n",
-								mode.Name, res.Path, res.SessionCount)
-						}
-					}
-				},
-				HITL: &hitl.Gate{
-					StateDir: app.StateDir,
-					Stdin:    cmd.InOrStdin(),
-					Stderr:   cmd.ErrOrStderr(),
-				},
 			}
-			// Apply the active MissionProfile's policies to the loop
-			// request. Each iteration's inner RunRequest inherits these,
-			// so capability gates / HITL triggers / budget caps fire on
-			// every picked idea — identical preamble to `uta run --mode`.
-			improve.ApplyProfile(&loopReq, mode)
-			// MCP bridge: probe each MCP server declared on the active
-			// mode and forward the materialized config path onto every
-			// iteration's inner RunRequest. Mirrors `uta run --mode`
-			// behavior so the improve loop's worker sees the same
-			// toolset a one-shot run would.
-			if mode != nil && len(mode.MCPServers) > 0 {
-				cfgPath, patterns, probes := engine.ProbeAndWriteMCPConfig(ctx, mode)
-				for _, p := range probes {
-					if diag := engine.FormatMCPProbeError(p); diag != "" {
-						fmt.Fprintln(cmd.ErrOrStderr(), "warn:", diag)
-					}
+			preamble, err := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+				Cmd:             cmd,
+				App:             app,
+				Bus:             bus,
+				Recorder:        recorder,
+				Cancel:          cancel,
+				Workdir:         workdir,
+				BudgetWallClock: budget,
+				Surface:         principal.SurfaceCLI,
+			}, forImproveRequest(&loopReq))
+			if err != nil {
+				return err
+			}
+			defer preamble.Close()
+
+			loopReq.OnIterationSession = func(sessionID string) {
+				if terr := state.TouchActiveSession(app.StateDir, sessionID); terr != nil {
+					fmt.Fprintln(cmd.ErrOrStderr(), "warn: update active thread:", terr)
 				}
-				loopReq.MCPConfigPath = cfgPath
-				loopReq.PreApproveTools = append(loopReq.PreApproveTools, patterns...)
-				if cfgPath != "" {
-					defer os.Remove(cfgPath)
-				}
+				runRetrospectiveCheck(ctx, retrospectiveConfig{
+					App:            app,
+					Recorder:       recorder,
+					Bus:            bus,
+					Mode:           preamble.Mode,
+					WorkerName:     worker,
+					Workdir:        workdir,
+					Env:            loopReq.Env,
+					Timeout:        perIdeaTimeout,
+					PriorSessionID: sessionID,
+					ErrOut:         cmd.ErrOrStderr(),
+				})
 			}
 			res, runErr := improve.Loop(ctx, sup, board, app.Registry, loopReq)
 			elapsed := time.Since(start)

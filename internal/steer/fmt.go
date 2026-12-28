@@ -196,6 +196,20 @@ func formatDeadline(d time.Duration) string {
 	}
 }
 
+func formatMaxAge(d time.Duration) string {
+	const day = 24 * time.Hour
+	switch {
+	case d%day == 0:
+		return fmt.Sprintf("%dd", d/day)
+	case d%time.Hour == 0:
+		return fmt.Sprintf("%dh", d/time.Hour)
+	case d%time.Minute == 0:
+		return fmt.Sprintf("%dmin", d/time.Minute)
+	default:
+		return fmt.Sprintf("%ds", d/time.Second)
+	}
+}
+
 // writeStmt writes one statement as a full line (or block) at the given
 // indent.
 func writeStmt(b *strings.Builder, st Stmt, indent string) {
@@ -213,6 +227,8 @@ func writeStmtInline(b *strings.Builder, st Stmt, indent string) {
 	case *LetStmt:
 		b.WriteString("let " + s.Name + " = ")
 		writeExpr(b, s.Expr, indent)
+	case *ContextStmt:
+		b.WriteString("context " + s.Name + " = load(" + quoteSteerString(s.Path) + ")")
 	case *EmitStmt:
 		b.WriteString("emit ")
 		writeExpr(b, s.Expr, indent)
@@ -331,6 +347,15 @@ func writeExpr(b *strings.Builder, e Expr, indent string) {
 	case *RetryExpr:
 		writeExpr(b, x.Expr, indent)
 		fmt.Fprintf(b, " retry %d on %s", x.N, x.ErrName)
+	case *RecallExpr:
+		b.WriteString("recall ")
+		writeExpr(b, x.Query, indent)
+		if x.Top > 0 {
+			fmt.Fprintf(b, " top %d", x.Top)
+		}
+		if x.MaxAge > 0 {
+			b.WriteString(" max_age " + formatMaxAge(x.MaxAge))
+		}
 	}
 }
 

@@ -218,18 +218,22 @@ func Discover(workdir, homeDir string) *Catalog {
 		}
 	}
 
-	// 2. Global customizations under homeDir
+	// 2. Global customizations under homeDir and UTA_HOME
 	if homeDir != "" {
 		for _, gdir := range []struct {
 			sub string
 			eco string
 		}{
 			{filepath.Join(homeDir, ".uta", "skills"), "uta"},
+			{filepath.Join(homeDir, "skills"), "uta"},
 			{filepath.Join(homeDir, ".gemini", "config", "skills"), "agy"},
 			{filepath.Join(homeDir, ".claude", "skills"), "claude"},
 		} {
 			scanSkillsDir(gdir.sub, gdir.eco, "global", addItem)
 		}
+	}
+	if utaHome := strings.TrimSpace(os.Getenv("UTA_HOME")); utaHome != "" {
+		scanSkillsDir(filepath.Join(utaHome, "skills"), "uta", "global", addItem)
 	}
 
 	return &Catalog{

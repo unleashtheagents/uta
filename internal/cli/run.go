@@ -17,12 +17,10 @@ import (
 
 	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine"
-	"github.com/unleashtheagents/uta/internal/hitl"
-	"github.com/unleashtheagents/uta/internal/improve"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
-	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -291,13 +289,6 @@ func newRunCmd() *cobra.Command {
 			}
 
 			recorder := trajectory.NewRecorder(app.Store)
-			sent := sentinel.NewSentinel(sentinel.Config{
-				BudgetWallClock: time.Duration(maxWallSeconds) * time.Second,
-				PublishOnBus:    bus,
-				Recorder:        recorder,
-				Cancel:          cancel,
-			})
-			go sent.Watch(ctx, bus)
 			deps := engine.Deps{
 				Store:    app.Store,
 				Blobs:    app.Blobs,
@@ -366,18 +357,7 @@ func newRunCmd() *cobra.Command {
 				PlannerScout:         plannerScout,
 				AvailableSpecialists: specialists,
 				Isolation:            isoFlags.resolve(cmd, app, workflowIsolation),
-				HITL: &hitl.Gate{
-					StateDir: app.StateDir,
-					Stdin:    cmd.InOrStdin(),
-					Stderr:   cmd.ErrOrStderr(),
-				},
 			}
-			toolGate, err := newToolGate(app, workdir, preApprove, cmd.InOrStdin(), cmd.ErrOrStderr())
-			if err != nil {
-				return fmt.Errorf("permissions: %w", err)
-			}
-			toolGate.autoApprove = yes
-			req.ToolGate = toolGate
 			if planStudio && !yes && !direct {
 				req.ApprovePlan = func(ctx context.Context, p engine.Plan) (engine.Plan, error) {
 					return runPlanStudio(ctx, cmd.InOrStdin(), cmd.ErrOrStderr(), workerName, available, p)
@@ -393,16 +373,23 @@ func newRunCmd() *cobra.Command {
 				}
 			}
 
-			if f, ok := cmd.InOrStdin().(*os.File); ok {
-				restore := suppressEcho(f)
-				defer restore()
-			}
-
-			mode, err := resolveActiveMode(cmd, app)
+			preamble, err := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+				Cmd:             cmd,
+				App:             app,
+				Bus:             bus,
+				Recorder:        recorder,
+				Cancel:          cancel,
+				Workdir:         workdir,
+				BudgetWallClock: time.Duration(maxWallSeconds) * time.Second,
+				AutoApprove:     yes,
+				Surface:         principal.SurfaceCLI,
+			}, forRunRequest(&req))
 			if err != nil {
 				return err
 			}
-			engine.ApplyProfile(&req, mode)
+			defer preamble.Close()
+			mode := preamble.Mode
+
 			if budgetUSD > 0 {
 				cents := int64(budgetUSD * 100)
 				if float64(cents) < budgetUSD*100 {
@@ -416,16 +403,10 @@ func newRunCmd() *cobra.Command {
 			if budgetTokens > 0 {
 				req.MaxTokens = budgetTokens
 			}
-			if mode != nil && len(mode.MCPServers) > 0 {
-				probes := engine.ApplyMCPBridge(ctx, &req, mode)
-				for _, p := range probes {
-					if diag := engine.FormatMCPProbeError(p); diag != "" {
-						fmt.Fprintln(cmd.ErrOrStderr(), "warn:", diag)
-					}
-				}
-				if req.MCPConfigPath != "" {
-					defer os.Remove(req.MCPConfigPath)
-				}
+
+			if f, ok := cmd.InOrStdin().(*os.File); ok {
+				restore := suppressEcho(f)
+				defer restore()
 			}
 
 			runStart := time.Now()
@@ -547,7 +528,7 @@ func newRunCmd() *cobra.Command {
 					deniedTools:   req.DeniedTools,
 					mcpConfigPath: req.MCPConfigPath,
 					modeName:      req.ModeName,
-					toolGate:      toolGate,
+					toolGate:      preamble.ToolGate,
 				})
 				if !ok {
 					return exitWith(6)
@@ -769,6 +750,9 @@ type handoffChainDeps struct {
 	// onSession is called for every chained session id, so callers can
 	// e.g. record it against the active thread. Optional.
 	onSession func(sessionID string)
+	// loadVibe returns the raw vibe text for a chained target mode when
+	// running inside a project. Optional.
+	loadVibe func(modeName string) string
 	// emit groups the trajectory hooks. Production: *engine.Supervisor.
 	emit handoffEmitter
 	// out receives operator-visible chain messages ("handoff: dev ->
@@ -815,6 +799,13 @@ func runHandoffChain(
 			if terr := state.TouchActiveSession(app.StateDir, sessionID); terr != nil {
 				fmt.Fprintln(cmd.ErrOrStderr(), "warn: update active thread:", terr)
 			}
+		},
+		loadVibe: func(modeName string) string {
+			if !app.InProject() {
+				return ""
+			}
+			v, _ := profile.ReadVibe(app.ProjectRoot, modeName)
+			return v
 		},
 		emit: sup,
 		out:  cmd.ErrOrStderr(),
@@ -879,8 +870,10 @@ func executeHandoffChain(
 			TransportMaxRetries: baseReq.TransportMaxRetries,
 			HandoffFrom:         currentResult.SessionID,
 			HandoffTargetMode:   match.Handoff.TargetMode,
+			Surface:             baseReq.Surface,
 			HITL:                baseReq.HITL,
 			ToolGate:            baseReq.ToolGate,
+			GateGuard:           baseReq.GateGuard,
 			Isolation:           baseReq.Isolation,
 		}
 		// ApplyProfile, called below, replaces the budget fields with the
@@ -888,19 +881,18 @@ func executeHandoffChain(
 		// here. A profile without an explicit budget resets to "uncapped",
 		// which matches what the chained mode's author asked for.
 		engine.ApplyProfile(&chainedReq, match.TargetMode)
+		if deps.loadVibe != nil && match.TargetMode != nil {
+			chainedReq.Vibe = deps.loadVibe(match.TargetMode.Name)
+		}
 		if len(match.TargetMode.MCPServers) > 0 {
 			probes := engine.ApplyMCPBridge(ctx, &chainedReq, match.TargetMode)
-			for _, p := range probes {
-				if diag := engine.FormatMCPProbeError(p); diag != "" {
-					fmt.Fprintln(deps.out, "warn:", diag)
-				}
-			}
-			if chainedReq.MCPConfigPath != "" {
-				defer os.Remove(chainedReq.MCPConfigPath)
-			}
+			warnMCPProbes(deps.out, probes)
 		}
 
 		chainedResult, chainedErr := deps.run(ctx, chainedReq)
+		if chainedReq.MCPConfigPath != "" {
+			_ = os.Remove(chainedReq.MCPConfigPath)
+		}
 		if chainedResult.SessionID != "" && deps.onSession != nil {
 			deps.onSession(chainedResult.SessionID)
 		}
@@ -923,46 +915,4 @@ func executeHandoffChain(
 	}
 	fmt.Fprintf(deps.out, "[uta] handoff chain reached max depth %d; stopping.\n", depthLimit)
 	return currentResult
-}
-
-// maybeWriteRetrospective is the cli-side wrapper around
-// improve.MaybeRetrospective. Failures are logged as warnings (so a
-// transient provider hiccup does not surface as a run failure) but a
-// successful write is announced on stderr so the operator can spot the
-// new artifact.
-func maybeWriteRetrospective(
-	ctx context.Context,
-	cmd *cobra.Command,
-	app *App,
-	recorder *trajectory.Recorder,
-	bus *trajectory.Bus,
-	mode *profile.MissionProfile,
-	req engine.RunRequest,
-	result engine.RunResult,
-) {
-	res, err := improve.MaybeRetrospective(ctx, improve.RetroDeps{
-		Store:    app.Store,
-		Registry: app.Registry,
-		Recorder: recorder,
-		Bus:      bus,
-	}, improve.RetroRequest{
-		ModeName:       mode.Name,
-		ProjectRoot:    app.ProjectRoot,
-		WorkerName:     req.WorkerName,
-		Every:          mode.RetrospectiveEvery,
-		PromptTemplate: mode.RetrospectivePrompt,
-		Workdir:        req.Workdir,
-		Env:            req.Env,
-		Timeout:        req.SubtaskTimeout,
-		PriorSessionID: result.SessionID,
-	})
-	if err != nil {
-		fmt.Fprintln(cmd.ErrOrStderr(), "warn: retrospective:", err)
-		return
-	}
-	if res != nil && res.Triggered && res.Path != "" {
-		fmt.Fprintf(cmd.ErrOrStderr(),
-			"[uta] retrospective for %q written to %s (after %d sessions)\n",
-			mode.Name, res.Path, res.SessionCount)
-	}
 }

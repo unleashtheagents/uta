@@ -49,6 +49,7 @@ type DiscussionRequest struct {
 	// Profile-sourced knobs, copied by the caller from an ApplyProfile'd
 	// RunRequest so --mode env + budget policies apply to discussions too.
 	ModeName            string
+	Surface             string
 	MaxTokens           int64
 	MaxUSDCents         int64
 	PerCallMaxTokens    int64
@@ -218,6 +219,7 @@ func (s *Supervisor) Discuss(ctx context.Context, req DiscussionRequest) (Discus
 		CreatedAt: time.Now(),
 		MetaJSON:  string(meta),
 		ModeName:  req.ModeName,
+		Surface:   req.Surface,
 	}); err != nil {
 		return DiscussionResult{}, fmt.Errorf("create session: %w", err)
 	}

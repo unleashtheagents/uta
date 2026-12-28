@@ -41,18 +41,20 @@ type doctorReport struct {
 
 func newDoctorCmd() *cobra.Command {
 	var asJSON bool
+	var showAll bool
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "verify uta's environment: home dir, db, providers",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDoctor(cmd, asJSON)
+			return runDoctor(cmd, asJSON, showAll)
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit the report as JSON (for CI / scripting)")
+	cmd.Flags().BoolVar(&showAll, "all", false, "also probe optional Solidity/smart-contract audit tools")
 	return cmd
 }
 
-func runDoctor(cmd *cobra.Command, asJSON bool) error {
+func runDoctor(cmd *cobra.Command, asJSON, showAll bool) error {
 	report := doctorReport{Version: version.String(), OK: true}
 	add := func(c doctorCheck) {
 		if c.Status == "fail" || c.Status == "warn" {
@@ -158,6 +160,9 @@ func runDoctor(cmd *cobra.Command, asJSON bool) error {
 	}
 	defer app.Close()
 
+	// Checks every registered provider: built-in CLIs (agy, claude, codex,
+	// gemini, nebius), zero-config auto-env endpoints (openai, anthropic,
+	// openrouter, groq, ollama, lmstudio), and declarative YAML descriptors.
 	detections := app.Registry.DetectAll(cmd.Context())
 	anyProvider := false
 	for _, name := range app.Registry.Names() {
@@ -173,32 +178,53 @@ func runDoctor(cmd *cobra.Command, asJSON bool) error {
 			anyProvider = true
 		default:
 			notes := d.Notes
-			if notes == "" {
-				notes = "not detected"
+			hint := providerInstallHint(name)
+			switch {
+			case d.Err != nil && isNotFoundErr(d.Err):
+				notes = "not installed"
+			case notes == "" || notes == "not detected":
+				notes = "not configured"
 			}
 			c := doctorCheck{Status: "--", Name: "provider: " + name, Detail: notes}
-			if d.Err != nil {
-				c.Extra = []string{fmt.Sprintf("error: %v", d.Err)}
+			if d.Err != nil && !isNotFoundErr(d.Err) {
+				c.Extra = append(c.Extra, fmt.Sprintf("error: %v", d.Err))
+			}
+			if hint != "" {
+				c.Extra = append(c.Extra, hint)
 			}
 			add(c)
 		}
 	}
 	if !anyProvider {
-		add(doctorCheck{Status: "warn", Name: "providers", Detail: "no providers detected — run 'uta setup' (Nebius Token Factory), 'uta providers add', or install claude / agy / codex / gemini."})
+		add(doctorCheck{
+			Status: "warn",
+			Name:   "providers",
+			Detail: "no providers configured yet.",
+			Extra: []string{
+				"try offline:  uta demo  or  uta serve --web --demo --open",
+				"or connect:   claude / gemini / codex / agy, ollama ('uta providers add ollama --model llama3.3'), OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY / GROQ_API_KEY, or 'uta setup' (optional Nebius preset)",
+			},
+		})
 	}
 
-	// Audit tool adapters — best-effort PATH probe.
-	for _, toolID := range engine.KnownBuiltinTools() {
-		spec := engine.ResolveToolSpec(engine.ToolSpec{ID: toolID})
-		if spec.Cmd == "" {
-			continue
+	// Optional Solidity/smart-contract audit tool adapters — hidden by
+	// default on non-Solidity repos so new users aren't greeted with
+	// irrelevant missing scanners; pass --all to always probe them.
+	if showAll || hasSolidityProject(".") {
+		for _, toolID := range engine.KnownBuiltinTools() {
+			spec := engine.ResolveToolSpec(engine.ToolSpec{ID: toolID})
+			if spec.Cmd == "" {
+				continue
+			}
+			path, err := execLookPath(spec.Cmd)
+			if err == nil {
+				add(doctorCheck{Status: "ok", Name: "tool: " + toolID, Detail: path})
+			} else {
+				add(doctorCheck{Status: "--", Name: "tool: " + toolID, Detail: fmt.Sprintf("not installed (binary: %s)", spec.Cmd)})
+			}
 		}
-		path, err := execLookPath(spec.Cmd)
-		if err == nil {
-			add(doctorCheck{Status: "ok", Name: "tool: " + toolID, Detail: path})
-		} else {
-			add(doctorCheck{Status: "--", Name: "tool: " + toolID, Detail: fmt.Sprintf("not on PATH (binary: %s)", spec.Cmd)})
-		}
+	} else {
+		add(doctorCheck{Status: "--", Name: "audit tools", Detail: "optional Solidity scanners hidden (pass --all to check)"})
 	}
 
 	return finishDoctor(cmd, report, asJSON)
@@ -227,13 +253,41 @@ func finishDoctor(cmd *cobra.Command, report doctorReport, asJSON bool) error {
 	}
 	fmt.Fprintln(out)
 	if report.OK {
-		fmt.Fprintln(out, "All systems go. Try:  uta hello  (60-second guided tour)")
-		fmt.Fprintln(out, "                  or:  uta run -g \"summarize this repo\" -y")
+		fmt.Fprintln(out, "All systems go. Next steps:")
+		fmt.Fprintln(out, "  uta demo                          # 5-second zero-key walkthrough")
+		fmt.Fprintln(out, "  uta serve --web --open            # open the 10-view Web Control Plane")
+		fmt.Fprintln(out, "  uta run -g \"summarize this repo\"  # run against this directory")
+		fmt.Fprintln(out, "  uta hello                         # 60-second guided tour")
 		return nil
 	}
-	fmt.Fprintln(out, "Some checks failed or no provider is installed. See lines above.")
-	fmt.Fprintln(out, "Tip:  `uta demo` runs a zero-key 30s tour; `uta setup` or `uta hello` configures your first provider.")
+	fmt.Fprintln(out, "Some checks need attention (see lines above). Next steps:")
+	fmt.Fprintln(out, "  uta demo                          # explore offline with zero keys")
+	fmt.Fprintln(out, "  uta serve --web --demo --open     # open the seeded Web Control Plane")
+	fmt.Fprintln(out, "  uta hello                         # provider setup & guided tour")
 	return exitWith(2)
+}
+
+// hasSolidityProject reports whether dir looks like a Solidity / smart-contract
+// repository so doctor only probes slither/mythril/forge-test/aderyn when relevant.
+func hasSolidityProject(dir string) bool {
+	for _, marker := range []string{
+		"foundry.toml",
+		"hardhat.config.js",
+		"hardhat.config.ts",
+		"hardhat.config.cjs",
+		"hardhat.config.mjs",
+	} {
+		if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
+			return true
+		}
+	}
+	for _, sub := range []string{".", "contracts", "src"} {
+		matches, _ := filepath.Glob(filepath.Join(dir, sub, "*.sol"))
+		if len(matches) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func printCheck(out io.Writer, c doctorCheck) {

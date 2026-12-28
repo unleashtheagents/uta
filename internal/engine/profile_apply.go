@@ -64,11 +64,9 @@ func ApplyProfile(req *RunRequest, p *profile.MissionProfile) {
 }
 
 // ApplyProfileToReflector mirrors ApplyProfile for ReflectorRequest.
-// Audit runs share the same orchestration policies as run / resume / improve.
-//
-// Capability-gate and budget enforcement at the Reflector supervisor path
-// is deferred to a follow-up commit: the fields land here so call sites
-// can be wired now and the engine-side change stays local.
+// Audit runs share the same orchestration policies — capability gates,
+// HITL triggers, budget caps, and institutional memory — as run, resume,
+// and improve.
 func ApplyProfileToReflector(req *ReflectorRequest, p *profile.MissionProfile) {
 	if req == nil || p == nil {
 		return
@@ -86,18 +84,14 @@ func ApplyProfileToReflector(req *ReflectorRequest, p *profile.MissionProfile) {
 	req.HITLTokenThreshold = p.Policies.HITLTokenThreshold
 	req.HITLSeverity = p.Policies.HITLSeverity
 	req.MemoryConsolidate = p.Memory.Consolidate
+	req.MemoryTopK = p.Memory.TopK
 }
 
 // ApplyProfileToResume mirrors ApplyProfile for ResumeRequest. Resume turns
 // use the same orchestration policies — capability gates, HITL triggers,
-// budget caps — as run turns; the helper exists because ResumeRequest is a
-// narrower struct (no planner / synthesis / handoff) and we don't want
-// callers to remember which subset applies.
-//
-// Budget caps (MaxTokens / MaxUSDCents / PerCallMaxTokens) flow through but
-// are not enforced by the supervisor's Resume path as of this commit — the
-// fields are set so a future commit can wire the budget accumulator into
-// Resume without changing this helper's signature.
+// budget caps, and memory consolidation — as run turns; the helper exists
+// because ResumeRequest is a narrower struct (no planner / synthesis /
+// handoff) and we don't want callers to remember which subset applies.
 func ApplyProfileToResume(req *ResumeRequest, p *profile.MissionProfile) {
 	if req == nil || p == nil {
 		return
@@ -115,6 +109,7 @@ func ApplyProfileToResume(req *ResumeRequest, p *profile.MissionProfile) {
 	req.HITLTokenThreshold = p.Policies.HITLTokenThreshold
 	req.HITLSeverity = p.Policies.HITLSeverity
 	req.MemoryConsolidate = p.Memory.Consolidate
+	req.MemoryTopK = p.Memory.TopK
 }
 
 // MergeProfileEnv appends KEY=VALUE pairs from in to existing. Keys are

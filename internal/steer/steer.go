@@ -29,10 +29,9 @@
 //	  emit greeting
 //	}
 //
-// The RFC constructs still outside the subset (host "fn", "context",
-// "recall", "var", "if") parse to a clear "not yet implemented"
-// diagnostic rather than a generic syntax error, so programs written
-// against the paper degrade legibly.
+// The RFC constructs still outside the subset (host "fn", "var") parse to
+// a clear "not yet implemented" diagnostic rather than a generic syntax
+// error, so programs written against the paper degrade legibly.
 package steer
 
 import (
@@ -103,9 +102,10 @@ type Program struct {
 //
 //	type Finding { title: Text, file: Text, severity: Text }
 type RecordType struct {
-	Pos    Pos
-	Name   string
-	Fields []RecordField
+	Pos     Pos
+	Name    string
+	NamePos Pos
+	Fields  []RecordField
 }
 
 // RecordField types are Text, Int, or Bool in v0.
@@ -122,6 +122,7 @@ type RecordField struct {
 type AgentFn struct {
 	Pos        Pos
 	Name       string
+	NamePos    Pos
 	Params     []Param
 	ReturnType string
 	Workers    []string
@@ -225,8 +226,9 @@ type OnHandler struct {
 // the profile's allowed/denied tool lists feed the engine's capability
 // gate, which inspects every tool invocation the mission's workers make.
 type PolicyDecl struct {
-	Pos  Pos
-	Name string
+	Pos     Pos
+	Name    string
+	NamePos Pos
 }
 
 // BudgetDecl is the mission's linear resource envelope. Zero fields mean
@@ -244,9 +246,22 @@ type Stmt interface{ stmtPos() Pos }
 
 // LetStmt binds the value of an expression to a name.
 type LetStmt struct {
-	Pos  Pos
-	Name string
-	Expr Expr
+	Pos     Pos
+	Name    string
+	NamePos Pos
+	Expr    Expr
+}
+
+// ContextStmt loads a workspace-confined file into a named Text binding,
+// snapshotted to the blob store and journaled for deterministic replay:
+//
+//	context brief = load("SPEC.md")
+type ContextStmt struct {
+	Pos     Pos
+	Name    string
+	NamePos Pos
+	Path    string
+	PathPos Pos
 }
 
 // EmitStmt produces the mission's public result.
@@ -285,6 +300,7 @@ type GateStmt struct {
 	Within  time.Duration // 0 = no deadline
 	Options []string      // non-nil = gate choose
 	Bind    string        // non-empty = `let Bind = gate choose …`
+	BindPos Pos
 }
 
 // IfStmt runs one of two blocks depending on a text comparison:
@@ -362,13 +378,14 @@ type HaltStmt struct {
 	Pos Pos
 }
 
-func (s *LetStmt) stmtPos() Pos   { return s.Pos }
-func (s *EmitStmt) stmtPos() Pos  { return s.Pos }
-func (s *GateStmt) stmtPos() Pos  { return s.Pos }
-func (s *WithStmt) stmtPos() Pos  { return s.Pos }
-func (s *UntilStmt) stmtPos() Pos { return s.Pos }
-func (s *HaltStmt) stmtPos() Pos  { return s.Pos }
-func (s *IfStmt) stmtPos() Pos    { return s.Pos }
+func (s *LetStmt) stmtPos() Pos     { return s.Pos }
+func (s *ContextStmt) stmtPos() Pos { return s.Pos }
+func (s *EmitStmt) stmtPos() Pos    { return s.Pos }
+func (s *GateStmt) stmtPos() Pos    { return s.Pos }
+func (s *WithStmt) stmtPos() Pos    { return s.Pos }
+func (s *UntilStmt) stmtPos() Pos   { return s.Pos }
+func (s *HaltStmt) stmtPos() Pos    { return s.Pos }
+func (s *IfStmt) stmtPos() Pos      { return s.Pos }
 
 // Expr is a v0 expression: string literal, identifier, or agent call.
 type Expr interface{ exprPos() Pos }
@@ -402,9 +419,23 @@ type CallExpr struct {
 type ParForExpr struct {
 	Pos    Pos
 	Var    string
+	VarPos Pos
 	Items  []Expr // static list literal [a, b]
 	Source Expr   // dynamic list expression (e.g. let-bound [Finding] or call)
 	Body   Expr
+}
+
+// RecallExpr queries institutional memory and returns matching entries as
+// unjudged Text (@0). Per Paper No. 02 Open Question Q5, recalled memory
+// never carries verification refinements unless explicitly passed through a
+// judge block in the current mission:
+//
+//	let facts = recall "rate limiter" top 5 max_age 30d
+type RecallExpr struct {
+	Pos    Pos
+	Query  Expr
+	Top    int           // 0 = runtime default (5)
+	MaxAge time.Duration // 0 = no age cutoff
 }
 
 // JudgeExpr is verification as an expression: N verifier calls run
@@ -462,6 +493,7 @@ func (e *StringLit) exprPos() Pos  { return e.Pos }
 func (e *Ident) exprPos() Pos      { return e.Pos }
 func (e *CallExpr) exprPos() Pos   { return e.Pos }
 func (e *ParForExpr) exprPos() Pos { return e.Pos }
+func (e *RecallExpr) exprPos() Pos { return e.Pos }
 func (e *JudgeExpr) exprPos() Pos  { return e.Pos }
 func (e *RetryExpr) exprPos() Pos  { return e.Pos }
 
@@ -551,6 +583,8 @@ func (m *Mission) Calls() []*CallExpr {
 			}
 		case *RetryExpr:
 			walk(x.Expr) // the call appears once; attempts re-run it
+		case *RecallExpr:
+			walk(x.Query)
 		}
 	}
 	var walkStmts func(stmts []Stmt)
@@ -591,6 +625,30 @@ func (m *Mission) CapRaises() []*WithStmt {
 			switch s := st.(type) {
 			case *WithStmt:
 				out = append(out, s)
+				walkStmts(s.Body)
+			case *UntilStmt:
+				walkStmts(s.Body)
+			case *IfStmt:
+				walkStmts(s.Then)
+				walkStmts(s.Else)
+			}
+		}
+	}
+	walkStmts(m.Stmts)
+	return out
+}
+
+// ContextDecls returns every `context name = load(...)` statement in the
+// mission, in walk order.
+func (m *Mission) ContextDecls() []*ContextStmt {
+	var out []*ContextStmt
+	var walkStmts func(stmts []Stmt)
+	walkStmts = func(stmts []Stmt) {
+		for _, st := range stmts {
+			switch s := st.(type) {
+			case *ContextStmt:
+				out = append(out, s)
+			case *WithStmt:
 				walkStmts(s.Body)
 			case *UntilStmt:
 				walkStmts(s.Body)

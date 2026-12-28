@@ -79,23 +79,36 @@ type ReflectorRequest struct {
 	// per mode. Empty when the audit ran without a profile attached.
 	ModeName string
 
-	// MemoryConsolidate mirrors RunRequest.MemoryConsolidate. When true
-	// and the supervisor's Memory dep is non-nil, a final session_outcome
-	// fact is written after the reflector terminates. HIGH findings are
-	// always written as lint_rule facts regardless of this flag — the
-	// idea is that severe audit findings belong in cross-mode memory
-	// without requiring extra opt-in.
+	// Surface identifies the entry surface (cli, shell, mcp, acp, web)
+	// sealed into the session's genesis ledger entry. Empty inherits the
+	// store's default surface.
+	Surface string
+
+	// Vibe carries optional per-mode steering text loaded from
+	// <project>/.uta/profiles/<mode>.vibe.md. Appended idempotently as a
+	// "## Current vibe" section to critic lenses and the reviser charter.
+	Vibe string
+
+	// MemoryConsolidate and MemoryTopK mirror RunRequest's institutional
+	// memory settings. When MemoryConsolidate is true and the supervisor's
+	// Memory dep is non-nil, a final session_outcome fact is written after
+	// the reflector terminates. HIGH findings are always written as
+	// lint_rule facts regardless of this flag.
 	MemoryConsolidate bool
+	MemoryTopK        int
+
+	// ToolGate mirrors RunRequest.ToolGate for native-tool providers
+	// executing critics or the reviser.
+	ToolGate provider.ToolGate
 
 	// AllowedTools / DeniedTools mirror RunRequest. Set by
-	// ApplyProfileToReflector. Enforcement at the supervisor level lands
-	// in a follow-up commit; the fields are here so the call sites can
-	// be wired now and the supervisor change is local later.
+	// ApplyProfileToReflector and enforced via s.callProvider.
 	AllowedTools []string
 	DeniedTools  []string
 
-	// HITL is the human-in-the-loop approver for tool-call gating during
-	// the audit run. Nil approver keeps the gate inert.
+	// HITL is the human-in-the-loop approver for tool-call and
+	// budget-threshold gating during the audit run. Nil approver keeps the
+	// gate inert.
 	HITL hitl.Approver
 
 	// HITLTriggers / HITLTokenThreshold / HITLSeverity mirror
@@ -104,8 +117,8 @@ type ReflectorRequest struct {
 	HITLTokenThreshold int
 	HITLSeverity       string
 
-	// MaxTokens / PerCallMaxTokens / MaxUSDCents mirror RunRequest. See
-	// AllowedTools comment re: enforcement timing.
+	// MaxTokens / PerCallMaxTokens / MaxUSDCents mirror RunRequest and are
+	// enforced across all critic and reviser calls via s.callProvider.
 	MaxTokens        int64
 	PerCallMaxTokens int64
 	MaxUSDCents      int64
@@ -255,6 +268,7 @@ func (s *Supervisor) RunReflector(ctx context.Context, req ReflectorRequest) (Re
 		WorkflowPath: req.WorkflowPath,
 		MetaJSON:     reflectorMeta(req),
 		ModeName:     req.ModeName,
+		Surface:      req.Surface,
 	}); err != nil {
 		return ReflectorResult{}, fmt.Errorf("create session: %w", err)
 	}
@@ -289,6 +303,7 @@ func (s *Supervisor) RunReflector(ctx context.Context, req ReflectorRequest) (Re
 		// CheckPreCall and exit cheaply on their own — no need to cancel
 		// the ctx explicitly.
 		var firstBudgetErr error
+		var firstHITLDeniedErr error
 
 		// Critics first (unless we're in tools-only mode).
 		critics := req.Critics
@@ -311,7 +326,7 @@ func (s *Supervisor) RunReflector(ctx context.Context, req ReflectorRequest) (Re
 				})
 				continue
 			}
-			prompt := fmt.Sprintf(criticPreambleTmpl, req.Goal, req.InputSummary, req.Workdir, c.Prompt)
+			prompt := fmt.Sprintf(criticPreambleTmpl, req.Goal, req.InputSummary, req.Workdir, appendVibePrompt(c.Prompt, req.Vibe))
 			promptRef, _ := s.deps.Blobs.Put([]byte(prompt), "txt")
 			s.dbErr(sessionID, subtaskID, "create_subtask", s.deps.Store.CreateSubtask(store.Subtask{
 				ID: subtaskID, SessionID: sessionID, Ord: ord,
@@ -337,6 +352,7 @@ func (s *Supervisor) RunReflector(ctx context.Context, req ReflectorRequest) (Re
 				result, err := s.callProvider(subCtx, sessionID, subtaskID, prov, prompt, RunRequest{
 					Workdir: req.Workdir, Env: req.Env, SubtaskTimeout: req.CriticTimeout,
 					PreApproveTools: req.PreApproveTools,
+					ToolGate:        req.ToolGate,
 					AllowedTools:    req.AllowedTools,
 					DeniedTools:     req.DeniedTools,
 					MCPConfigPath:   req.MCPConfigPath,
@@ -356,6 +372,9 @@ func (s *Supervisor) RunReflector(ctx context.Context, req ReflectorRequest) (Re
 					anyCriticErr = true
 					if errors.Is(err, budget.ErrBudgetExceeded) && firstBudgetErr == nil {
 						firstBudgetErr = err
+					}
+					if errors.Is(err, ErrHITLDenied) && firstHITLDeniedErr == nil {
+						firstHITLDeniedErr = err
 					}
 					perCriticMu.Unlock()
 					kind := classifyError(err, ctx)
@@ -511,17 +530,23 @@ func (s *Supervisor) RunReflector(ctx context.Context, req ReflectorRequest) (Re
 			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "budget_exhausted", ""))
 			return res, firstBudgetErr
 		}
-		if cause := context.Cause(ctx); cause != nil && errors.Is(cause, ErrHITLDenied) {
+		hitlCause := firstHITLDeniedErr
+		if hitlCause == nil {
+			if c := context.Cause(ctx); c != nil && errors.Is(c, ErrHITLDenied) {
+				hitlCause = c
+			}
+		}
+		if hitlCause != nil {
 			res.Iterations = iter
 			res.Status = "hitl_denied"
 			res.StoppedBecause = "hitl_denied"
 			s.emit(sessionID, "", trajectory.RunFailed, map[string]any{
 				"reason":    "hitl denied",
-				"error":     cause.Error(),
+				"error":     hitlCause.Error(),
 				"iteration": iter,
 			})
 			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "hitl_denied", ""))
-			return res, cause
+			return res, hitlCause
 		}
 
 		// --- aggregate ---
@@ -639,7 +664,7 @@ func (s *Supervisor) runReviser(ctx context.Context, sessionID string, ord *int,
 	}
 
 	findingsBlob, _ := json.MarshalIndent(report, "", "  ")
-	prompt := fmt.Sprintf(reviserPreambleTmpl, req.Goal, req.Workdir, string(findingsBlob), req.Reviser.Prompt)
+	prompt := fmt.Sprintf(reviserPreambleTmpl, req.Goal, req.Workdir, string(findingsBlob), appendVibePrompt(req.Reviser.Prompt, req.Vibe))
 	promptRef, _ := s.deps.Blobs.Put([]byte(prompt), "txt")
 	s.dbErr(sessionID, subtaskID, "create_subtask", s.deps.Store.CreateSubtask(store.Subtask{
 		ID: subtaskID, SessionID: sessionID, Ord: *ord,
@@ -655,6 +680,7 @@ func (s *Supervisor) runReviser(ctx context.Context, sessionID string, ord *int,
 	result, err := s.callProvider(subCtx, sessionID, subtaskID, prov, prompt, RunRequest{
 		Workdir: req.Workdir, Env: req.Env, SubtaskTimeout: req.ReviseTimeout,
 		PreApproveTools: req.PreApproveTools,
+		ToolGate:        req.ToolGate,
 		AllowedTools:    req.AllowedTools,
 		DeniedTools:     req.DeniedTools,
 		MCPConfigPath:   req.MCPConfigPath,

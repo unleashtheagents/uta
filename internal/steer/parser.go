@@ -10,9 +10,7 @@ import (
 // execute yet. Naming them explicitly turns "syntax error" into a roadmap
 // pointer for programs written against the full RFC.
 var reservedConstructs = map[string]string{
-	"context": "named context bindings",
-	"recall":  "memory queries",
-	"var":     "mutable bindings",
+	"var": "mutable bindings",
 }
 
 // Parse turns one .steer source file into a Program. It fails fast on the
@@ -50,6 +48,9 @@ func Parse(file, src string) (*Program, *Diag) {
 			prog.Types = append(prog.Types, t)
 		case p.tok.kind == tokIdent && p.tok.text == "fn":
 			d := p.errHere("host fn declarations are not implemented in the v0 interpreter (only agent fn)")
+			return nil, &d
+		case p.tok.kind == tokIdent && p.tok.text == "context":
+			d := p.errHere("context declarations belong inside the mission block (e.g. context brief = load(\"SPEC.md\"))")
 			return nil, &d
 		case p.tok.kind == tokIdent && reservedConstructs[p.tok.text] != "":
 			d := p.errHere("%q (%s) is in the steer RFC but not implemented in the v0 interpreter", p.tok.text, reservedConstructs[p.tok.text])
@@ -131,7 +132,7 @@ func (p *parser) parseAgentFn() (*AgentFn, *Diag) {
 	if d != nil {
 		return nil, d
 	}
-	fn := &AgentFn{Pos: pos, Name: nameTok.text}
+	fn := &AgentFn{Pos: pos, Name: nameTok.text, NamePos: nameTok.pos}
 
 	if _, d := p.expect(tokLParen, "to open the parameter list"); d != nil {
 		return nil, d
@@ -253,6 +254,12 @@ func (p *parser) parseType() (string, int, []string, *Diag) {
 		}
 		if _, d := p.expect(tokRBracket, "to close the list type"); d != nil {
 			return "", 0, nil, d
+		}
+		if refine == 0 && len(lenses) == 0 && p.tok.kind == tokAt {
+			refine, lenses, d = p.parseRefinement()
+			if d != nil {
+				return "", 0, nil, d
+			}
 		}
 		return "[" + inner.text + "]", refine, lenses, nil
 	}
@@ -392,7 +399,7 @@ func (p *parser) parseMission() (*Mission, *Diag) {
 			if d != nil {
 				return nil, d
 			}
-			m.Policy = &PolicyDecl{Pos: polPos, Name: n.text}
+			m.Policy = &PolicyDecl{Pos: polPos, Name: n.text, NamePos: n.pos}
 		case "budget":
 			if m.Budget != nil {
 				dd := p.errHere("duplicate budget declaration")
@@ -403,7 +410,7 @@ func (p *parser) parseMission() (*Mission, *Diag) {
 				return nil, d
 			}
 			m.Budget = b
-		case "let", "emit", "gate", "with", "until", "if":
+		case "let", "emit", "gate", "with", "until", "if", "context":
 			st, d := p.parseStmt()
 			if d != nil {
 				return nil, d
@@ -420,7 +427,7 @@ func (p *parser) parseMission() (*Mission, *Diag) {
 				dd := p.errHere("%q (%s) is in the steer RFC but not implemented in the v0 interpreter", p.tok.text, why)
 				return nil, &dd
 			}
-			dd := p.errHere("expected 'policy', 'budget', 'let', 'gate', 'with', 'until', 'if', 'on', or 'emit', got %s", p.describe())
+			dd := p.errHere("expected 'policy', 'budget', 'context', 'let', 'gate', 'with', 'until', 'if', 'on', or 'emit', got %s", p.describe())
 			return nil, &dd
 		}
 	}
@@ -460,6 +467,7 @@ func (p *parser) parseStmt() (Stmt, *Diag) {
 				return nil, &dd
 			}
 			g.Bind = n.text
+			g.BindPos = n.pos
 			g.Pos = letPos
 			return g, nil
 		}
@@ -471,7 +479,9 @@ func (p *parser) parseStmt() (Stmt, *Diag) {
 		if d != nil {
 			return nil, d
 		}
-		return &LetStmt{Pos: letPos, Name: n.text, Expr: e}, nil
+		return &LetStmt{Pos: letPos, Name: n.text, NamePos: n.pos, Expr: e}, nil
+	case "context":
+		return p.parseContext()
 	case "emit":
 		emitPos := p.tok.pos
 		if d := p.advance(); d != nil {
@@ -634,7 +644,7 @@ func (p *parser) parseBlock(what string) ([]Stmt, *Diag) {
 			return nil, &dd
 		}
 		switch p.tok.text {
-		case "let", "emit", "gate", "with", "until", "if":
+		case "let", "emit", "gate", "with", "until", "if", "context":
 			st, d := p.parseStmt()
 			if d != nil {
 				return nil, d
@@ -645,7 +655,7 @@ func (p *parser) parseBlock(what string) ([]Stmt, *Diag) {
 				dd := p.errHere("%q (%s) is in the steer RFC but not implemented in the v0 interpreter", p.tok.text, why)
 				return nil, &dd
 			}
-			dd := p.errHere("expected 'let', 'gate', 'with', 'until', 'if', or 'emit' inside %s, got %s", what, p.describe())
+			dd := p.errHere("expected 'context', 'let', 'gate', 'with', 'until', 'if', or 'emit' inside %s, got %s", what, p.describe())
 			return nil, &dd
 		}
 	}
@@ -858,7 +868,7 @@ func (p *parser) parseWith() (Stmt, *Diag) {
 			return nil, &dd
 		}
 		switch p.tok.text {
-		case "let", "emit", "gate", "with", "until", "if":
+		case "let", "emit", "gate", "with", "until", "if", "context":
 			st, d := p.parseStmt()
 			if d != nil {
 				return nil, d
@@ -869,7 +879,7 @@ func (p *parser) parseWith() (Stmt, *Diag) {
 				dd := p.errHere("%q (%s) is in the steer RFC but not implemented in the v0 interpreter", p.tok.text, why)
 				return nil, &dd
 			}
-			dd := p.errHere("expected 'let', 'gate', 'with', 'until', 'if', or 'emit' inside a with block, got %s", p.describe())
+			dd := p.errHere("expected 'context', 'let', 'gate', 'with', 'until', 'if', or 'emit' inside a with block, got %s", p.describe())
 			return nil, &dd
 		}
 	}
@@ -928,7 +938,7 @@ func (p *parser) parseUntil() (Stmt, *Diag) {
 			return nil, &dd
 		}
 		switch p.tok.text {
-		case "let", "emit", "gate", "with", "until", "if":
+		case "let", "emit", "gate", "with", "until", "if", "context":
 			st, d := p.parseStmt()
 			if d != nil {
 				return nil, d
@@ -939,7 +949,7 @@ func (p *parser) parseUntil() (Stmt, *Diag) {
 				dd := p.errHere("%q (%s) is in the steer RFC but not implemented in the v0 interpreter", p.tok.text, why)
 				return nil, &dd
 			}
-			dd := p.errHere("expected 'let', 'gate', 'with', 'until', 'if', or 'emit' inside an until body, got %s", p.describe())
+			dd := p.errHere("expected 'context', 'let', 'gate', 'with', 'until', 'if', or 'emit' inside an until body, got %s", p.describe())
 			return nil, &dd
 		}
 	}
@@ -1060,6 +1070,9 @@ func (p *parser) parseExpr() (Expr, *Diag) {
 		if t.text == "judge" {
 			return p.parseJudge()
 		}
+		if t.text == "recall" {
+			return p.parseRecall()
+		}
 		if d := p.advance(); d != nil {
 			return nil, d
 		}
@@ -1103,7 +1116,7 @@ func (p *parser) parseTypeDecl() (*RecordType, *Diag) {
 	if d != nil {
 		return nil, d
 	}
-	t := &RecordType{Pos: pos, Name: nameTok.text}
+	t := &RecordType{Pos: pos, Name: nameTok.text, NamePos: nameTok.pos}
 	if _, d := p.expect(tokLBrace, "to open the field list"); d != nil {
 		return nil, d
 	}
@@ -1153,7 +1166,7 @@ func (p *parser) parseParFor() (Expr, *Diag) {
 	if d := p.expectKeyword("in", "after the loop variable"); d != nil {
 		return nil, d
 	}
-	pf := &ParForExpr{Pos: pos, Var: v.text}
+	pf := &ParForExpr{Pos: pos, Var: v.text, VarPos: v.pos}
 	if p.tok.kind == tokLBracket {
 		if d := p.advance(); d != nil { // consume '['
 			return nil, d
@@ -1249,6 +1262,145 @@ func (p *parser) parseJudge() (Expr, *Diag) {
 	}
 	j.K, j.N = int(k.num), int(n.num)
 	return j, nil
+}
+
+// parseContext parses `context <name> = load("<path>")`, with the parser on
+// `context`.
+func (p *parser) parseContext() (Stmt, *Diag) {
+	pos := p.tok.pos
+	if d := p.advance(); d != nil { // consume 'context'
+		return nil, d
+	}
+	nameTok, d := p.expect(tokIdent, "as the context binding name")
+	if d != nil {
+		return nil, d
+	}
+	if _, d := p.expect(tokAssign, "after the context name"); d != nil {
+		return nil, d
+	}
+	if d := p.expectKeyword("load", "after '=' in context declaration (expected load(\"path\"))"); d != nil {
+		return nil, d
+	}
+	if _, d := p.expect(tokLParen, "after 'load'"); d != nil {
+		return nil, d
+	}
+	pathTok, d := p.expect(tokString, "as the file path in load(\"...\")")
+	if d != nil {
+		return nil, d
+	}
+	if _, d := p.expect(tokRParen, "to close load(...)"); d != nil {
+		return nil, d
+	}
+	return &ContextStmt{
+		Pos:     pos,
+		Name:    nameTok.text,
+		NamePos: nameTok.pos,
+		Path:    pathTok.text,
+		PathPos: pathTok.pos,
+	}, nil
+}
+
+// parseRecall parses `recall <query> [top <K>] [max_age <duration>]`, with
+// the parser on `recall`. The query is a string literal or a binding name;
+// optional `top` and `max_age` clauses may appear in either order, at most
+// once each.
+func (p *parser) parseRecall() (Expr, *Diag) {
+	pos := p.tok.pos
+	if d := p.advance(); d != nil { // consume 'recall'
+		return nil, d
+	}
+	var query Expr
+	switch p.tok.kind {
+	case tokString:
+		t := p.tok
+		if d := p.advance(); d != nil {
+			return nil, d
+		}
+		query = &StringLit{Pos: t.pos, Value: t.text}
+	case tokIdent:
+		t := p.tok
+		if d := p.advance(); d != nil {
+			return nil, d
+		}
+		if p.tok.kind == tokLParen {
+			dd := p.lx.errAt(t.pos, "recall query must be a string or a binding — bind %s(...) with let first", t.text)
+			return nil, &dd
+		}
+		query = &Ident{Pos: t.pos, Name: t.text}
+	default:
+		dd := p.errHere("expected a query string or binding after 'recall', got %s", p.describe())
+		return nil, &dd
+	}
+	rec := &RecallExpr{Pos: pos, Query: query}
+	seenTop, seenMaxAge := false, false
+	for p.tok.kind == tokIdent {
+		switch p.tok.text {
+		case "top":
+			if seenTop {
+				dd := p.errHere("duplicate 'top' clause on recall")
+				return nil, &dd
+			}
+			seenTop = true
+			if d := p.advance(); d != nil {
+				return nil, d
+			}
+			n, d := p.expect(tokNumber, "as the recall result limit after 'top'")
+			if d != nil {
+				return nil, d
+			}
+			if n.num < 1 {
+				dd := p.lx.errAt(n.pos, "recall top limit must be at least 1")
+				return nil, &dd
+			}
+			rec.Top = int(n.num)
+		case "max_age":
+			if seenMaxAge {
+				dd := p.errHere("duplicate 'max_age' clause on recall")
+				return nil, &dd
+			}
+			seenMaxAge = true
+			if d := p.advance(); d != nil {
+				return nil, d
+			}
+			dur, d := p.parseMaxAgeDuration()
+			if d != nil {
+				return nil, d
+			}
+			rec.MaxAge = dur
+		default:
+			return rec, nil
+		}
+	}
+	return rec, nil
+}
+
+func (p *parser) parseMaxAgeDuration() (time.Duration, *Diag) {
+	n, d := p.expect(tokNumber, "as the recall max_age duration (e.g. max_age 30d)")
+	if d != nil {
+		return 0, d
+	}
+	if n.num < 1 {
+		dd := p.lx.errAt(n.pos, "recall max_age duration must be positive")
+		return 0, &dd
+	}
+	unit, d := p.expect(tokIdent, "after the max_age amount (s, min, h, d)")
+	if d != nil {
+		return 0, d
+	}
+	switch unit.text {
+	case "s", "sec":
+		return time.Duration(n.num) * time.Second, nil
+	case "m", "min":
+		return time.Duration(n.num) * time.Minute, nil
+	case "h", "hr":
+		return time.Duration(n.num) * time.Hour, nil
+	case "d", "day", "days":
+		return time.Duration(n.num) * 24 * time.Hour, nil
+	case "w":
+		return time.Duration(n.num) * 7 * 24 * time.Hour, nil
+	}
+	dd := p.lx.errAt(unit.pos, "unknown max_age unit %q (s, min, h, d)", unit.text)
+	return 0, &dd
 }
 
 // extractSlots finds every ${name} in a prompt block. Slot positions are

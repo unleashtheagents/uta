@@ -9,13 +9,13 @@ import (
 )
 
 // whiteboardMaxEntries caps how many distinct keys are rendered into the
-// planner prompt's "Shared whiteboard" block. The whiteboard is meant for
+// planner prompt's "Inter-agent notes" block. The whiteboard is meant for
 // short cross-mode notes (a blocker, a handoff hint, a flag), not for
 // dumping arbitrary state — a small ceiling keeps the prompt budget
 // predictable.
 const whiteboardMaxEntries = 10
 
-// whiteboardBlock renders the planner-prompt "## Shared whiteboard" section,
+// whiteboardBlock renders the planner-prompt "## Inter-agent notes" section,
 // or returns an empty string when there are no entries or the whiteboard
 // dep is not wired. Each entry is one line: key, latest writer (mode), and
 // a one-line preview of the JSON value. Authors are surfaced so a dev-mode
@@ -36,7 +36,7 @@ func (s *Supervisor) whiteboardBlock(sessionID string) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("## Shared whiteboard\n\n")
+	b.WriteString("## Inter-agent notes\n\n")
 	b.WriteString("Notes other modes have left on the shared whiteboard. Take them into account when planning:\n\n")
 	keys := make([]string, 0, len(entries))
 	for _, e := range entries {

@@ -1,0 +1,91 @@
+#!/usr/bin/env -S uta mission run
+// release-v1.steer -- verified release workflow in steer v1.
+//
+// Combines workdir-confined context loading, bounded institutional memory
+// recall, par-for fan-out, k-of-n named-lens verification, a bound gate
+// choice, and conditional branching.
+//
+//   uta mission check examples/release-v1.steer
+//   uta mission run examples/release-v1.steer
+//   uta hitl approve <session> --option ship
+//   uta mission run examples/release-v1.steer --resume-session <session>
+
+type Finding {
+  title: Text
+  detail: Text
+  blocking: Bool
+}
+
+agent fn scan(lens: Text) -> [Finding]
+  worker any(claude, gemini)
+  costs <= 40k tokens
+  prompt """
+  Inspect the repository through the ${lens} lens using the project overview:
+
+  ${brief}
+
+  Report concrete release findings only.
+  """
+
+agent fn refute(lens: Text, findings: Text) -> Text
+  worker any(claude, gemini)
+  costs <= 30k tokens
+  prompt """
+  [${lens} lens] Try hard to refute these candidate release findings:
+
+  ${findings}
+  """
+
+agent fn synthesize_plan(findings: [Finding@{Security, Repro}], history: Text) -> Text
+  worker any(claude, gemini)
+  costs <= 30k tokens
+  prompt """
+  Prepare a concise release readiness plan from verified findings and
+  recent institutional memory.
+
+  Verified findings:
+  ${findings}
+
+  Prior release memory:
+  ${history}
+  """
+
+agent fn publish_notes(plan: Text) -> Text
+  worker any(claude, gemini)
+  costs <= 20k tokens
+  prompt """
+  Draft concise release notes ready to ship from this plan:
+
+  ${plan}
+  """
+
+agent fn hold_checklist(plan: Text) -> Text
+  worker any(claude, gemini)
+  costs <= 20k tokens
+  prompt """
+  List the blocking remediation items to resolve before retrying the release:
+
+  ${plan}
+  """
+
+mission release_v1 {
+  budget 300k tokens, $2, 15min
+
+  context brief = load("README.md")
+  let history = recall "release verification" top 3 max_age 30d
+  let raw = par for lens in ["security", "correctness"] {
+    scan(lens)
+  }
+  let verified = judge raw
+    by refute("Security"), refute("Repro")
+    require 2 of 2
+  let plan = synthesize_plan(verified, history)
+  let decision = gate choose "Ship release or hold for remediation?" of ["ship", "hold"] within 24h
+  if decision == "ship" {
+    let notes = publish_notes(plan)
+    emit notes
+  } else {
+    let checklist = hold_checklist(plan)
+    emit checklist
+  }
+}

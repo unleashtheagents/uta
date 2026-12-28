@@ -43,6 +43,12 @@ func ApplyProfile(req *LoopRequest, p *profile.MissionProfile) {
 	req.MaxHandoffDepth = p.MaxHandoffDepth
 }
 
+// ApplyProfileToLoop is a named alias for ApplyProfile matching the
+// engine.ApplyProfileToResume / ApplyProfileToReflector naming convention.
+func ApplyProfileToLoop(req *LoopRequest, p *profile.MissionProfile) {
+	ApplyProfile(req, p)
+}
+
 // LoopRequest configures a self-improvement loop. Designed to be
 // language-agnostic: the verify command, worker, and timeouts are operator-
 // supplied. Common verify commands for different ecosystems:
@@ -80,6 +86,20 @@ type LoopRequest struct {
 	// HITL is the human-in-the-loop approver for tool-call gating during
 	// each iteration.
 	HITL hitl.Approver
+
+	// ToolGate mirrors engine.RunRequest.ToolGate for native-tool
+	// providers executing improvement iterations.
+	ToolGate provider.ToolGate
+
+	// Vibe carries optional per-mode steering text loaded from
+	// <project>/.uta/profiles/<mode>.vibe.md. Injected into each
+	// iteration's implementer prompt and into gather prompts when
+	// GatherWhenEmpty is active.
+	Vibe string
+
+	// Surface identifies the entry surface (cli, shell, mcp, acp, web)
+	// forwarded onto each iteration's inner RunRequest.
+	Surface string
 
 	// Profile-derived policy fields. Each iteration's inner RunRequest is
 	// constructed with these so capability gates, HITL triggers, and
@@ -258,13 +278,21 @@ func runGatherStep(ctx context.Context, g *Gatherer, board *Board, reg *provider
 		}
 
 		existing, _ := board.List(ListOptions{Limit: 200, Newest: true})
+		gatherGoal := req.GatherGoal
+		if section := profile.VibePromptSection(req.Vibe); section != "" && !strings.Contains(gatherGoal, "## Current vibe") {
+			if strings.TrimSpace(gatherGoal) == "" {
+				gatherGoal = section
+			} else {
+				gatherGoal = strings.TrimRight(gatherGoal, "\n") + "\n\n" + section
+			}
+		}
 		gres, err := g.Run(ctx, GatherRequest{
 			WorkerName: req.GatherWorker,
 			Workdir:    req.Workdir,
 			Env:        req.Env,
 			Timeout:    req.GatherTimeout,
 			MaxIdeas:   req.GatherMaxIdeas,
-			Goal:       req.GatherGoal,
+			Goal:       gatherGoal,
 			Existing:   existing,
 		})
 
@@ -312,6 +340,9 @@ func executeIdea(ctx context.Context, sup *engine.Supervisor, board *Board, req 
 
 	// Build the one-shot DAG.
 	prompt := renderImplementPrompt(idea, req.Workdir, req.VerifyCommand)
+	if section := profile.VibePromptSection(req.Vibe); section != "" && !strings.Contains(prompt, "## Current vibe") {
+		prompt = strings.TrimRight(prompt, "\n") + "\n\n" + section
+	}
 	var gate *engine.Gate
 	if !req.DryRun {
 		gate = &engine.Gate{
@@ -346,9 +377,12 @@ func executeIdea(ctx context.Context, sup *engine.Supervisor, board *Board, req 
 		SkipSynthesis:   true,
 		Strategy:        "dag",
 		GateGuard:       req.GateGuard,
+		ToolGate:        req.ToolGate,
+		Vibe:            req.Vibe,
+		Surface:         req.Surface,
 		// Profile-derived policy: forward unchanged to the inner Run so
 		// capability gates, HITL triggers, and budget caps fire on each
-		// iteration. Set by engine.ApplyProfileToLoop from the active
+		// iteration. Set by improve.ApplyProfile from the active
 		// MissionProfile when --mode is in play.
 		ModeName:           req.ModeName,
 		AllowedTools:       req.AllowedTools,

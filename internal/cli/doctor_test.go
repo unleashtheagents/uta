@@ -65,9 +65,48 @@ func TestDoctor_JSONShape(t *testing.T) {
 			t.Errorf("unexpected status %q on check %q", c.Status, c.Name)
 		}
 	}
-	for _, want := range []string{"UTA_HOME", "sqlite", "db integrity", "blobs", "providers dir", "personas dir"} {
+	for _, want := range []string{"UTA_HOME", "sqlite", "db integrity", "blobs", "providers dir", "personas dir", "provider: codex"} {
 		if !names[want] {
 			t.Errorf("missing check %q in report; got %v", want, names)
+		}
+	}
+}
+
+// TestDoctor_PreservesAutoEnvProviders verifies zero-config cloud/local
+// providers (openai, anthropic, openrouter, groq, ollama, lmstudio) appear
+// cleanly in doctor output when configured via environment variables.
+func TestDoctor_PreservesAutoEnvProviders(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
+	t.Setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+	t.Setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+	t.Setenv("GROQ_API_KEY", "test-groq-key")
+	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+	t.Setenv("LMSTUDIO_HOST", "http://127.0.0.1:1234")
+
+	out, err := runDoctorCmd(t, "--json")
+	var ee *exitError
+	if err != nil && !errors.As(err, &ee) {
+		t.Fatalf("doctor --json: %v", err)
+	}
+	var report doctorReport
+	if derr := json.Unmarshal([]byte(out), &report); derr != nil {
+		t.Fatalf("decode doctor --json: %v\nraw: %s", derr, out)
+	}
+	names := map[string]bool{}
+	for _, c := range report.Checks {
+		names[c.Name] = true
+	}
+	for _, want := range []string{
+		"provider: codex",
+		"provider: openai",
+		"provider: anthropic",
+		"provider: openrouter",
+		"provider: groq",
+		"provider: ollama",
+		"provider: lmstudio",
+	} {
+		if !names[want] {
+			t.Errorf("missing auto-env/builtin provider check %q; got %v", want, names)
 		}
 	}
 }
@@ -266,5 +305,111 @@ func TestPathShadowCheck_NoUtaOnPath(t *testing.T) {
 	_, resolved, shadowed := pathShadowCheck()
 	if shadowed || resolved != "" {
 		t.Errorf("no uta on PATH must not shadow (resolved=%q shadowed=%v)", resolved, shadowed)
+	}
+}
+
+func TestDoctor_HidesSolidityToolsByDefaultAndShowsWithAll(t *testing.T) {
+	out, err := runDoctorCmd(t, "--json")
+	var ee *exitError
+	if err != nil && !errors.As(err, &ee) {
+		t.Fatalf("doctor --json: %v", err)
+	}
+	var report doctorReport
+	if derr := json.Unmarshal([]byte(out), &report); derr != nil {
+		t.Fatalf("decode doctor --json: %v", derr)
+	}
+	names := map[string]bool{}
+	for _, c := range report.Checks {
+		names[c.Name] = true
+		for _, line := range c.Extra {
+			if strings.Contains(line, `exec: "`) || strings.Contains(line, "executable file not found") {
+				t.Errorf("check %q leaked raw exec error: %q", c.Name, line)
+			}
+		}
+	}
+	if !names["audit tools"] {
+		t.Errorf("expected summary 'audit tools' check when Solidity files absent")
+	}
+	for _, tool := range []string{"tool: slither", "tool: mythril", "tool: forge-test", "tool: aderyn"} {
+		if names[tool] {
+			t.Errorf("unexpected %q on non-Solidity dir without --all", tool)
+		}
+	}
+
+	outAll, errAll := runDoctorCmd(t, "--json", "--all")
+	if errAll != nil && !errors.As(errAll, &ee) {
+		t.Fatalf("doctor --json --all: %v", errAll)
+	}
+	var reportAll doctorReport
+	if derr := json.Unmarshal([]byte(outAll), &reportAll); derr != nil {
+		t.Fatalf("decode doctor --json --all: %v", derr)
+	}
+	allNames := map[string]bool{}
+	for _, c := range reportAll.Checks {
+		allNames[c.Name] = true
+	}
+	for _, tool := range []string{"tool: slither", "tool: mythril", "tool: forge-test", "tool: aderyn"} {
+		if !allNames[tool] {
+			t.Errorf("expected %q when --all is passed", tool)
+		}
+	}
+}
+
+func TestDoctor_ShowsSolidityToolsInSolidityRepo(t *testing.T) {
+	setupSessionsHome(t)
+	if err := os.WriteFile("foundry.toml", []byte("[profile.default]\n"), 0o644); err != nil {
+		t.Fatalf("write foundry.toml: %v", err)
+	}
+	cmd := newDoctorCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--json"})
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	err := cmd.ExecuteContext(context.Background())
+	var ee *exitError
+	if err != nil && !errors.As(err, &ee) {
+		t.Fatalf("doctor --json: %v", err)
+	}
+	var report doctorReport
+	if derr := json.Unmarshal(out.Bytes(), &report); derr != nil {
+		t.Fatalf("decode doctor --json: %v", derr)
+	}
+	names := map[string]bool{}
+	for _, c := range report.Checks {
+		names[c.Name] = true
+	}
+	if !names["tool: slither"] || !names["tool: forge-test"] {
+		t.Errorf("expected Solidity tools to be probed when foundry.toml exists, got %v", names)
+	}
+}
+
+func TestNoProviderCopy_IsProviderNeutralAndActionable(t *testing.T) {
+	msg := errNoProviders.Error()
+	for _, want := range []string{
+		"uta demo",
+		"uta serve --web --demo --open",
+		"claude",
+		"gemini",
+		"codex",
+		"agy",
+		"ollama",
+		"OPENAI_API_KEY",
+		"uta setup",
+		"uta doctor",
+		"uta hello",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("errNoProviders missing %q:\n%s", want, msg)
+		}
+	}
+	if !isNotFoundErr(exec.ErrNotFound) {
+		t.Errorf("isNotFoundErr(exec.ErrNotFound) = false; want true")
+	}
+	for _, prov := range []string{"agy", "claude", "codex", "gemini", "nebius", "openai", "anthropic", "openrouter", "groq", "ollama", "lmstudio"} {
+		if providerInstallHint(prov) == "" {
+			t.Errorf("expected non-empty install hint for provider %q", prov)
+		}
 	}
 }

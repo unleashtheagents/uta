@@ -15,10 +15,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
-	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/profile"
-	"github.com/unleashtheagents/uta/internal/sentinel"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
@@ -148,8 +147,8 @@ your own workflow YAML and using 'uta run -f' instead.`,
 			if toolsOnly {
 				selected = nil
 			}
-			if mode != nil && app.InProject() {
-				selected, err = applyVibeToCritics(app.ProjectRoot, mode.Name, selected)
+			if app.InProject() {
+				selected, err = applyVibeToCritics(app.ProjectRoot, effectiveModeName(mode), selected)
 				if err != nil {
 					return err
 				}
@@ -209,13 +208,7 @@ of edits, prefer to keep the codebase compiling and passing existing tests.`,
 			if isFileTarget {
 				env = append(env, "UTA_AUDIT_FILE="+absPath)
 			}
-			if app.InProject() {
-				env = append(env,
-					"UTA_PROJECT_ROOT="+app.ProjectRoot,
-					"UTA_CONTEXT_DIR="+app.ContextDir,
-					"UTA_PROJECT_NAME="+app.ProjectName,
-				)
-			}
+			env = append(env, app.ProjectSubtaskEnv()...)
 
 			inputSummary := "the codebase rooted at " + absPath
 			if isFileTarget {
@@ -239,38 +232,10 @@ of edits, prefer to keep the codebase compiling and passing existing tests.`,
 				Env:             env,
 				WorkflowPath:    fileFlag,
 				ContextDir:      app.ContextDir,
-				HITL: &hitl.Gate{
-					StateDir: app.StateDir,
-					Stdin:    cmd.InOrStdin(),
-					Stderr:   cmd.ErrOrStderr(),
-				},
 			}
-			// Apply the active MissionProfile's policies: env merge,
-			// capability gates, HITL triggers, budget caps, memory
-			// consolidation, mode name. Identical preamble shape to
-			// `uta run --mode` and `uta resume --mode`. Replaces the
-			// previous ad-hoc env-merge + intersection that only
-			// covered two of the policy axes.
-			engine.ApplyProfileToReflector(&req, mode)
 
 			ctx, cancel := signalContext(cmd.Context())
 			defer cancel()
-
-			// MCP bridge: probe each MCP server declared on the active
-			// mode and write a synthesized config the provider can
-			// consume via --mcp-config. Mirrors `uta run` so critics see
-			// the same toolset the mode profile advertises.
-			if mode != nil && len(mode.MCPServers) > 0 {
-				probes := engine.ApplyMCPBridgeToReflector(ctx, &req, mode)
-				for _, p := range probes {
-					if diag := engine.FormatMCPProbeError(p); diag != "" {
-						fmt.Fprintln(cmd.ErrOrStderr(), "warn:", diag)
-					}
-				}
-				if req.MCPConfigPath != "" {
-					defer os.Remove(req.MCPConfigPath)
-				}
-			}
 
 			bus := trajectory.NewBus()
 			defer bus.Shutdown()
@@ -299,26 +264,37 @@ of edits, prefer to keep the codebase compiling and passing existing tests.`,
 				Whiteboard: whiteboard.New(app.Store.DB),
 			})
 
-			// Sentinel: watcher subscribes to the trajectory bus, can cancel
-			// the run via the context if a critical alert fires. Persists its
-			// alerts via the same recorder the supervisor uses.
-			sent := sentinel.NewSentinel(sentinel.Config{
-				BudgetWallClock: budgetTime,
-				PublishOnBus:    bus,
+			preamble, err := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+				Cmd:             cmd,
+				App:             app,
+				Bus:             bus,
 				Recorder:        recorder,
 				Cancel:          cancel,
-			})
-			go sent.Watch(ctx, bus)
+				Workdir:         workdir,
+				BudgetWallClock: budgetTime,
+				Mode:            mode,
+				ModePreloaded:   true,
+				Surface:         principal.SurfaceCLI,
+			}, forAuditRequest(&req))
+			if err != nil {
+				return err
+			}
+			defer preamble.Close()
 
 			result, runErr := sup.RunReflector(ctx, req)
 
-			if mode != nil && mode.RetrospectiveEvery > 0 && app.InProject() {
-				maybeWriteRetrospective(ctx, cmd, app, recorder, bus, mode, engine.RunRequest{
-					Goal: req.Goal, ModeName: mode.Name, WorkerName: worker,
-				}, engine.RunResult{
-					SessionID: result.SessionID, Status: result.Status,
-				})
-			}
+			runRetrospectiveCheck(ctx, retrospectiveConfig{
+				App:            app,
+				Recorder:       recorder,
+				Bus:            bus,
+				Mode:           preamble.Mode,
+				WorkerName:     worker,
+				Workdir:        workdir,
+				Env:            req.Env,
+				Timeout:        criticTimeout,
+				PriorSessionID: result.SessionID,
+				ErrOut:         cmd.ErrOrStderr(),
+			})
 
 			bus.Shutdown()
 			if jsonlDone != nil {
@@ -531,8 +507,10 @@ func applyVibeToCritics(projectRoot, modeName string, in []engine.CriticSpec) ([
 	}
 	out := make([]engine.CriticSpec, len(in))
 	for i, c := range in {
-		prompt := strings.TrimRight(c.Prompt, "\n")
-		c.Prompt = prompt + "\n\n" + section
+		if !strings.Contains(c.Prompt, "## Current vibe") {
+			prompt := strings.TrimRight(c.Prompt, "\n")
+			c.Prompt = prompt + "\n\n" + section
+		}
 		out[i] = c
 	}
 	return out, nil

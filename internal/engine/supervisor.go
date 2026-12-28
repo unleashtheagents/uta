@@ -192,6 +192,17 @@ type RunRequest struct {
 	// engine.ApplyProfile from the profile's Name field.
 	ModeName string
 
+	// Surface identifies the entry surface (cli, shell, mcp, acp, web)
+	// sealed into the session's genesis ledger entry. Empty inherits the
+	// store's default surface.
+	Surface string
+
+	// Vibe carries optional per-mode steering text loaded from
+	// <project>/.uta/profiles/<mode>.vibe.md. When non-empty, the
+	// supervisor injects a "## Current vibe" section into planner and
+	// worker subtask prompts.
+	Vibe string
+
 	// MemoryConsolidate, when true, causes the supervisor to write a
 	// session_outcome fact to the institutional-memory store after the
 	// run completes. The opt-in is sourced from the active profile's
@@ -292,6 +303,13 @@ type RunRequest struct {
 	// isolated marks a copy of the request whose Workdir is a subtask's
 	// private workspace. Set by runInWorkspace, read by callProvider.
 	isolated bool
+
+	// resumeProviderSessionID, when non-empty, routes callProvider through
+	// provider.Resumable.ResumeHeadless instead of RunHeadless so
+	// Supervisor.Resume shares identical budget, usage, capability-gate,
+	// HITL, DeniedTools, workdir-checkpoint, and transport-retry enforcement
+	// with Supervisor.Run.
+	resumeProviderSessionID string
 }
 
 // RunResult is what the supervisor returns once a run is done (success or not).
@@ -565,6 +583,7 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		WorkflowPath: req.WorkflowPath,
 		MetaJSON:     metaJSON,
 		ModeName:     req.ModeName,
+		Surface:      req.Surface,
 	}); err != nil {
 		return RunResult{}, fmt.Errorf("create session: %w", err)
 	}
@@ -779,6 +798,12 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 			s.emit(sessionID, "", trajectory.SynthesisCompleted, map[string]any{"chars": len(finalText)})
 		} else if errors.Is(synthErr, budget.ErrBudgetExceeded) {
 			return s.terminateBudgetExhausted(sessionID, synthErr)
+		} else if errors.Is(synthErr, ErrHITLDenied) || errors.Is(context.Cause(ctx), ErrHITLDenied) {
+			cause := synthErr
+			if c := context.Cause(ctx); c != nil && errors.Is(c, ErrHITLDenied) {
+				cause = c
+			}
+			return s.terminateHITLDenied(sessionID, cause)
 		} else {
 			finalText = joinOutcomes(outcomes)
 			ref, _ := s.deps.Blobs.Put([]byte(finalText), "txt")
@@ -807,6 +832,7 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 func (s *Supervisor) runPlanner(ctx context.Context, sessionID string, planner provider.AgentProvider, req RunRequest) (Plan, error) {
 	repoMap := BuildRepoMap(req.Workdir, 100)
 	prompt := RenderDirectorPlannerPrompt(req.Goal, req.MaxSubtasks, req.Strategy, repoMap, req.AvailableSpecialists)
+	prompt = prependPlannerVibeBlock(prompt, req.Vibe)
 	if mem := s.relevantMemoryBlock(sessionID, req.Goal, req.MemoryTopK); mem != "" {
 		prompt = mem + prompt
 	}
@@ -892,7 +918,7 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 	result, err := s.runInWorkspace(ctx, sessionID, subtaskID, spec, req, func(wreq RunRequest, note string) (provider.RunResult, error) {
 		subCtx, cancel := context.WithTimeout(ctx, subtaskTimeout(spec, wreq))
 		defer cancel()
-		return s.callProvider(subCtx, sessionID, subtaskID, prov, spec.Prompt+note, wreq)
+		return s.callProvider(subCtx, sessionID, subtaskID, prov, appendVibePrompt(spec.Prompt, wreq.Vibe)+note, wreq)
 	})
 	completedAt := time.Now()
 
@@ -1105,7 +1131,21 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 			beforeSnap = captureWorkdirSnapshot(req.Workdir)
 		}
 
-		result, err := prov.RunHeadless(ctx, prompt, opts, events)
+		var (
+			result provider.RunResult
+			err    error
+		)
+		if req.resumeProviderSessionID != "" {
+			resumable, ok := prov.(provider.Resumable)
+			if !ok {
+				close(events)
+				<-drainDone
+				return provider.RunResult{}, fmt.Errorf("provider %q does not support resume", prov.Name())
+			}
+			result, err = resumable.ResumeHeadless(ctx, req.resumeProviderSessionID, prompt, opts, events)
+		} else {
+			result, err = prov.RunHeadless(ctx, prompt, opts, events)
+		}
 		close(events)
 		<-drainDone
 		if beforeSnap != nil {
@@ -1168,6 +1208,9 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 		}
 
 		if err == nil {
+			if cause := context.Cause(ctx); cause != nil && errors.Is(cause, ErrHITLDenied) {
+				return result, cause
+			}
 			return result, nil
 		}
 		if errors.Is(err, provider.ErrTransport) && attempt < maxRetries {

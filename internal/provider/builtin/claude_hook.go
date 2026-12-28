@@ -336,6 +336,11 @@ func renderClaudePreToolScript(rulesPath, defaultWorkdir string) string {
 RULES_FILE=%s
 DEFAULT_WORKDIR=%s
 
+if [ -n "$RULES_FILE" ] && [ ! -r "$RULES_FILE" ]; then
+  printf 'blocked by uta PreToolUse policy: unreadable rules file %%s\n' "$RULES_FILE" >&2
+  exit 2
+fi
+
 out="$(awk -v RULES_FILE="$RULES_FILE" -v DEFAULT_WORKDIR="$DEFAULT_WORKDIR" '
 function unescape_tsv(s,    out, i, n, ch, nx) {
   out = ""
@@ -356,6 +361,11 @@ function unescape_tsv(s,    out, i, n, ch, nx) {
     }
   }
   return out
+}
+
+function hex_digit(c,    idx) {
+  idx = index("0123456789abcdef", tolower(c))
+  return (idx > 0) ? (idx - 1) : -1
 }
 
 function canon_tool(t) {
@@ -431,9 +441,11 @@ function matches_arg(pat, v, is_path, wdir,    has_slash, clean, rel, base) {
 }
 
 BEGIN {
+  begin_err = 0
   n_rules = 0
   if (RULES_FILE != "") {
-    while ((getline line < RULES_FILE) > 0) {
+    rstat = 0
+    while ((rstat = (getline line < RULES_FILE)) > 0) {
       if (line == "") continue
       nf = split(line, parts, "\t")
       if (nf >= 4) {
@@ -445,6 +457,11 @@ BEGIN {
       }
     }
     close(RULES_FILE)
+    if (rstat < 0) {
+      printf("cannot read rules file: %%s", RULES_FILE)
+      begin_err = 3
+      exit 3
+    }
   }
   buf = ""
 }
@@ -454,11 +471,18 @@ BEGIN {
 }
 
 END {
-  if (n_rules == 0 || buf == "") exit 0
+  if (begin_err != 0) exit begin_err
+  if (buf == "") {
+    if (n_rules == 0) exit 0
+    printf("empty PreToolUse JSON payload")
+    exit 3
+  }
 
   n = length(buf)
   pos = 1
   depth = 0
+  saw_root_obj = 0
+  closed_root = 0
   in_tool_input = 0
   tool_name = ""
   payload_cwd = ""
@@ -472,6 +496,13 @@ END {
       continue
     }
     if (ch == "{") {
+      if (depth == 0) {
+        if (closed_root) {
+          printf("unexpected trailing JSON object at offset %%d", pos)
+          exit 3
+        }
+        saw_root_obj = 1
+      }
       depth++
       is_obj[depth] = 1
       cur_key[depth] = ""
@@ -479,55 +510,109 @@ END {
       continue
     }
     if (ch == "}") {
+      if (depth <= 0 || !is_obj[depth]) {
+        printf("unexpected } in JSON payload at offset %%d", pos)
+        exit 3
+      }
       is_obj[depth] = 0
       cur_key[depth] = ""
       depth--
+      if (depth == 0) closed_root = 1
       if (depth < 2) in_tool_input = 0
       pos++
       continue
     }
     if (ch == "[") {
+      if (depth == 0) {
+        printf("expected top-level JSON object at offset %%d", pos)
+        exit 3
+      }
       depth++
       is_obj[depth] = 0
       pos++
       continue
     }
     if (ch == "]") {
+      if (depth <= 0 || is_obj[depth]) {
+        printf("unexpected ] in JSON payload at offset %%d", pos)
+        exit 3
+      }
       depth--
       if (depth < 2) in_tool_input = 0
       pos++
       continue
     }
     if (ch == ",") {
+      if (depth <= 0) {
+        printf("unexpected , outside JSON container at offset %%d", pos)
+        exit 3
+      }
       if (is_obj[depth]) cur_key[depth] = ""
       if (depth == 1) in_tool_input = 0
       pos++
       continue
     }
     if (ch == "\"") {
+      if (depth <= 0) {
+        printf("expected top-level JSON object at offset %%d", pos)
+        exit 3
+      }
       val = ""
+      closed = 0
       pos++
       while (pos <= n) {
         c2 = substr(buf, pos, 1)
         if (c2 == "\"") {
+          closed = 1
           pos++
           break
         }
         if (c2 == "\\") {
           pos++
-          if (pos > n) break
+          if (pos > n) {
+            printf("dangling backslash in JSON string")
+            exit 3
+          }
           esc = substr(buf, pos, 1)
           if (esc == "n") val = val "\n"
           else if (esc == "r") val = val "\r"
           else if (esc == "t") val = val "\t"
           else if (esc == "b") val = val "\b"
           else if (esc == "f") val = val "\f"
-          else val = val esc
+          else if (esc == "\"" || esc == "\\" || esc == "/") val = val esc
+          else if (esc == "u") {
+            if (pos + 4 > n) {
+              printf("truncated JSON \\u escape")
+              exit 3
+            }
+            h1 = hex_digit(substr(buf, pos + 1, 1))
+            h2 = hex_digit(substr(buf, pos + 2, 1))
+            h3 = hex_digit(substr(buf, pos + 3, 1))
+            h4 = hex_digit(substr(buf, pos + 4, 1))
+            if (h1 < 0 || h2 < 0 || h3 < 0 || h4 < 0) {
+              printf("invalid JSON \\u hex escape")
+              exit 3
+            }
+            cp = h1 * 4096 + h2 * 256 + h3 * 16 + h4
+            if (cp >= 1 && cp <= 127) {
+              val = val sprintf("%%c", cp)
+            } else {
+              val = val "\\u" substr(buf, pos + 1, 4)
+            }
+            pos += 4
+          } else {
+            printf("invalid JSON escape \\%%s", esc)
+            exit 3
+          }
           pos++
         } else {
           val = val c2
           pos++
         }
+      }
+      if (!closed) {
+        printf("unterminated JSON string")
+        exit 3
       }
       while (pos <= n) {
         ws = substr(buf, pos, 1)
@@ -566,9 +651,40 @@ END {
       }
       continue
     }
-    pos++
+    if (depth <= 0) {
+      printf("invalid top-level JSON token at offset %%d", pos)
+      exit 3
+    }
+    if (substr(buf, pos, 4) == "true") {
+      pos += 4
+      continue
+    }
+    if (substr(buf, pos, 5) == "false") {
+      pos += 5
+      continue
+    }
+    if (substr(buf, pos, 4) == "null") {
+      pos += 4
+      continue
+    }
+    if (ch == "-" || (ch >= "0" && ch <= "9")) {
+      pos++
+      while (pos <= n) {
+        nc = substr(buf, pos, 1)
+        if ((nc >= "0" && nc <= "9") || nc == "." || nc == "e" || nc == "E" || nc == "+" || nc == "-") pos++
+        else break
+      }
+      continue
+    }
+    printf("unexpected JSON token at offset %%d", pos)
+    exit 3
   }
 
+  if (!saw_root_obj || depth != 0) {
+    printf("unbalanced JSON payload")
+    exit 3
+  }
+  if (n_rules == 0) exit 0
   if (tool_name == "") exit 0
   ctool = canon_tool(tool_name)
   wdir = (payload_cwd != "") ? payload_cwd : DEFAULT_WORKDIR
@@ -602,12 +718,18 @@ END {
   }
   exit 0
 }
-')"
+' 2>&1)"
 rc=$?
-if [ "$rc" -eq 2 ]; then
-  printf '%%s\n' "$out" >&2
-  exit 2
+if [ "$rc" -eq 0 ]; then
+  exit 0
 fi
-exit 0
+if [ "$rc" -eq 2 ] && [ -n "$out" ]; then
+  printf '%%s\n' "$out" >&2
+elif [ -n "$out" ]; then
+  printf 'blocked by uta PreToolUse policy (hook error rc=%%d): %%s\n' "$rc" "$out" >&2
+else
+  printf 'blocked by uta PreToolUse policy: hook failed closed (awk rc=%%d)\n' "$rc" >&2
+fi
+exit 2
 `, shellSingleQuote(rulesPath), shellSingleQuote(defaultWorkdir))
 }

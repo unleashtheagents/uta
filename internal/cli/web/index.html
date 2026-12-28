@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>uta · Agent Control Plane</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/mark.svg">
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/layout.css">
+  <link rel="stylesheet" href="/css/components.css">
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button type="button" class="icon-btn rail-toggle" id="rail-toggle" data-action="toggle-rail" aria-label="Toggle navigation sidebar" title="Toggle sidebar">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+            <rect x="2" y="3" width="12" height="1.5" rx="0.5" fill="currentColor"></rect>
+            <rect x="2" y="7.25" width="12" height="1.5" rx="0.5" fill="currentColor"></rect>
+            <rect x="2" y="11.5" width="12" height="1.5" rx="0.5" fill="currentColor"></rect>
+          </svg>
+        </button>
+        <a href="#/overview" class="brand" data-action="nav" data-route="overview">
+          <img src="/assets/mark.svg" alt="" width="24" height="24" class="brand-mark">
+          <span class="brand-word">uta</span>
+        </a>
+        <span class="topbar-sep" aria-hidden="true">/</span>
+        <span class="topbar-project" id="topbar-project" title="Active scope">control plane</span>
+        <span class="topbar-thread" id="topbar-thread" hidden></span>
+      </div>
+
+      <div class="topbar-right">
+        <a href="#/cost" class="status-chip chip-cost" id="topbar-cost" data-action="nav" data-route="cost" title="24h spend">
+          <span class="chip-label">24h</span>
+          <span class="mono" id="topbar-cost-val">—</span>
+        </a>
+        <a href="#/approvals" class="status-chip chip-hitl" id="topbar-hitl" data-action="nav" data-route="approvals" title="Pending human approvals">
+          <span class="chip-label">HITL</span>
+          <span class="mono" id="topbar-hitl-count">0</span>
+        </a>
+        <div class="status-chip chip-conn" id="conn-badge" title="Stream status">
+          <span class="conn-dot" id="conn-dot"></span>
+          <span class="mono" id="conn-label">CONNECTING</span>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm topbar-new-run" id="new-run-trigger" data-action="open-new-run" title="Launch new run or check .steer (N)">
+          <span>+ New Run</span>
+        </button>
+        <button type="button" class="kbd-trigger" id="palette-trigger" data-action="open-palette" title="Command palette (Cmd/Ctrl+K)">
+          <span>Jump…</span>
+          <kbd>⌘K</kbd>
+        </button>
+        <button type="button" class="icon-btn" id="shortcuts-trigger" data-action="open-shortcuts" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">
+          <span class="mono">?</span>
+        </button>
+        <button type="button" class="icon-btn" id="theme-toggle" data-action="toggle-theme" aria-label="Toggle color theme" title="Toggle dark/light theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+      </div>
+    </header>
+
+    <aside class="rail" id="rail" aria-label="Primary navigation">
+      <nav class="rail-nav" id="rail-nav">
+        <a href="#/overview" class="rail-item" data-route="overview" data-action="nav">
+          <span class="rail-idx mono">01</span>
+          <span class="rail-label">Overview</span>
+          <span class="rail-hint mono">GO</span>
+        </a>
+        <a href="#/sessions" class="rail-item" data-route="sessions" data-action="nav">
+          <span class="rail-idx mono">02</span>
+          <span class="rail-label">Sessions</span>
+          <span class="rail-badge mono" id="rail-sessions-badge" hidden>0</span>
+        </a>
+        <a href="#/approvals" class="rail-item" data-route="approvals" data-action="nav">
+          <span class="rail-idx mono">03</span>
+          <span class="rail-label">Approvals</span>
+          <span class="rail-badge badge-warn mono" id="rail-hitl-badge" hidden>0</span>
+        </a>
+        <a href="#/cost" class="rail-item" data-route="cost" data-action="nav">
+          <span class="rail-idx mono">04</span>
+          <span class="rail-label">Cost &amp; Budget</span>
+          <span class="rail-hint mono">GC</span>
+        </a>
+        <a href="#/memory" class="rail-item" data-route="memory" data-action="nav">
+          <span class="rail-idx mono">05</span>
+          <span class="rail-label">Memory</span>
+          <span class="rail-hint mono">GM</span>
+        </a>
+        <a href="#/ledger" class="rail-item" data-route="ledger" data-action="nav">
+          <span class="rail-idx mono">06</span>
+          <span class="rail-label">Ledger</span>
+          <span class="rail-badge badge-hot mono" id="rail-ledger-badge" hidden>0</span>
+        </a>
+        <a href="#/modes" class="rail-item" data-route="modes" data-action="nav">
+          <span class="rail-idx mono">07</span>
+          <span class="rail-label">Modes &amp; Ideas</span>
+          <span class="rail-hint mono">GD</span>
+        </a>
+        <a href="#/providers" class="rail-item" data-route="providers" data-action="nav">
+          <span class="rail-idx mono">08</span>
+          <span class="rail-label">Providers</span>
+          <span class="rail-hint mono">GP</span>
+        </a>
+        <a href="#/protocols" class="rail-item" data-route="protocols" data-action="nav">
+          <span class="rail-idx mono">09</span>
+          <span class="rail-label">Protocols</span>
+          <span class="rail-hint mono">GI</span>
+        </a>
+        <a href="#/worktrees" class="rail-item" data-route="worktrees" data-action="nav">
+          <span class="rail-idx mono">10</span>
+          <span class="rail-label">Worktrees &amp; PRs</span>
+          <span class="rail-hint mono">GW</span>
+        </a>
+      </nav>
+
+      <div class="rail-footer">
+        <div class="rail-meta">
+          <span class="rail-meta-dot" aria-hidden="true"></span>
+          <span class="mono" id="rail-scope-label">localhost</span>
+        </div>
+        <button type="button" class="rail-action" data-action="open-palette">
+          <span class="mono">⌘K</span>
+          <span class="rail-label">Command palette</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="rail-scrim" id="rail-scrim" data-action="close-rail" hidden></div>
+
+    <main class="workspace" id="workspace" role="main" tabindex="-1">
+      <div class="view-loading">
+        <span class="spinner" aria-hidden="true"></span>
+        <span class="mono">Initializing control plane…</span>
+      </div>
+    </main>
+  </div>
+
+  <div class="drawer-backdrop" id="drawer-backdrop" data-action="close-drawer" hidden></div>
+  <aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+    <div class="drawer-head">
+      <div>
+        <div class="eyebrow mono" id="drawer-eyebrow">INSPECTOR</div>
+        <h2 class="drawer-title" id="drawer-title">Details</h2>
+      </div>
+      <button type="button" class="icon-btn" data-action="close-drawer" aria-label="Close drawer">✕</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <div class="modal-backdrop" id="modal-backdrop" data-action="close-modal" hidden>
+    <div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" data-stop-prop="true">
+      <div class="modal-head">
+        <h2 class="modal-title" id="modal-title">Dialog</h2>
+        <button type="button" class="icon-btn" data-action="close-modal" aria-label="Close dialog">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-foot" id="modal-foot"></div>
+    </div>
+  </div>
+
+  <div class="palette-backdrop" id="palette-backdrop" data-action="close-palette" hidden>
+    <div class="palette" id="palette" role="dialog" aria-modal="true" aria-label="Command palette" data-stop-prop="true">
+      <div class="palette-input-wrap">
+        <span class="mono palette-prompt">›</span>
+        <input type="text" class="palette-input" id="palette-input" placeholder="Jump to view, session, mode, or action…" autocomplete="off" spellcheck="false">
+        <kbd class="mono">Esc</kbd>
+      </div>
+      <ul class="palette-list" id="palette-list" role="listbox"></ul>
+      <div class="palette-foot mono">
+        <span>↑↓ navigate</span>
+        <span>↵ open</span>
+        <span>Esc close</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

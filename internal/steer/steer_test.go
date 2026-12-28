@@ -106,13 +106,13 @@ func TestParse_PromptDedent(t *testing.T) {
 func TestParse_ReservedConstructsGetRoadmapError(t *testing.T) {
 	src := `mission m {
   budget 10k tokens
-  recall "past bugs"
+  var count = "one"
 }`
 	_, d := Parse("t.steer", src)
 	if d == nil {
-		t.Fatal("expected a diagnostic for 'recall'")
+		t.Fatal("expected a diagnostic for 'var'")
 	}
-	if !strings.Contains(d.Msg, "not implemented in the v0 interpreter") || !strings.Contains(d.Msg, "memory queries") {
+	if !strings.Contains(d.Msg, "not implemented in the v0 interpreter") || !strings.Contains(d.Msg, "mutable bindings") {
 		t.Errorf("diag = %q, want roadmap pointer", d.Msg)
 	}
 }

@@ -73,7 +73,7 @@ func TestSupervisor_Run_WhiteboardInjectsCrossModeNote(t *testing.T) {
 		t.Fatal("planner was not called")
 	}
 	got := capturedPrompts[0]
-	if !strings.Contains(got, "## Shared whiteboard") {
+	if !strings.Contains(got, "## Inter-agent notes") {
 		t.Fatalf("planner prompt missing whiteboard block:\n%s", got)
 	}
 	if !strings.Contains(got, "blocker:auth-rewrite") {
@@ -122,7 +122,7 @@ func TestSupervisor_Run_WhiteboardBlock_EmptyWhenNoEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if strings.Contains(capturedPrompt, "## Shared whiteboard") {
+	if strings.Contains(capturedPrompt, "## Inter-agent notes") {
 		t.Fatalf("did not expect whiteboard block when board is empty:\n%s", capturedPrompt)
 	}
 }

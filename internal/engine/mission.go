@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -97,6 +98,10 @@ type MissionRequest struct {
 	// active MCP server bridges into every `agent fn` call in the mission.
 	ToolGate      provider.ToolGate
 	MCPConfigPath string
+
+	// Surface stamps the invocation surface (cli, shell, mcp, web, acp) on the
+	// created session so audit trails preserve where the mission originated.
+	Surface string
 }
 
 // ErrSchemaMismatch marks an agent response that failed its declared
@@ -182,8 +187,11 @@ func (s *Supervisor) RunMission(ctx context.Context, req MissionRequest) (RunRes
 	ctx = withBudget(ctx, runBudget)
 
 	// Load the prior journal for --resume-session: completed subtasks keyed
-	// by spec id, matched at call time by prompt content.
+	// by spec id, matched at call time by prompt content, plus journaled
+	// context loads and memory recalls from the trajectory.
 	journal := map[string]store.Subtask{}
+	ctxJournal := map[string]journaledContext{}
+	recallJournal := map[string]journaledRecall{}
 	if req.ResumeSessionID != "" {
 		prior, err := s.deps.Store.SubtaskListBySession(req.ResumeSessionID, 0, 0)
 		if err != nil {
@@ -192,6 +200,22 @@ func (s *Supervisor) RunMission(ctx context.Context, req MissionRequest) (RunRes
 		for _, st := range prior {
 			if st.Status == "completed" {
 				journal[st.SpecID] = st
+			}
+		}
+		if events, eerr := s.deps.Store.ListEvents(req.ResumeSessionID, 0, 0); eerr == nil {
+			for _, ev := range events {
+				switch trajectory.Kind(ev.Kind) {
+				case trajectory.ContextLoaded:
+					var jc journaledContext
+					if json.Unmarshal(ev.Payload, &jc) == nil && jc.SpecID != "" {
+						ctxJournal[jc.SpecID] = jc
+					}
+				case trajectory.MemoryRecalled:
+					var jr journaledRecall
+					if json.Unmarshal(ev.Payload, &jr) == nil && jr.SpecID != "" {
+						recallJournal[jr.SpecID] = jr
+					}
+				}
 			}
 		}
 	}
@@ -213,6 +237,7 @@ func (s *Supervisor) RunMission(ctx context.Context, req MissionRequest) (RunRes
 		CreatedAt: time.Now(),
 		MetaJSON:  string(meta),
 		ModeName:  req.ModeName,
+		Surface:   req.Surface,
 	}); err != nil {
 		return RunResult{}, fmt.Errorf("create session: %w", err)
 	}
@@ -244,16 +269,18 @@ func (s *Supervisor) RunMission(ctx context.Context, req MissionRequest) (RunRes
 		maxPar = 4
 	}
 	w := &missionWalk{
-		sup:        s,
-		req:        req,
-		sessionID:  sessionID,
-		bindings:   map[string]string{},
-		refinement: map[string]int{},
-		journal:    journal,
-		ord:        new(int64),
-		recovered:  new(int64),
-		sem:        make(chan struct{}, maxPar),
-		unhealthy:  &sync.Map{},
+		sup:           s,
+		req:           req,
+		sessionID:     sessionID,
+		bindings:      map[string]string{},
+		refinement:    map[string]int{},
+		journal:       journal,
+		ctxJournal:    ctxJournal,
+		recallJournal: recallJournal,
+		ord:           new(int64),
+		recovered:     new(int64),
+		sem:           make(chan struct{}, maxPar),
+		unhealthy:     &sync.Map{},
 	}
 
 	if req.Isolation.Enabled() {
@@ -430,8 +457,11 @@ type missionWalk struct {
 	// (until rounds, on-handlers); par and judge branches never bind lets.
 	refinement map[string]int
 	// journal holds the prior run's completed subtasks (by spec id) when
-	// resuming.
-	journal map[string]store.Subtask
+	// resuming; ctxJournal and recallJournal hold prior context_loaded and
+	// memory_recalled trajectory entries keyed by structural spec id.
+	journal       map[string]store.Subtask
+	ctxJournal    map[string]journaledContext
+	recallJournal map[string]journaledRecall
 
 	// prefix is the structural path for spec ids: "" at the top level
 	// ("c1-greet"), "p1.b2." inside branch 2 of the first par
@@ -462,6 +492,8 @@ type missionWalk struct {
 	gateSeq     int // gate sequence within this scope
 	untilSeq    int // until sequence within this scope
 	retrySeq    int // retry sequence within this scope
+	contextSeq  int // context load sequence within this scope
+	recallSeq   int // memory recall sequence within this scope
 
 	// roundVals, when non-nil, collects the value of every let and emit
 	// this walk executes — execUntil reads it to measure a round's yield.
@@ -519,6 +551,8 @@ func (w *missionWalk) inherit(child *missionWalk) *missionWalk {
 	child.wsEnv = w.wsEnv
 	child.note = w.note
 	child.wsMerged = w.wsMerged
+	child.ctxJournal = w.ctxJournal
+	child.recallJournal = w.recallJournal
 	return child
 }
 
@@ -539,6 +573,13 @@ func (w *missionWalk) execStmts(ctx context.Context, stmts []steer.Stmt, finalAn
 					w.refinement[stmt.Name] = k
 				}
 				w.noteRoundVal(val)
+			}
+		case *steer.ContextStmt:
+			var val string
+			val, err = w.evalContext(ctx, stmt)
+			if err == nil {
+				w.bindings[stmt.Name] = val
+				delete(w.refinement, stmt.Name)
 			}
 		case *steer.EmitStmt:
 			var val string
@@ -748,6 +789,8 @@ func (w *missionWalk) eval(ctx context.Context, e steer.Expr) (string, error) {
 		return w.evalJudge(ctx, x)
 	case *steer.RetryExpr:
 		return w.evalRetry(ctx, x)
+	case *steer.RecallExpr:
+		return w.evalRecall(ctx, x)
 	default:
 		return "", fmt.Errorf("unsupported expression at line %d", e.(interface{ exprPos() steer.Pos }).exprPos().Line)
 	}
@@ -763,7 +806,14 @@ func (w *missionWalk) evalCall(ctx context.Context, call *steer.CallExpr) (strin
 		return "", fmt.Errorf("unknown function %q (checker should have caught this)", call.Name)
 	}
 
-	args := make(map[string]string, len(fn.Params))
+	args := make(map[string]string, len(fn.Params)+len(fn.Prompt.Slots))
+	// Shared mission `context <name> = load(...)` bindings satisfy prompt
+	// slots directly unless shadowed by an explicit parameter of the same name.
+	for _, s := range fn.Prompt.Slots {
+		if v, ok := w.bindings[s.Name]; ok {
+			args[s.Name] = v
+		}
+	}
 	for i, p := range fn.Params {
 		v, err := w.eval(ctx, call.Args[i])
 		if err != nil {
@@ -954,6 +1004,7 @@ func (w *missionWalk) callOnce(ctx context.Context, fn *steer.AgentFn, call *ste
 			retryResult.TokensIn += result.TokensIn
 			retryResult.TokensOut += result.TokensOut
 			retryResult.ApproxUSDCents += result.ApproxUSDCents
+			retryResult.ExactUSD += result.ExactUSD
 			result = retryResult
 			if retryErr != nil {
 				callErr = retryErr
@@ -1018,6 +1069,9 @@ func (w *missionWalk) callOnce(ctx context.Context, fn *steer.AgentFn, call *ste
 		"tokens_in": result.TokensIn, "tokens_out": result.TokensOut,
 		"usd_cents": result.ApproxUSDCents, "result_ref": resultRef,
 	}
+	if result.ExactUSD > 0 {
+		meta["exact_usd"] = result.ExactUSD
+	}
 	if w.wsDir != "" {
 		// What this call did to files is in a workspace, not in the tree,
 		// until the workspace is merged; see mayRecover.
@@ -1030,10 +1084,14 @@ func (w *missionWalk) callOnce(ctx context.Context, fn *steer.AgentFn, call *ste
 		ResultText: Truncate(result.FinalText, missionResultDisplayLimit), RawOutputRef: rawRef,
 		MetaJSON: string(callMeta),
 	}))
-	w.sup.emit(w.sessionID, subtaskID, trajectory.SubtaskCompleted, map[string]any{
+	completedPayload := map[string]any{
 		"spec_id": specID, "tokens_in": result.TokensIn, "tokens_out": result.TokensOut,
 		"usd_cents": result.ApproxUSDCents,
-	})
+	}
+	if result.ExactUSD > 0 {
+		completedPayload["exact_usd"] = result.ExactUSD
+	}
+	w.sup.emit(w.sessionID, subtaskID, trajectory.SubtaskCompleted, completedPayload)
 	return finalText, nil
 }
 
@@ -1560,6 +1618,16 @@ func (w *missionWalk) journalHasPrefix(prefix string) bool {
 			return true
 		}
 	}
+	for spec := range w.ctxJournal {
+		if strings.HasPrefix(spec, prefix) {
+			return true
+		}
+	}
+	for spec := range w.recallJournal {
+		if strings.HasPrefix(spec, prefix) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -1889,7 +1957,7 @@ func (w *missionWalk) recoverResult(prior store.Subtask, prompt string) (string,
 }
 
 func (w *missionWalk) blobString(ref string) (string, bool) {
-	if ref == "" {
+	if ref == "" || w.sup.deps.Blobs == nil {
 		return "", false
 	}
 	var buf strings.Builder
@@ -1897,6 +1965,321 @@ func (w *missionWalk) blobString(ref string) (string, bool) {
 		return "", false
 	}
 	return buf.String(), true
+}
+
+type journaledContext struct {
+	SpecID    string `json:"spec_id"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	BlobRef   string `json:"blob_ref"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated"`
+	WS        bool   `json:"ws"`
+}
+
+type journaledRecall struct {
+	SpecID    string `json:"spec_id"`
+	Query     string `json:"query"`
+	Top       int    `json:"top"`
+	MaxAge    string `json:"max_age"`
+	Hits      int    `json:"hits"`
+	Retrieval string `json:"retrieval"`
+	BlobRef   string `json:"blob_ref"`
+	Text      string `json:"text"`
+	Truncated bool   `json:"truncated"`
+	WS        bool   `json:"ws"`
+}
+
+func (w *missionWalk) recoverJournaledText(blobRef, inline string, truncated bool) (string, bool) {
+	if blobRef != "" {
+		if text, ok := w.blobString(blobRef); ok {
+			return text, true
+		}
+	}
+	if !truncated {
+		return inline, true
+	}
+	return "", false
+}
+
+// evalContext interprets `context <name> = load("<path>")`: confines path
+// inside the mission's working directory (rejecting '..' escapes and
+// symlinks resolving outside Workdir), snapshots the bytes to Blobs when
+// available, journals context_loaded for deterministic replay, and returns
+// the file text (@0 unjudged).
+func (w *missionWalk) evalContext(_ context.Context, cs *steer.ContextStmt) (string, error) {
+	w.contextSeq++
+	specID := fmt.Sprintf("%sctx%d-%s", w.prefix, w.contextSeq, cs.Name)
+
+	if prior, ok := w.ctxJournal[specID]; ok && (w.wsMerged || !prior.WS) && prior.Path == cs.Path {
+		if text, ok := w.recoverJournaledText(prior.BlobRef, prior.Content, prior.Truncated); ok {
+			display := text
+			truncated := false
+			if prior.BlobRef != "" && len(text) >= missionResultDisplayLimit {
+				display = Truncate(text, missionResultDisplayLimit)
+				truncated = true
+			}
+			payload := map[string]any{
+				"spec_id":        specID,
+				"name":           cs.Name,
+				"path":           cs.Path,
+				"blob_ref":       prior.BlobRef,
+				"content":        display,
+				"truncated":      truncated,
+				"chars":          len(text),
+				"line":           cs.Pos.Line,
+				"recovered":      true,
+				"recovered_from": w.req.ResumeSessionID,
+			}
+			if prior.WS {
+				payload["ws"] = true
+			}
+			w.sup.emit(w.sessionID, "", trajectory.ContextLoaded, payload)
+			atomic.AddInt64(w.recovered, 1)
+			return text, nil
+		}
+	}
+
+	data, err := loadConfinedContextFile(w.workdir(), cs.Path)
+	if err != nil {
+		return "", fmt.Errorf("context %s at %s:%d: %w", cs.Name, w.req.Program.File, cs.Pos.Line, err)
+	}
+	text := string(data)
+	blobRef := ""
+	if w.sup.deps.Blobs != nil {
+		if ref, berr := w.sup.deps.Blobs.Put(data, "txt"); berr == nil {
+			blobRef = ref
+		}
+	}
+	display := text
+	truncated := false
+	if blobRef != "" && len(text) >= missionResultDisplayLimit {
+		display = Truncate(text, missionResultDisplayLimit)
+		truncated = true
+	}
+	payload := map[string]any{
+		"spec_id":   specID,
+		"name":      cs.Name,
+		"path":      cs.Path,
+		"blob_ref":  blobRef,
+		"content":   display,
+		"truncated": truncated,
+		"chars":     len(text),
+		"line":      cs.Pos.Line,
+	}
+	if w.wsDir != "" {
+		payload["ws"] = true
+	}
+	w.sup.emit(w.sessionID, "", trajectory.ContextLoaded, payload)
+	return text, nil
+}
+
+func loadConfinedContextFile(workdir, rawPath string) ([]byte, error) {
+	if problem := steer.ValidateContextPath(rawPath); problem != "" {
+		return nil, errors.New(problem)
+	}
+	rel := filepath.FromSlash(strings.ReplaceAll(rawPath, "\\", "/"))
+	if filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" {
+		return nil, fmt.Errorf("path %q must be relative to the mission working directory", rawPath)
+	}
+	baseDir := workdir
+	if baseDir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, fmt.Errorf("resolve working directory: %w", err)
+		}
+		baseDir = wd
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve working directory %q: %w", baseDir, err)
+	}
+	joined := filepath.Join(absBase, rel)
+	if !isWithinWorkdir(absBase, joined, false) {
+		return nil, fmt.Errorf("path %q escapes the mission working directory", rawPath)
+	}
+
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return nil, fmt.Errorf("resolve working directory %q: %w", absBase, err)
+	}
+	realTarget, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		return nil, err
+	}
+	if !isWithinWorkdir(realBase, realTarget, false) {
+		return nil, fmt.Errorf("path %q resolves outside the mission working directory (symlink escape)", rawPath)
+	}
+	info, err := os.Stat(realTarget)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("path %q is a directory, not a file", rawPath)
+	}
+	return os.ReadFile(realTarget)
+}
+
+func isWithinWorkdir(root, target string, allowRoot bool) bool {
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		cleanRoot = strings.ToLower(cleanRoot)
+		cleanTarget = strings.ToLower(cleanTarget)
+	}
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return allowRoot
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// evalRecall interprets `recall <query> [top <K>] [max_age <duration>]`:
+// queries institutional memory (gracefully returning empty when Memory == nil),
+// filters hits by CreatedAt when max_age is set, journals memory_recalled for
+// deterministic replay, and returns unjudged Text (@0).
+func (w *missionWalk) evalRecall(ctx context.Context, r *steer.RecallExpr) (string, error) {
+	query, err := w.eval(ctx, r.Query)
+	if err != nil {
+		return "", err
+	}
+	query = strings.TrimSpace(query)
+	topK := r.Top
+	if topK <= 0 {
+		topK = 5
+	}
+	maxAgeStr := ""
+	if r.MaxAge > 0 {
+		maxAgeStr = r.MaxAge.String()
+	}
+
+	w.recallSeq++
+	specID := fmt.Sprintf("%srec%d", w.prefix, w.recallSeq)
+
+	if prior, ok := w.recallJournal[specID]; ok && (w.wsMerged || !prior.WS) {
+		if prior.Query == query && prior.Top == topK && prior.MaxAge == maxAgeStr {
+			if text, ok := w.recoverJournaledText(prior.BlobRef, prior.Text, prior.Truncated); ok {
+				display := text
+				truncated := false
+				if prior.BlobRef != "" && len(text) >= missionResultDisplayLimit {
+					display = Truncate(text, missionResultDisplayLimit)
+					truncated = true
+				}
+				payload := map[string]any{
+					"spec_id":        specID,
+					"query":          query,
+					"top":            topK,
+					"hits":           prior.Hits,
+					"retrieval":      prior.Retrieval,
+					"blob_ref":       prior.BlobRef,
+					"text":           display,
+					"truncated":      truncated,
+					"line":           r.Pos.Line,
+					"recovered":      true,
+					"recovered_from": w.req.ResumeSessionID,
+				}
+				if maxAgeStr != "" {
+					payload["max_age"] = maxAgeStr
+				}
+				if prior.WS {
+					payload["ws"] = true
+				}
+				w.sup.emit(w.sessionID, "", trajectory.MemoryRecalled, payload)
+				atomic.AddInt64(w.recovered, 1)
+				return text, nil
+			}
+		}
+	}
+
+	var cutoff time.Time
+	if r.MaxAge > 0 {
+		cutoff = time.Now().Add(-r.MaxAge)
+	}
+	fetchK := topK
+	if r.MaxAge > 0 && fetchK < 50 {
+		fetchK = 50
+	}
+
+	var bodies []string
+	retrieval := "none"
+	mem := w.sup.deps.Memory
+	if query != "" && mem != nil && mem.DB != nil {
+		searchCtx, cancel := context.WithTimeout(ctx, memorySearchTimeout)
+		results, serr := mem.SearchHybrid(searchCtx, query, fetchK)
+		cancel()
+		if serr != nil {
+			w.sup.dbErr(w.sessionID, "", "mission_recall_hybrid", serr)
+		}
+		for _, hit := range results {
+			if !cutoff.IsZero() && !hit.CreatedAt.IsZero() && hit.CreatedAt.Before(cutoff) {
+				continue
+			}
+			if body := strings.TrimSpace(hit.Body); body != "" {
+				bodies = append(bodies, body)
+				if len(bodies) >= topK {
+					break
+				}
+			}
+		}
+		if len(bodies) > 0 {
+			retrieval = "rag"
+		} else if tokens := memory.TokenizeGoal(query); len(tokens) > 0 {
+			facts, terr := mem.TopRelevant(tokens, fetchK)
+			if terr != nil {
+				w.sup.dbErr(w.sessionID, "", "mission_recall_tags", terr)
+			}
+			for _, f := range facts {
+				if !cutoff.IsZero() && !f.CreatedAt.IsZero() && f.CreatedAt.Before(cutoff) {
+					continue
+				}
+				if body := strings.TrimSpace(f.Body); body != "" {
+					bodies = append(bodies, body)
+					if len(bodies) >= topK {
+						break
+					}
+				}
+			}
+			if len(bodies) > 0 {
+				retrieval = "tag-overlap"
+			}
+		}
+	}
+
+	joined := strings.Join(bodies, "\n\n---\n\n")
+	blobRef := ""
+	if joined != "" && w.sup.deps.Blobs != nil {
+		if ref, berr := w.sup.deps.Blobs.Put([]byte(joined), "txt"); berr == nil {
+			blobRef = ref
+		}
+	}
+	display := joined
+	truncated := false
+	if blobRef != "" && len(joined) >= missionResultDisplayLimit {
+		display = Truncate(joined, missionResultDisplayLimit)
+		truncated = true
+	}
+	payload := map[string]any{
+		"spec_id":   specID,
+		"query":     query,
+		"top":       topK,
+		"hits":      len(bodies),
+		"retrieval": retrieval,
+		"blob_ref":  blobRef,
+		"text":      display,
+		"truncated": truncated,
+		"line":      r.Pos.Line,
+	}
+	if maxAgeStr != "" {
+		payload["max_age"] = maxAgeStr
+	}
+	if w.wsDir != "" {
+		payload["ws"] = true
+	}
+	w.sup.emit(w.sessionID, "", trajectory.MemoryRecalled, payload)
+	return joined, nil
 }
 
 // missionWorkerCandidates returns the ordered provider candidates for one

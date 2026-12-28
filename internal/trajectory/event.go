@@ -73,6 +73,8 @@ const (
 	DiscussionCompleted    Kind = "discussion_completed"
 	MissionEmit            Kind = "mission_emit"
 	MissionBranch          Kind = "mission_branch" // an `if` took a branch
+	ContextLoaded          Kind = "context_loaded"
+	MemoryRecalled         Kind = "memory_recalled"
 	HandlerTriggered       Kind = "handler_triggered"
 	MissionHalted          Kind = "mission_halted"
 	JudgeCompleted         Kind = "judge_completed"

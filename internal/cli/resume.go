@@ -4,16 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/unleashtheagents/uta/internal/engine"
-	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/memory"
-	"github.com/unleashtheagents/uta/internal/sentinel"
+	"github.com/unleashtheagents/uta/internal/principal"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
@@ -94,14 +92,6 @@ the follow-up instructions.`,
 				workdir = app.ProjectRoot
 			}
 
-			mode, merr := resolveActiveMode(cmd, app)
-			if merr != nil {
-				return merr
-			}
-			toolGate, terr := newToolGate(app, workdir, preApprove, cmd.InOrStdin(), cmd.ErrOrStderr())
-			if terr != nil {
-				return fmt.Errorf("permissions: %w", terr)
-			}
 			req := engine.ResumeRequest{
 				PriorSessionID:  sessionID,
 				Goal:            goal,
@@ -111,54 +101,39 @@ the follow-up instructions.`,
 				PreApproveTools: preApprove,
 				Workdir:         workdir,
 				Env:             subtaskEnv,
-				ToolGate:        toolGate,
-				HITL: &hitl.Gate{
-					StateDir: app.StateDir,
-					Stdin:    cmd.InOrStdin(),
-					Stderr:   cmd.ErrOrStderr(),
-				},
 			}
-			// Apply the active MissionProfile's policies (env, capability
-			// gates, HITL triggers, budget caps, mode name). Identical
-			// preamble to `uta run` — without this call, --mode would
-			// only set ModeName for trajectory attribution and silently
-			// drop everything else.
-			engine.ApplyProfileToResume(&req, mode)
-			// MCP bridge: probe each MCP server declared on the active
-			// mode and write a synthesized config the provider can
-			// consume via --mcp-config. Mirrors what `uta run` does so
-			// resume turns see the same toolset the original run did.
-			if mode != nil && len(mode.MCPServers) > 0 {
-				probes := engine.ApplyMCPBridgeToResume(ctx, &req, mode)
-				for _, p := range probes {
-					if diag := engine.FormatMCPProbeError(p); diag != "" {
-						fmt.Fprintln(cmd.ErrOrStderr(), "warn:", diag)
-					}
-				}
-				if req.MCPConfigPath != "" {
-					defer os.Remove(req.MCPConfigPath)
-				}
-			}
-			sent := sentinel.NewSentinel(sentinel.Config{
-				BudgetWallClock: runTimeout,
-				PublishOnBus:    bus,
+			preamble, perr := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+				Cmd:             cmd,
+				App:             app,
+				Bus:             bus,
 				Recorder:        recorder,
 				Cancel:          cancel,
-			})
-			go sent.Watch(ctx, bus)
+				Workdir:         workdir,
+				BudgetWallClock: runTimeout,
+				Surface:         principal.SurfaceCLI,
+			}, forResumeRequest(&req))
+			if perr != nil {
+				return perr
+			}
+			defer preamble.Close()
 
 			result, err := sup.Resume(ctx, req)
 			if result.SessionID != "" {
 				if terr := state.TouchActiveSession(app.StateDir, result.SessionID); terr != nil {
 					fmt.Fprintln(cmd.ErrOrStderr(), "warn: update active thread:", terr)
 				}
-				if mode != nil && mode.RetrospectiveEvery > 0 && app.InProject() {
-					maybeWriteRetrospective(ctx, cmd, app, recorder, bus, mode, engine.RunRequest{
-						Goal: goal, ModeName: mode.Name, WorkerName: workerName,
-					}, engine.RunResult{
-						SessionID: result.SessionID, Status: result.Status,
-					})
-				}
+				runRetrospectiveCheck(ctx, retrospectiveConfig{
+					App:            app,
+					Recorder:       recorder,
+					Bus:            bus,
+					Mode:           preamble.Mode,
+					WorkerName:     workerName,
+					Workdir:        workdir,
+					Env:            req.Env,
+					Timeout:        subtaskTimeout,
+					PriorSessionID: result.SessionID,
+					ErrOut:         cmd.ErrOrStderr(),
+				})
 			}
 			bus.Shutdown()
 			<-renderDone

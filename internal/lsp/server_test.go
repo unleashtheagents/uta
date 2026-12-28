@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -325,6 +327,139 @@ func TestServe_OverInMemoryPipe(t *testing.T) {
 	}
 	inW.Close()
 	outW.Close()
+}
+
+func TestServe_HoverDefinitionAndCompletion(t *testing.T) {
+	s := NewServer("uta-steer", "v1.0.0-test", oneDiag)
+	s.SetHover(func(uri, text string, pos Position) *Hover {
+		if pos.Line == 0 {
+			return &Hover{
+				Contents: MarkupContent{Kind: "markdown", Value: "**type** `[Finding]@{Security}`"},
+				Range:    &Range{Start: pos, End: Position{Line: pos.Line, Character: pos.Character + 4}},
+			}
+		}
+		return nil
+	})
+	s.SetDefinition(func(uri, text string, pos Position) []Location {
+		if pos.Line == 0 {
+			return []Location{{
+				URI:   "file:///C:/repo/.uta/profiles/dev.yaml",
+				Range: Range{Start: Position{0, 0}, End: Position{0, 0}},
+			}}
+		}
+		return nil
+	})
+	s.SetCompletion(func(uri, text string, pos Position) []CompletionItem {
+		return []CompletionItem{
+			{Label: "recall", Kind: CompletionKindKeyword, Detail: "institutional memory query"},
+			{Label: "greet", Kind: CompletionKindFunction, Detail: "agent fn greet(name: Text) -> Text"},
+		}
+	})
+
+	msgs := serveScript(t, s,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///C:/repo/m.steer","text":"let x = greet(\"hi\")\n"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///C:/repo/m.steer"},"position":{"line":0,"character":4}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///C:/repo/m.steer"},"position":{"line":1,"character":0}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///C:/repo/m.steer"},"position":{"line":0,"character":4}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///C:/repo/m.steer"},"position":{"line":1,"character":0}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///C:/repo/m.steer"},"position":{"line":0,"character":8}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///C:/repo/unopened.steer"},"position":{"line":0,"character":0}}}`,
+		`{"jsonrpc":"2.0","method":"exit"}`,
+	)
+	if len(msgs) != 8 {
+		t.Fatalf("got %d frames, want 8", len(msgs))
+	}
+
+	var init struct {
+		Capabilities struct {
+			HoverProvider      bool           `json:"hoverProvider"`
+			DefinitionProvider bool           `json:"definitionProvider"`
+			CompletionProvider map[string]any `json:"completionProvider"`
+		} `json:"capabilities"`
+	}
+	if err := json.Unmarshal(msgs[0].Result, &init); err != nil {
+		t.Fatalf("decode init: %v", err)
+	}
+	if !init.Capabilities.HoverProvider || !init.Capabilities.DefinitionProvider || init.Capabilities.CompletionProvider == nil {
+		t.Fatalf("capabilities not advertised: %+v", init.Capabilities)
+	}
+
+	var hov Hover
+	if err := json.Unmarshal(msgs[2].Result, &hov); err != nil {
+		t.Fatalf("decode hover: %v", err)
+	}
+	if hov.Contents.Kind != "markdown" || !strings.Contains(hov.Contents.Value, "[Finding]@{Security}") {
+		t.Errorf("hover = %+v", hov)
+	}
+	if string(msgs[3].Result) != "null" {
+		t.Errorf("nil hover = %s, want null", msgs[3].Result)
+	}
+
+	var defs []Location
+	if err := json.Unmarshal(msgs[4].Result, &defs); err != nil {
+		t.Fatalf("decode definition: %v", err)
+	}
+	if len(defs) != 1 || defs[0].URI != "file:///C:/repo/.uta/profiles/dev.yaml" {
+		t.Errorf("definition = %+v", defs)
+	}
+	if string(msgs[5].Result) != "null" {
+		t.Errorf("empty definition = %s, want null", msgs[5].Result)
+	}
+
+	var items []CompletionItem
+	if err := json.Unmarshal(msgs[6].Result, &items); err != nil {
+		t.Fatalf("decode completion: %v", err)
+	}
+	if len(items) != 2 || items[0].Label != "recall" || items[1].Label != "greet" {
+		t.Errorf("completion = %+v", items)
+	}
+	if string(msgs[7].Result) != "[]" {
+		t.Errorf("unopened completion = %s, want []", msgs[7].Result)
+	}
+}
+
+func TestPathToURIAndURIToPath_CrossPlatform(t *testing.T) {
+	if got := PathToURI("/Users/alice/my repo/release.steer"); got != "file:///Users/alice/my%20repo/release.steer" {
+		t.Errorf("Unix PathToURI = %q", got)
+	}
+	if got := PathToURI(`C:\Users\runner\my repo\release.steer`); got != "file:///C:/Users/runner/my%20repo/release.steer" {
+		t.Errorf("Windows PathToURI = %q", got)
+	}
+
+	for _, uri := range []string{
+		"file:///C:/Users/runner/my%20repo/release.steer",
+		"file:///c%3A/Users/runner/my%20repo/release.steer",
+	} {
+		got, ok := URIToPath(uri)
+		if !ok {
+			t.Fatalf("URIToPath(%q) failed", uri)
+		}
+		want := "C:/Users/runner/my repo/release.steer"
+		if strings.Contains(uri, "c%3A") {
+			want = "c:/Users/runner/my repo/release.steer"
+		}
+		if runtime.GOOS == "windows" {
+			want = filepath.FromSlash(want)
+		}
+		if got != want {
+			t.Errorf("URIToPath(%q) = %q, want %q", uri, got, want)
+		}
+	}
+
+	if _, ok := URIToPath("untitled:Untitled-1"); ok {
+		t.Error("non-file URI should return ok=false")
+	}
+}
+
+func TestUTF16Offsets(t *testing.T) {
+	line := "let x = \"a\""
+	for col := 0; col <= len(line); col++ {
+		b := UTF16ToByteOffset(line, col)
+		if b != col || ByteToUTF16Offset(line, b) != col {
+			t.Fatalf("ASCII offset mismatch at %d: byte=%d", col, b)
+		}
+	}
 }
 
 func TestServe_HoverWithTelemetry(t *testing.T) {

@@ -1,0 +1,10 @@
+// Package web embeds the zero-build-step local control-plane UI assets
+// served by `uta serve --web`.
+package web
+
+import "embed"
+
+// Assets holds the static web dashboard bundle (index.html, assets, css, js, fonts).
+//
+//go:embed index.html assets css js fonts
+var Assets embed.FS

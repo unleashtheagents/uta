@@ -53,6 +53,16 @@ type ResumeRequest struct {
 	// per mode. Empty when the resume ran without a profile attached.
 	ModeName string
 
+	// Surface identifies the entry surface (cli, shell, mcp, acp, web)
+	// sealed into the session's genesis ledger entry. Empty inherits the
+	// store's default surface.
+	Surface string
+
+	// Vibe carries optional per-mode steering text loaded from
+	// <project>/.uta/profiles/<mode>.vibe.md. Appended to the follow-up
+	// prompt as a "## Current vibe" section when non-empty.
+	Vibe string
+
 	// HITL is the human-in-the-loop approver for tool-call gating during
 	// the resumed turn. Nil disables HITL entirely (the gate is a no-op).
 	// Mirrors RunRequest.HITL.
@@ -71,10 +81,16 @@ type ResumeRequest struct {
 	PerCallMaxTokens int64
 	MaxUSDCents      int64
 
-	// MemoryConsolidate mirrors RunRequest.MemoryConsolidate. When true and
-	// the supervisor's Memory dep is non-nil, a final session_outcome fact is
-	// written after the resumed session completes.
+	// MemoryConsolidate and MemoryTopK mirror RunRequest's institutional
+	// memory settings. When MemoryConsolidate is true and the supervisor's
+	// Memory dep is non-nil, consolidateResumeOutcome writes a
+	// session_outcome fact after the resumed session completes.
 	MemoryConsolidate bool
+	MemoryTopK        int
+
+	// TransportMaxRetries mirrors RunRequest.TransportMaxRetries for
+	// ResumeHeadless calls routed through callProvider.
+	TransportMaxRetries int
 
 	// MCPConfigPath is an absolute path to a synthesized `.mcp.json`-style
 	// file describing the MCP servers the resumed turn should see. Set by
@@ -158,7 +174,7 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 	hasRecordedContext := priorFinalAnswer != "" || last.ResultText != ""
 	portableHandoff := multiSubtask || (crossProvider && hasRecordedContext)
 
-	resumable, isResumable := prov.(provider.Resumable)
+	_, isResumable := prov.(provider.Resumable)
 	if !portableHandoff {
 		if last.ProviderSessionID == "" {
 			if crossProvider {
@@ -195,6 +211,7 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 		CreatedAt: time.Now(),
 		MetaJSON:  string(meta),
 		ModeName:  req.ModeName,
+		Surface:   req.Surface,
 	}); err != nil {
 		return RunResult{}, err
 	}
@@ -203,8 +220,9 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 		"prior_provider_session_id": last.ProviderSessionID,
 	})
 
+	prompt := appendVibePrompt(req.Goal, req.Vibe)
 	subtaskID := uuid.NewString()
-	promptRef, _ := s.deps.Blobs.Put([]byte(req.Goal), "txt")
+	promptRef, _ := s.deps.Blobs.Put([]byte(prompt), "txt")
 	startedAt := time.Now()
 	if err := s.deps.Store.CreateSubtask(store.Subtask{
 		ID: subtaskID, SessionID: newSession, Ord: 0,
@@ -222,22 +240,12 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 	hitlCtx, hitlCancel := context.WithCancelCause(subCtx)
 	defer hitlCancel(nil)
 	subCtx = withRunCancel(hitlCtx, hitlCancel)
+	subCtx = withRole(subCtx, provider.RoleWorker)
 
-	opts := provider.RunOptions{
-		Workdir:         req.Workdir,
-		Env:             req.Env,
-		Timeout:         req.SubtaskTimeout,
-		PreApproveTools: req.PreApproveTools,
-		DeniedTools:     req.DeniedTools,
-		MCPConfigPath:   req.MCPConfigPath,
-		ToolGate:        scopeToolGate(req.ToolGate, newSession, subtaskID, false),
-	}
-	gate := capability.NewGate(req.AllowedTools, req.DeniedTools)
-	// HITL state mirrors what Supervisor.Run installs: the approver,
-	// trigger patterns, severity, and token threshold flow from the
-	// request (which was populated from the active MissionProfile via
-	// ApplyProfileToResume). Nil approver keeps the gate inert without
-	// the caller having to know that detail.
+	// HITL state and resource budget mirror Supervisor.Run and flow into
+	// s.callProvider via context so capability gates, usage hooks,
+	// token/USD/per-call caps, DeniedTools, workdir checkpoints, and HITL
+	// tool + token-threshold gates fire identically on resumed turns.
 	hState := &hitlState{
 		approver:       req.HITL,
 		triggers:       capability.NewGate(nil, req.HITLTriggers),
@@ -247,100 +255,60 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 	}
 	subCtx = withHitlState(subCtx, hState)
 
-	// Resource budget mirrors Supervisor.Run. Resume is a single provider
-	// call, so the budget tracker only sees one charge — but the same
-	// CheckPreCall / AddOutcome pair fires, the same trajectory events
-	// are emitted (budget_warning at 80%, budget_exhausted at 100%), and
-	// the resulting RunResult carries status="budget_exhausted" so the
-	// CLI exits with the same code as a Run hitting the same cap.
 	runBudget := &budget.Budget{
 		MaxTokens:        req.MaxTokens,
 		MaxUSDCents:      req.MaxUSDCents,
 		PerCallMaxTokens: req.PerCallMaxTokens,
 	}
 	subCtx = withBudget(subCtx, runBudget)
-	if preErr := runBudget.CheckPreCall(); preErr != nil {
-		// A pre-call trip on resume means the budget arrived already
-		// over the limit (only possible if the caller passed values
-		// that don't make sense; defensive). Emit the event and abort
-		// before we charge the provider.
-		s.emitBudgetExhausted(newSession, subtaskID, runBudget, preErr)
-		preErrTime := time.Now()
-		s.dbErr(newSession, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
-			ID: subtaskID, Status: "failed",
-			StartedAt: &startedAt, CompletedAt: &preErrTime,
-			Error: preErr.Error(), ErrorKind: "budget_exhausted",
-		}))
-		return s.terminateBudgetExhausted(newSession, preErr)
+
+	callReq := RunRequest{
+		Goal:                req.Goal,
+		WorkerName:          workerName,
+		SubtaskTimeout:      req.SubtaskTimeout,
+		RunTimeout:          req.RunTimeout,
+		PreApproveTools:     req.PreApproveTools,
+		Workdir:             req.Workdir,
+		Env:                 req.Env,
+		ToolGate:            req.ToolGate,
+		AllowedTools:        req.AllowedTools,
+		DeniedTools:         req.DeniedTools,
+		ModeName:            req.ModeName,
+		Surface:             req.Surface,
+		Vibe:                req.Vibe,
+		HITL:                req.HITL,
+		HITLTriggers:        req.HITLTriggers,
+		HITLTokenThreshold:  req.HITLTokenThreshold,
+		HITLSeverity:        req.HITLSeverity,
+		MaxTokens:           req.MaxTokens,
+		PerCallMaxTokens:    req.PerCallMaxTokens,
+		MaxUSDCents:         req.MaxUSDCents,
+		MemoryConsolidate:   req.MemoryConsolidate,
+		MemoryTopK:          req.MemoryTopK,
+		MCPConfigPath:       req.MCPConfigPath,
+		TransportMaxRetries: req.TransportMaxRetries,
 	}
 
-	if s.deps.Usage != nil {
-		if limitErr := s.deps.Usage.BeforeCall(subCtx, workerName); limitErr != nil {
-			s.emit(newSession, subtaskID, trajectory.BudgetExhausted, map[string]any{
-				"scope": "provider_limit", "provider": workerName, "error": limitErr.Error(),
-			})
-			limitTime := time.Now()
-			s.dbErr(newSession, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
-				ID: subtaskID, Status: "failed",
-				StartedAt: &startedAt, CompletedAt: &limitTime,
-				Error: limitErr.Error(), ErrorKind: "quota",
-			}))
-			return s.terminateBudgetExhausted(newSession, limitErr)
-		}
-	}
-
-	events := make(chan provider.Event, 64)
-	drainDone := make(chan struct{})
-	go func() {
-		for ev := range events {
-			s.publishProviderEvent(subCtx, newSession, subtaskID, ev, gate, hState)
-		}
-		close(drainDone)
-	}()
 	var (
 		result  provider.RunResult
 		callErr error
 	)
 	if portableHandoff {
-		briefing := buildPortableSessionBriefing(prior, allSubs, priorFinalAnswer, req.Goal)
-		result, callErr = prov.RunHeadless(subCtx, briefing, opts, events)
+		briefing := buildPortableSessionBriefing(prior, allSubs, priorFinalAnswer, prompt)
+		result, callErr = s.callProvider(subCtx, newSession, subtaskID, prov, briefing, callReq)
 	} else {
-		result, callErr = resumable.ResumeHeadless(subCtx, last.ProviderSessionID, req.Goal, opts, events)
-		if callErr != nil && crossProvider && subCtx.Err() == nil {
-			briefing := buildPortableSessionBriefing(prior, allSubs, priorFinalAnswer, req.Goal)
-			result, callErr = prov.RunHeadless(subCtx, briefing, opts, events)
+		callReq.resumeProviderSessionID = last.ProviderSessionID
+		result, callErr = s.callProvider(subCtx, newSession, subtaskID, prov, prompt, callReq)
+		if callErr != nil && crossProvider && subCtx.Err() == nil &&
+			!errors.Is(callErr, budget.ErrBudgetExceeded) &&
+			!errors.Is(callErr, ErrHITLDenied) {
+			fallbackReq := callReq
+			fallbackReq.resumeProviderSessionID = ""
+			briefing := buildPortableSessionBriefing(prior, allSubs, priorFinalAnswer, prompt)
+			result, callErr = s.callProvider(subCtx, newSession, subtaskID, prov, briefing, fallbackReq)
 		}
 	}
-	close(events)
-	<-drainDone
 	completedAt := time.Now()
-
-	if s.deps.Usage != nil && (result.TokensIn > 0 || result.TokensOut > 0 || result.ApproxUSDCents > 0 || result.ExactUSD > 0) {
-		s.deps.Usage.AfterCall(subCtx, UsageRecord{
-			Ts: completedAt, Provider: workerName, Role: provider.RoleWorker,
-			SessionID: newSession, SubtaskID: subtaskID,
-			TokensIn: result.TokensIn, TokensOut: result.TokensOut,
-			USDCents: result.ApproxUSDCents, USD: result.ExactUSD, Err: callErr,
-		})
-	}
-
-	// Charge the call to the budget regardless of error. The provider may
-	// have racked up tokens even on a partial failure. AddOutcome returns
-	// (warning, cap-exceeded). On cap-exceeded, the budget sentinel
-	// replaces callErr so the supervisor short-circuits to the
-	// budget_exhausted terminator instead of the generic failed path.
-	warn, capErr := runBudget.AddOutcome(budget.Usage{
-		TokensIn:       result.TokensIn,
-		TokensOut:      result.TokensOut,
-		ApproxUSDCents: result.ApproxUSDCents,
-	})
-	if warn != nil {
-		s.emitBudgetWarning(newSession, subtaskID, runBudget, warn)
-	}
-	if capErr != nil {
-		s.emitBudgetExhausted(newSession, subtaskID, runBudget, capErr)
-		callErr = capErr
-	}
 
 	rawRef := ""
 	if len(result.RawOutput) > 0 {
@@ -351,6 +319,11 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 
 	if callErr != nil {
 		kind := classifyError(callErr, ctx)
+		if errors.Is(callErr, budget.ErrBudgetExceeded) {
+			kind = "budget_exhausted"
+		} else if errors.Is(callErr, ErrHITLDenied) || errors.Is(context.Cause(subCtx), ErrHITLDenied) {
+			kind = "hitl_denied"
+		}
 		s.emit(newSession, subtaskID, trajectory.SubtaskFailed, map[string]any{"error": callErr.Error(), "kind": kind})
 		s.dbErr(newSession, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
 			ID: subtaskID, ProviderSessionID: result.SessionID, Status: "failed",
@@ -388,10 +361,13 @@ func (s *Supervisor) Resume(ctx context.Context, req ResumeRequest) (RunResult, 
 	s.dbErr(newSession, "", "mark_session", s.deps.Store.MarkSession(newSession, "completed", finalRef))
 	s.emit(newSession, "", trajectory.RunCompleted, map[string]any{"status": "completed", "subtasks": 1})
 
+	subs, listErr := s.deps.Store.SubtaskListBySession(newSession, 0, 0)
+	s.dbErr(newSession, "", "subtask_list", listErr)
 	res := RunResult{
 		SessionID:   newSession,
 		Status:      "completed",
 		FinalAnswer: result.FinalText,
+		Subtasks:    subs,
 	}
 	s.consolidateResumeOutcome(newSession, req, &res)
 	return res, nil

@@ -22,6 +22,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -31,6 +34,14 @@ import (
 const (
 	SeverityError   = 1
 	SeverityWarning = 2
+)
+
+// LSP CompletionItemKind values.
+const (
+	CompletionKindFunction = 3
+	CompletionKindVariable = 6
+	CompletionKindKeyword  = 14
+	CompletionKindStruct   = 22
 )
 
 // maxContentLength bounds a single frame so a corrupt Content-Length
@@ -67,14 +78,13 @@ type TextEdit struct {
 	NewText string `json:"newText"`
 }
 
-// MarkupContent is an LSP string literal with an explicit markup kind
-// ("markdown" or "plaintext").
+// MarkupContent is LSP's rich-text payload (kind = "markdown" or "plaintext").
 type MarkupContent struct {
 	Kind  string `json:"kind"`
 	Value string `json:"value"`
 }
 
-// Hover is the response payload for textDocument/hover.
+// Hover is the response to textDocument/hover.
 type Hover struct {
 	Contents MarkupContent `json:"contents"`
 	Range    *Range        `json:"range,omitempty"`
@@ -95,6 +105,21 @@ type FnTelemetry struct {
 // agent fn. Returning nil (or Calls <= 0) omits the telemetry footer.
 type TelemetryFunc func(name string) *FnTelemetry
 
+// Location identifies a span inside a document URI (for textDocument/definition).
+type Location struct {
+	URI   string `json:"uri"`
+	Range Range  `json:"range"`
+}
+
+// CompletionItem is one candidate returned by textDocument/completion.
+type CompletionItem struct {
+	Label         string         `json:"label"`
+	Kind          int            `json:"kind,omitempty"`
+	Detail        string         `json:"detail,omitempty"`
+	Documentation *MarkupContent `json:"documentation,omitempty"`
+	InsertText    string         `json:"insertText,omitempty"`
+}
+
 // DiagnoseFunc computes the full diagnostic set for one document state.
 // It runs on every didOpen and didChange, so it should be pure and cheap
 // (a parse + static check, never inference or I/O).
@@ -106,14 +131,30 @@ type DiagnoseFunc func(uri, text string) []Diagnostic
 // stays untouched. Same purity bar as DiagnoseFunc.
 type FormatFunc func(uri, text string) (formatted string, ok bool)
 
-// Server serves push diagnostics for one editor connection.
+// HoverFunc computes hover documentation at pos (zero-based line and UTF-16
+// character). Returning nil answers JSON null.
+type HoverFunc func(uri, text string, pos Position) *Hover
+
+// DefinitionFunc resolves definition targets at pos. Returning nil or empty
+// answers JSON null.
+type DefinitionFunc func(uri, text string, pos Position) []Location
+
+// CompletionFunc computes completion items at pos. Returning nil or empty
+// answers an empty JSON array [].
+type CompletionFunc func(uri, text string, pos Position) []CompletionItem
+
+// Server serves push diagnostics and optional editor features for one
+// connection.
 type Server struct {
-	name      string
-	version   string
-	diagnose  DiagnoseFunc
-	format    FormatFunc
-	telemetry TelemetryFunc
-	docs      map[string]string
+	name       string
+	version    string
+	diagnose   DiagnoseFunc
+	format     FormatFunc
+	hover      HoverFunc
+	telemetry  TelemetryFunc
+	definition DefinitionFunc
+	completion CompletionFunc
+	docs       map[string]string
 }
 
 // NewServer constructs a server. The name and version appear in the
@@ -128,11 +169,23 @@ func NewServer(name, version string, diagnose DiagnoseFunc) *Server {
 // Call before Serve.
 func (s *Server) SetFormatter(f FormatFunc) { s.format = f }
 
-// SetTelemetry enables textDocument/hover over `.steer` agent fn
-// declarations and call sites, enriching hover cards with historical
-// SQLite execution telemetry when fn returns data with Calls > 0.
-// Call before Serve.
+// SetHover enables textDocument/hover and advertises hoverProvider in
+// initialize capabilities. Call before Serve.
+func (s *Server) SetHover(f HoverFunc) { s.hover = f }
+
+// SetTelemetry enables built-in textDocument/hover over `.steer` agent fn
+// declarations and call sites (used when SetHover is not set), enriching
+// hover cards with historical SQLite execution telemetry when fn returns data
+// with Calls > 0. Call before Serve.
 func (s *Server) SetTelemetry(fn TelemetryFunc) { s.telemetry = fn }
+
+// SetDefinition enables textDocument/definition and advertises
+// definitionProvider in initialize capabilities. Call before Serve.
+func (s *Server) SetDefinition(f DefinitionFunc) { s.definition = f }
+
+// SetCompletion enables textDocument/completion and advertises
+// completionProvider in initialize capabilities. Call before Serve.
+func (s *Server) SetCompletion(f CompletionFunc) { s.completion = f }
 
 // message is the JSON-RPC 2.0 envelope; id+method is a request, method
 // alone a notification, id + (result|error) a response.
@@ -278,15 +331,10 @@ func (s *Server) handle(msg message) []*message {
 		return []*message{{JSONRPC: "2.0", ID: msg.ID, Result: b}}
 
 	case "textDocument/hover":
-		if s.telemetry == nil {
+		if s.hover == nil && s.telemetry == nil {
 			return []*message{errorResponse(msg.ID, codeMethodNotFound, "method not found: "+msg.Method)}
 		}
-		var p struct {
-			TextDocument struct {
-				URI string `json:"uri"`
-			} `json:"textDocument"`
-			Position Position `json:"position"`
-		}
+		var p textDocumentPositionParams
 		null := &message{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage("null")}
 		if err := json.Unmarshal(msg.Params, &p); err != nil {
 			return []*message{null}
@@ -295,13 +343,64 @@ func (s *Server) handle(msg message) []*message {
 		if !open {
 			return []*message{null}
 		}
-		hover := s.buildHover(text, p.Position)
-		if hover == nil {
+		var h *Hover
+		if s.hover != nil {
+			h = s.hover(p.TextDocument.URI, text, p.Position)
+		} else {
+			h = s.buildHover(text, p.Position)
+		}
+		if h == nil {
 			return []*message{null}
 		}
-		b, err := json.Marshal(hover)
+		b, err := json.Marshal(h)
 		if err != nil {
 			return []*message{errorResponse(msg.ID, codeInternalError, "marshal hover: "+err.Error())}
+		}
+		return []*message{{JSONRPC: "2.0", ID: msg.ID, Result: b}}
+
+	case "textDocument/definition":
+		if s.definition == nil {
+			return []*message{errorResponse(msg.ID, codeMethodNotFound, "method not found: "+msg.Method)}
+		}
+		var p textDocumentPositionParams
+		null := &message{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage("null")}
+		if err := json.Unmarshal(msg.Params, &p); err != nil {
+			return []*message{null}
+		}
+		text, open := s.docs[p.TextDocument.URI]
+		if !open {
+			return []*message{null}
+		}
+		locs := s.definition(p.TextDocument.URI, text, p.Position)
+		if len(locs) == 0 {
+			return []*message{null}
+		}
+		b, err := json.Marshal(locs)
+		if err != nil {
+			return []*message{errorResponse(msg.ID, codeInternalError, "marshal definition: "+err.Error())}
+		}
+		return []*message{{JSONRPC: "2.0", ID: msg.ID, Result: b}}
+
+	case "textDocument/completion":
+		if s.completion == nil {
+			return []*message{errorResponse(msg.ID, codeMethodNotFound, "method not found: "+msg.Method)}
+		}
+		var p textDocumentPositionParams
+		empty := &message{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage("[]")}
+		if err := json.Unmarshal(msg.Params, &p); err != nil {
+			return []*message{empty}
+		}
+		text, open := s.docs[p.TextDocument.URI]
+		if !open {
+			return []*message{empty}
+		}
+		items := s.completion(p.TextDocument.URI, text, p.Position)
+		if items == nil {
+			items = []CompletionItem{}
+		}
+		b, err := json.Marshal(items)
+		if err != nil {
+			return []*message{errorResponse(msg.ID, codeInternalError, "marshal completion: "+err.Error())}
 		}
 		return []*message{{JSONRPC: "2.0", ID: msg.ID, Result: b}}
 
@@ -324,8 +423,16 @@ func (s *Server) initializeResponse(id json.RawMessage) *message {
 	if s.format != nil {
 		caps["documentFormattingProvider"] = true
 	}
-	if s.telemetry != nil {
+	if s.hover != nil || s.telemetry != nil {
 		caps["hoverProvider"] = true
+	}
+	if s.definition != nil {
+		caps["definitionProvider"] = true
+	}
+	if s.completion != nil {
+		caps["completionProvider"] = map[string]any{
+			"triggerCharacters": []string{"@", "$", "("},
+		}
 	}
 	result := map[string]any{
 		"capabilities": caps,
@@ -437,6 +544,124 @@ func errorResponse(id json.RawMessage, code int, msg string) *message {
 		id = json.RawMessage("null")
 	}
 	return &message{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: msg}}
+}
+
+type textDocumentPositionParams struct {
+	TextDocument struct {
+		URI string `json:"uri"`
+	} `json:"textDocument"`
+	Position Position `json:"position"`
+}
+
+// UTF16ToByteOffset converts a zero-based UTF-16 code-unit column on a single
+// line into a clamped byte index in line.
+func UTF16ToByteOffset(line string, utf16Col int) int {
+	if utf16Col <= 0 {
+		return 0
+	}
+	units := 0
+	for idx, r := range line {
+		if units >= utf16Col {
+			return idx
+		}
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return len(line)
+}
+
+// ByteToUTF16Offset converts a zero-based byte index on a single line into a
+// zero-based UTF-16 code-unit column.
+func ByteToUTF16Offset(line string, byteCol int) int {
+	if byteCol <= 0 {
+		return 0
+	}
+	if byteCol > len(line) {
+		byteCol = len(line)
+	}
+	units := 0
+	for _, r := range line[:byteCol] {
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return units
+}
+
+// PathToURI converts a local filesystem path (Unix "/a/b" or Windows
+// `C:\a\b` / `\\server\share\a`) into a canonical file:// URI
+// ("file:///a/b", "file:///C:/a/b", "file://server/share/a").
+func PathToURI(fsPath string) string {
+	if fsPath == "" {
+		return ""
+	}
+	slash := strings.ReplaceAll(fsPath, "\\", "/")
+	if strings.HasPrefix(slash, "//") {
+		rest := strings.TrimPrefix(slash, "//")
+		host, tail, _ := strings.Cut(rest, "/")
+		return "file://" + host + "/" + escapeURIPathSegments(tail, false)
+	}
+	hasDrive := len(slash) >= 2 && isASCIIAlpha(slash[0]) && slash[1] == ':'
+	trimmed := strings.TrimPrefix(slash, "/")
+	escaped := escapeURIPathSegments(trimmed, hasDrive)
+	return "file:///" + escaped
+}
+
+func escapeURIPathSegments(p string, preserveFirstDrive bool) string {
+	if p == "" {
+		return ""
+	}
+	parts := strings.Split(p, "/")
+	for i, seg := range parts {
+		if i == 0 && preserveFirstDrive && len(seg) == 2 && isASCIIAlpha(seg[0]) && seg[1] == ':' {
+			continue
+		}
+		parts[i] = url.PathEscape(seg)
+	}
+	return strings.Join(parts, "/")
+}
+
+// URIToPath converts a file:// URI into a local path. Supports Unix paths
+// ("file:///Users/alice/m.steer"), Windows drive URIs ("file:///C:/dir/m.steer"
+// and VS Code's percent-encoded "file:///c%3A/dir/m.steer"), and UNC URIs
+// ("file://server/share/m.steer"). On Windows, slashes become native
+// backslashes via filepath.FromSlash.
+func URIToPath(rawURI string) (string, bool) {
+	u, err := url.Parse(rawURI)
+	if err != nil || !strings.EqualFold(u.Scheme, "file") {
+		return "", false
+	}
+	decoded, err := url.PathUnescape(u.Path)
+	if err != nil {
+		decoded = u.Path
+	}
+	host, _ := url.PathUnescape(u.Host)
+	switch {
+	case host != "" && !strings.EqualFold(host, "localhost"):
+		if len(host) == 2 && isASCIIAlpha(host[0]) && host[1] == ':' {
+			decoded = host + decoded
+		} else {
+			decoded = "//" + host + decoded
+		}
+	case len(decoded) >= 3 && decoded[0] == '/' && isASCIIAlpha(decoded[1]) && decoded[2] == ':':
+		decoded = decoded[1:]
+	}
+	if decoded == "" {
+		return "", false
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.FromSlash(decoded), true
+	}
+	return decoded, true
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 type steerTokKind int

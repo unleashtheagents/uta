@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
 // ToolSpec configures one external analysis tool that runs alongside the
@@ -35,7 +37,7 @@ type ToolSpec struct {
 	ShellMode bool
 
 	// Adapter selects the stdout parser. "" = "raw" (no parsing).
-	// Built-ins: "slither", "mythril", "forge-test", "raw".
+	// Built-ins: "slither", "mythril", "forge-test", "aderyn", "raw".
 	Adapter string
 
 	// Workdir overrides the default workdir.
@@ -331,6 +333,179 @@ func parseForgeTest(toolID, stdout, _ string) ([]Finding, error) {
 // KnownBuiltinTools lists adapters baked into the binary, for `uta doctor`.
 func KnownBuiltinTools() []string {
 	return []string{"slither", "mythril", "forge-test", "aderyn"}
+}
+
+// ---------- inter-agent whiteboard tools ----------
+
+// Canonical tool identifiers for the inter-agent whiteboard. Shared across
+// MCP servers, native agent loops, and trajectory event observers so policy
+// gates and callers agree on exact names and argument schemas.
+const (
+	WhiteboardToolSet  = "uta_whiteboard_set"
+	WhiteboardToolGet  = "uta_whiteboard_get"
+	WhiteboardToolList = "uta_whiteboard_list"
+)
+
+// WhiteboardToolDef describes one worker-callable inter-agent whiteboard tool
+// (name, human description, and JSON Schema for its arguments). Keeping the
+// canonical specs in internal/engine makes them reusable from MCP servers,
+// OpenAI-compatible agent loops, and library callers without depending on cli.
+type WhiteboardToolDef struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"inputSchema"`
+}
+
+// WhiteboardEntryView is the JSON-serializable wire representation returned by
+// uta_whiteboard_get and uta_whiteboard_list.
+type WhiteboardEntryView struct {
+	ID            int64  `json:"id"`
+	Key           string `json:"key"`
+	ValueJSON     string `json:"value_json"`
+	AuthorMode    string `json:"author_mode"`
+	AuthorSession string `json:"author_session"`
+	Ts            string `json:"ts"`
+}
+
+// WhiteboardToolSpecs returns the canonical definitions for uta_whiteboard_set,
+// uta_whiteboard_get, and uta_whiteboard_list.
+func WhiteboardToolSpecs() []WhiteboardToolDef {
+	return []WhiteboardToolDef{
+		{
+			Name:        WhiteboardToolSet,
+			Description: "Post a note to the inter-agent whiteboard. The next mode's planner sees the latest note for each key in its prompt context, so this is the channel for leaving handoff hints, blockers, or shared flags. value_json must be valid JSON; key is free-form.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"key":{"type":"string","minLength":1},"value_json":{"type":"string","minLength":1,"description":"Raw JSON text — object, array, string literal, number, etc."},"author_mode":{"type":"string","description":"Mode name on whose behalf the note is posted (e.g. \"ops\", \"dev\"). Optional."},"author_session":{"type":"string","description":"Optional session id for traceability."}},"required":["key","value_json"],"additionalProperties":false}`),
+		},
+		{
+			Name:        WhiteboardToolGet,
+			Description: "Read the latest note for one key on the inter-agent whiteboard. Returns null when no entry exists for the key yet.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"key":{"type":"string","minLength":1}},"required":["key"],"additionalProperties":false}`),
+		},
+		{
+			Name:        WhiteboardToolList,
+			Description: "List the latest note per distinct key on the inter-agent whiteboard, newest-first. Use limit to cap the response.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":500}},"additionalProperties":false}`),
+		},
+	}
+}
+
+// IsWhiteboardTool reports whether name matches one of the inter-agent
+// whiteboard tool identifiers (either bare or MCP-namespaced as
+// mcp__<server>__uta_whiteboard_*).
+func IsWhiteboardTool(name string) bool {
+	base := normalizeWhiteboardToolName(name)
+	switch base {
+	case WhiteboardToolSet, WhiteboardToolGet, WhiteboardToolList:
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeWhiteboardToolName(name string) string {
+	name = strings.TrimSpace(name)
+	if strings.HasPrefix(name, "mcp__") {
+		if idx := strings.LastIndex(name, "__"); idx > len("mcp__") {
+			return name[idx+2:]
+		}
+	}
+	return name
+}
+
+// DispatchWhiteboardTool executes one of the uta_whiteboard_{set,get,list}
+// tools against wb using JSON-encoded arguments and returns a formatted JSON
+// text payload suitable for tool results across MCP and native agent loops.
+func DispatchWhiteboardTool(wb *whiteboard.Store, name string, rawArgs json.RawMessage) (string, error) {
+	if wb == nil || wb.DB == nil {
+		return "", errors.New("whiteboard: store is not configured")
+	}
+	switch normalizeWhiteboardToolName(name) {
+	case WhiteboardToolSet:
+		var args struct {
+			Key           string `json:"key"`
+			ValueJSON     string `json:"value_json"`
+			AuthorMode    string `json:"author_mode"`
+			AuthorSession string `json:"author_session"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "", fmt.Errorf("whiteboard set args: %w", err)
+		}
+		id, err := wb.Set(whiteboard.Entry{
+			Key:           args.Key,
+			ValueJSON:     args.ValueJSON,
+			AuthorMode:    args.AuthorMode,
+			AuthorSession: args.AuthorSession,
+		})
+		if err != nil {
+			return "", err
+		}
+		b, err := json.MarshalIndent(map[string]any{
+			"id":          id,
+			"key":         args.Key,
+			"author_mode": args.AuthorMode,
+		}, "", "  ")
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+
+	case WhiteboardToolGet:
+		var args struct {
+			Key string `json:"key"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return "", fmt.Errorf("whiteboard get args: %w", err)
+		}
+		entry, found, err := wb.Get(args.Key)
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			return "null", nil
+		}
+		b, err := json.MarshalIndent(whiteboardEntryView(entry), "", "  ")
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+
+	case WhiteboardToolList:
+		var args struct {
+			Limit int `json:"limit"`
+		}
+		if len(bytes.TrimSpace(rawArgs)) > 0 {
+			if err := json.Unmarshal(rawArgs, &args); err != nil {
+				return "", fmt.Errorf("whiteboard list args: %w", err)
+			}
+		}
+		entries, err := wb.List(args.Limit)
+		if err != nil {
+			return "", err
+		}
+		out := make([]WhiteboardEntryView, 0, len(entries))
+		for _, e := range entries {
+			out = append(out, whiteboardEntryView(e))
+		}
+		b, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+
+	default:
+		return "", fmt.Errorf("unknown whiteboard tool %q", name)
+	}
+}
+
+func whiteboardEntryView(e whiteboard.Entry) WhiteboardEntryView {
+	return WhiteboardEntryView{
+		ID:            e.ID,
+		Key:           e.Key,
+		ValueJSON:     e.ValueJSON,
+		AuthorMode:    e.AuthorMode,
+		AuthorSession: e.AuthorSession,
+		Ts:            e.Ts.UTC().Format(time.RFC3339Nano),
+	}
 }
 
 // mergeEnv layers overrides on top of a base "K=V" slice. Keys in overrides

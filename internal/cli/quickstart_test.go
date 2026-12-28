@@ -102,7 +102,7 @@ func TestQuickstartCmd_RunDemoAndMission1AndPromptHelper(t *testing.T) {
 	}
 	for _, want := range []string{
 		"uta Quickstart — Your AI Coordinator is Ready",
-		"AI Director Zero-Key Interactive Tour",
+		"uta demo — offline tour",
 	} {
 		if !strings.Contains(demoOut, want) {
 			t.Errorf("quickstart --run demo missing %q:\n%s", want, demoOut)
