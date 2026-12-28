@@ -10,11 +10,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/unleashtheagents/uta/internal/store"
 )
+
+// validBlobBasename constrains imported blob filenames to flat single-path
+// basenames (no path separators, leading dots, or "..") so crafted exports
+// cannot traverse out of blobsDir.
+var validBlobBasename = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+
+func isSafeBlobBasename(name string) bool {
+	return validBlobBasename.MatchString(name) && !strings.Contains(name, "..") && filepath.Base(name) == name
+}
 
 // ImportOptions configures Restore.
 type ImportOptions struct {
@@ -56,13 +66,16 @@ func Restore(s *store.Store, blobsDir string, exp *Export, opts ImportOptions) (
 
 	res := &ImportResult{}
 
-	// 1) Materialize blobs first so row refs can be rewritten to real paths.
+	// 1) Validate and materialize blobs first so row refs can be rewritten to real paths.
 	blobBaseToPath := map[string]string{}
 	if len(exp.Blobs) > 0 {
-		if err := os.MkdirAll(blobsDir, 0o755); err != nil {
+		if err := os.MkdirAll(blobsDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create blobs dir: %w", err)
 		}
 		for basename, b64 := range exp.Blobs {
+			if !isSafeBlobBasename(basename) {
+				return nil, fmt.Errorf("import: invalid blob name %q", basename)
+			}
 			if b64 == "" {
 				continue // exporter recorded a missing blob
 			}
@@ -71,7 +84,7 @@ func Restore(s *store.Store, blobsDir string, exp *Export, opts ImportOptions) (
 				return nil, fmt.Errorf("decode blob %s: %w", basename, err)
 			}
 			dest := filepath.Join(blobsDir, basename)
-			if err := os.WriteFile(dest, data, 0o644); err != nil {
+			if err := os.WriteFile(dest, data, 0o600); err != nil {
 				return nil, fmt.Errorf("write blob %s: %w", basename, err)
 			}
 			blobBaseToPath[basename] = dest
@@ -79,21 +92,27 @@ func Restore(s *store.Store, blobsDir string, exp *Export, opts ImportOptions) (
 		}
 	}
 
-	rewrite := func(ref string) string {
+	rewrite := func(ref string) (string, error) {
+		if ref == "" {
+			return "", nil
+		}
 		if !strings.HasPrefix(ref, "blob:") {
-			return ref
+			return "", fmt.Errorf("import: refusing non-blob file reference %q", ref)
 		}
 		base := strings.TrimPrefix(ref, "blob:")
+		if !isSafeBlobBasename(base) {
+			return "", fmt.Errorf("import: invalid blob reference %q", ref)
+		}
 		if dest, ok := blobBaseToPath[base]; ok {
-			return dest
+			return dest, nil
 		}
 		// blob ref but no matching content — keep the basename so users can
 		// trace it; mark it for the result report.
 		res.MissingBlobRefs = append(res.MissingBlobRefs, base)
-		return filepath.Join(blobsDir, base)
+		return filepath.Join(blobsDir, base), nil
 	}
 
-	// 2) Handle conflicts by deleting first (Force) or erring out.
+	// 2) Probe collisions before opening the write transaction.
 	existing := map[string]bool{}
 	for _, sess := range exp.Sessions {
 		_, err := s.GetSession(sess.ID)
@@ -114,15 +133,8 @@ func Restore(s *store.Store, blobsDir string, exp *Export, opts ImportOptions) (
 		return nil, fmt.Errorf("import would clobber %d existing session(s): %s (pass --force to replace)",
 			len(ids), strings.Join(ids, ", "))
 	}
-	for id := range existing {
-		if _, err := s.DB.Exec(`DELETE FROM sessions WHERE id = ?`, id); err != nil {
-			return nil, fmt.Errorf("delete existing session %s: %w", id, err)
-		}
-		// trajectory_events and subtasks cascade via ON DELETE CASCADE.
-		res.SessionsReplaced = append(res.SessionsReplaced, id)
-	}
 
-	// 3) Insert rows inside a single transaction.
+	// 3) Replace (if Force) and insert rows inside a single atomic transaction.
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return nil, err
@@ -133,6 +145,14 @@ func Restore(s *store.Store, blobsDir string, exp *Export, opts ImportOptions) (
 			_ = tx.Rollback()
 		}
 	}()
+
+	for id := range existing {
+		if _, err := tx.Exec(`DELETE FROM sessions WHERE id = ?`, id); err != nil {
+			return nil, fmt.Errorf("delete existing session %s: %w", id, err)
+		}
+		// trajectory_events and subtasks cascade via ON DELETE CASCADE.
+		res.SessionsReplaced = append(res.SessionsReplaced, id)
+	}
 
 	// A session whose export scrubbed some payloads keeps its chain, but
 	// those events no longer match their hashes. The origin says so, and
@@ -154,13 +174,17 @@ func Restore(s *store.Store, blobsDir string, exp *Export, opts ImportOptions) (
 				origin = "import-redacted"
 			}
 		}
+		finalRef, rerr := rewrite(sess.FinalAnswerRef)
+		if rerr != nil {
+			return nil, rerr
+		}
 		_, err := tx.Exec(
-			`INSERT INTO sessions (id, goal, worker, planner, status, created_at, completed_at, final_answer_ref, workflow_path, meta_json,
+			`INSERT INTO sessions (id, goal, worker, planner, status, created_at, completed_at, final_answer_ref, workflow_path, mode_name, meta_json,
 			                       principal_id, principal_source, surface, ledger_head, ledger_count, ledger_base, ledger_origin)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			sess.ID, sess.Goal, sess.Worker, nullableStr(sess.Planner), sess.Status,
 			sess.CreatedAt.UnixNano(), nullableTime(sess.CompletedAt),
-			nullableStr(rewrite(sess.FinalAnswerRef)), nullableStr(sess.WorkflowPath),
+			nullableStr(finalRef), nullableStr(sess.WorkflowPath), nullableStr(sess.ModeName),
 			defaultStr(sess.MetaJSON, "{}"),
 			led.PrincipalID, led.PrincipalSource, led.Surface, led.Head, led.Count, led.Base, origin,
 		)
@@ -171,13 +195,21 @@ func Restore(s *store.Store, blobsDir string, exp *Export, opts ImportOptions) (
 	}
 
 	for _, sub := range exp.Subtasks {
+		promptRef, rerr := rewrite(sub.PromptRef)
+		if rerr != nil {
+			return nil, rerr
+		}
+		rawRef, rerr := rewrite(sub.RawOutputRef)
+		if rerr != nil {
+			return nil, rerr
+		}
 		_, err := tx.Exec(
 			`INSERT INTO subtasks (id, session_id, ord, spec_id, title, prompt_ref, worker, provider_session_id, status, started_at, completed_at, result_text, raw_output_ref, error, error_kind, meta_json)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			sub.ID, sub.SessionID, sub.Ord, nullableStr(sub.SpecID), sub.Title, rewrite(sub.PromptRef),
+			sub.ID, sub.SessionID, sub.Ord, nullableStr(sub.SpecID), sub.Title, promptRef,
 			sub.Worker, nullableStr(sub.ProviderSessionID), sub.Status,
 			nullableTime(sub.StartedAt), nullableTime(sub.CompletedAt),
-			nullableStr(sub.ResultText), nullableStr(rewrite(sub.RawOutputRef)),
+			nullableStr(sub.ResultText), nullableStr(rawRef),
 			nullableStr(sub.Error), nullableStr(sub.ErrorKind),
 			defaultStr(sub.MetaJSON, "{}"),
 		)

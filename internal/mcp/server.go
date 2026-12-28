@@ -20,10 +20,12 @@ package mcp
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -120,6 +122,17 @@ type Server struct {
 	// writeMu serializes encoder writes so concurrent tool-call goroutines
 	// and the main read loop don't interleave bytes on the wire.
 	writeMu sync.Mutex
+
+	// authToken, when non-empty, requires callers on ServeHTTP to present a
+	// matching Authorization: Bearer <token> header or uta_token cookie.
+	authToken string
+}
+
+// SetAuthToken configures a bearer token required by ServeHTTP.
+func (s *Server) SetAuthToken(token string) {
+	s.mu.Lock()
+	s.authToken = strings.TrimSpace(token)
+	s.mu.Unlock()
 }
 
 // NewServer constructs an empty server. The advertised name and version
@@ -489,18 +502,77 @@ func ArgError(format string, a ...any) ToolResult {
 //     application/json with the response(s).
 //   - GET returns server metadata JSON (or 200 text/event-stream keepalive
 //     when Accept requests text/event-stream).
+func isLocalHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return false
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(strings.ToLower(h), "[]")
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func sameHostAndPort(originURL *url.URL, reqHost string) bool {
+	oHost := strings.Trim(strings.ToLower(originURL.Hostname()), "[]")
+	oPort := originURL.Port()
+	rHost := strings.TrimSpace(reqHost)
+	rPort := ""
+	if h, p, err := net.SplitHostPort(rHost); err == nil {
+		rHost, rPort = h, p
+	}
+	rHost = strings.Trim(strings.ToLower(rHost), "[]")
+	if oHost != "127.0.0.1" && oHost != "localhost" && oHost != "::1" {
+		return false
+	}
+	if oPort != rPort {
+		return false
+	}
+	return rHost == "127.0.0.1" || rHost == "localhost" || rHost == "::1"
+}
+
+func (s *Server) authorizeHTTP(r *http.Request) bool {
+	s.mu.RLock()
+	tok := s.authToken
+	s.mu.RUnlock()
+	if tok == "" {
+		return true
+	}
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		got := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) == 1 {
+			return true
+		}
+	}
+	if c, err := r.Cookie("uta_token"); err == nil {
+		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(tok)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !isLocalHost(r.Host) {
+		http.Error(w, "invalid host header", http.StatusForbidden)
+		return
+	}
+	if sec := r.Header.Get("Sec-Fetch-Site"); sec != "" && sec != "same-origin" && sec != "none" {
+		http.Error(w, "cross-site MCP request denied", http.StatusForbidden)
+		return
+	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		u, err := url.Parse(origin)
-		if err != nil {
-			http.Error(w, "invalid origin", http.StatusForbidden)
-			return
-		}
-		host := u.Hostname()
-		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		if err != nil || !sameHostAndPort(u, r.Host) {
 			http.Error(w, "cross-origin MCP request denied", http.StatusForbidden)
 			return
 		}
+	}
+	if !s.authorizeHTTP(r) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="uta-mcp"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
 	}
 
 	switch r.Method {
@@ -528,6 +600,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 
 	case http.MethodPost:
+		if ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))); ct != "" && !strings.HasPrefix(ct, "application/json") {
+			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -541,6 +617,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		clientScope := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+		if clientScope == "" {
+			clientScope = fmt.Sprintf("http-%p", r)
+		}
+
 		if strings.HasPrefix(trimmed, "[") {
 			var batch []Message
 			if err := json.Unmarshal([]byte(trimmed), &batch); err != nil {
@@ -549,9 +630,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = json.NewEncoder(w).Encode(errorResponse(json.RawMessage("null"), CodeParseError, "parse batch: "+err.Error()))
 				return
 			}
+			if len(batch) == 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(errorResponse(json.RawMessage("null"), CodeInvalidRequest, "empty batch"))
+				return
+			}
 			var responses []*Message
 			for _, msg := range batch {
-				if resp := s.dispatchHTTPMessage(r.Context(), msg); resp != nil {
+				if resp := s.dispatchHTTPMessage(r.Context(), clientScope, msg); resp != nil {
 					responses = append(responses, resp)
 				}
 			}
@@ -571,7 +658,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(errorResponse(json.RawMessage("null"), CodeParseError, "parse error: "+err.Error()))
 			return
 		}
-		resp := s.dispatchHTTPMessage(r.Context(), msg)
+		resp := s.dispatchHTTPMessage(r.Context(), clientScope, msg)
 		if resp == nil {
 			w.WriteHeader(http.StatusAccepted)
 			return
@@ -584,11 +671,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) dispatchHTTPMessage(ctx context.Context, msg Message) *Message {
+func (s *Server) dispatchHTTPMessage(ctx context.Context, clientScope string, msg Message) *Message {
 	if msg.Method == "tools/call" && len(msg.ID) > 0 && string(msg.ID) != "null" {
+		scopedID := json.RawMessage(fmt.Sprintf("%q", clientScope+":"+idKey(msg.ID)))
 		callCtx, cancel := context.WithCancel(ctx)
-		s.registerActive(msg.ID, cancel)
-		defer s.removeActive(msg.ID)
+		s.registerActive(scopedID, cancel)
+		defer s.removeActive(scopedID)
 		return s.toolsCallResponse(callCtx, msg.ID, msg.Params)
 	}
 	return s.handle(ctx, msg)

@@ -79,6 +79,7 @@ type SessionRow struct {
 	CompletedAt    *time.Time `json:"completed_at,omitempty"`
 	FinalAnswerRef string     `json:"final_answer_ref,omitempty"`
 	WorkflowPath   string     `json:"workflow_path,omitempty"`
+	ModeName       string     `json:"mode_name,omitempty"`
 	MetaJSON       string     `json:"meta_json,omitempty"`
 	// Ledger is the session's chain state (internal/ledger). Absent for a
 	// session recorded before the ledger existed.
@@ -209,6 +210,7 @@ func Run(s *store.Store, blobsDir string, opts Options) (*Export, error) {
 			CompletedAt:    sess.CompletedAt,
 			FinalAnswerRef: refToBlob(sess.FinalAnswerRef),
 			WorkflowPath:   sess.WorkflowPath,
+			ModeName:       sess.ModeName,
 			MetaJSON:       sess.MetaJSON,
 		})
 		led, err := s.LedgerSession(sid)

@@ -35,6 +35,11 @@ type Options struct {
 	// ExpectHead, when set, is a head hash recorded somewhere else. The
 	// chain must end in exactly this hash.
 	ExpectHead string
+	// AllowRedacted permits a session with unchecked/redacted events to pass
+	// an ExpectHead check. Without it, ExpectHead requires full content
+	// attestation so setting ledger_origin='import-redacted' or redacted=true
+	// cannot launder forged payloads past an externally pinned head.
+	AllowRedacted bool
 }
 
 // Status is the outcome of a verification.
@@ -160,6 +165,10 @@ func Verify(sess Session, events []Event, opts Options) Report {
 			}
 		}
 		switch {
+		case e.Pos <= 0:
+			add(Problem{Code: ProblemLink, Pos: e.Pos, Seq: e.Seq, Kind: e.Kind,
+				Detail: fmt.Sprintf("event claims invalid chain position %d (positions must start at 1)", e.Pos)})
+			continue
 		case lastPos == 0:
 			switch {
 			case e.Pos > 1:
@@ -208,6 +217,10 @@ func Verify(sess Session, events []Event, opts Options) Report {
 	if opts.ExpectHead != "" && opts.ExpectHead != rep.Head {
 		add(Problem{Code: ProblemExpect, Detail: fmt.Sprintf(
 			"the chain ends in %s, not in the expected %s", short(rep.Head), short(opts.ExpectHead))})
+	}
+	if opts.ExpectHead != "" && rep.Unchecked > 0 && !opts.AllowRedacted {
+		add(Problem{Code: ProblemContent, Detail: fmt.Sprintf(
+			"%d chained event(s) have unchecked/redacted content and cannot be attested against --expect", rep.Unchecked)})
 	}
 
 	rep.Status = StatusVerified

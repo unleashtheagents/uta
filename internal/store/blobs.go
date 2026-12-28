@@ -40,6 +40,11 @@ func (b *Blobs) Put(data []byte, ext string) (string, error) {
 		os.Remove(tmp.Name())
 		return "", err
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return "", err
+	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmp.Name())
 		return "", err
@@ -51,8 +56,30 @@ func (b *Blobs) Put(data []byte, ext string) (string, error) {
 	return full, nil
 }
 
-// Get streams a blob's bytes to w.
+// Get streams a blob's bytes to w after verifying path resides inside b.Dir.
 func (b *Blobs) Get(path string, w io.Writer) error {
+	if b != nil && b.Dir != "" {
+		baseAbs, err := filepath.Abs(b.Dir)
+		if err != nil {
+			return err
+		}
+		if r, rerr := filepath.EvalSymlinks(baseAbs); rerr == nil {
+			baseAbs = r
+		}
+		targetAbs, err := filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+		if r, rerr := filepath.EvalSymlinks(targetAbs); rerr == nil {
+			targetAbs = r
+		} else if d, derr := filepath.EvalSymlinks(filepath.Dir(targetAbs)); derr == nil {
+			targetAbs = filepath.Join(d, filepath.Base(targetAbs))
+		}
+		rel, err := filepath.Rel(baseAbs, targetAbs)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fmt.Errorf("blob path %q escapes store directory", path)
+		}
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err

@@ -28,7 +28,34 @@ func pickFreePort(t *testing.T) int {
 	return port
 }
 
+func authGet(t *testing.T, url, token string) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return http.DefaultClient.Do(req)
+}
+
+func authPostJSON(t *testing.T, url, token, body string) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return http.DefaultClient.Do(req)
+}
+
 func TestRunWebServer_Endpoints(t *testing.T) {
+	const testWebToken = "test-web-token-0123456789abcdef"
+	t.Setenv("UTA_WEB_TOKEN", testWebToken)
 	tmp := t.TempDir()
 	st, err := store.Open(tmp + "/uta.db")
 	if err != nil {
@@ -150,9 +177,19 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	if !strings.Contains(htmlStr, "⑂ Fork from here") || !strings.Contains(htmlStr, "forkFromNode(") {
 		t.Errorf("HTML body missing DAG node fork controls")
 	}
+	if strings.Contains(htmlStr, `onclick="resolveHITL(`) || strings.Contains(htmlStr, `onclick="forkFromNode(`) || strings.Contains(htmlStr, `onclick="inspectSession(`) {
+		t.Errorf("HTML body must not interpolate dynamic values into inline onclick handlers")
+	}
+
+	// Unauthenticated API & MCP requests must be rejected with 401.
+	if unauth, uerr := http.Get(baseURL + "/api/dash"); uerr != nil || unauth.StatusCode != http.StatusUnauthorized {
+		t.Errorf("unauthenticated GET /api/dash status=%v err=%v, want 401", unauth, uerr)
+	} else {
+		_ = unauth.Body.Close()
+	}
 
 	// 2. Test API Dash Endpoint (summary + panes)
-	respDash, err := http.Get(baseURL + "/api/dash")
+	respDash, err := authGet(t, baseURL+"/api/dash", testWebToken)
 	if err != nil {
 		t.Fatalf("GET /api/dash: %v", err)
 	}
@@ -173,7 +210,7 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 
 	// 3. Test API Sessions Endpoint (redaction)
-	respSess, err := http.Get(baseURL + "/api/sessions")
+	respSess, err := authGet(t, baseURL+"/api/sessions", testWebToken)
 	if err != nil {
 		t.Fatalf("GET /api/sessions: %v", err)
 	}
@@ -187,7 +224,7 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 
 	// 4. Test API Providers Endpoint (returns JSON array)
-	respProv, err := http.Get(baseURL + "/api/providers")
+	respProv, err := authGet(t, baseURL+"/api/providers", testWebToken)
 	if err != nil {
 		t.Fatalf("GET /api/providers: %v", err)
 	}
@@ -203,6 +240,8 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	// 5. Test API HITL Action security (path traversal + cross-origin)
 	travReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/hitl/action",
 		strings.NewReader(`{"session_id":"../etc","action_id":"act1","deny":false}`))
+	travReq.Header.Set("Authorization", "Bearer "+testWebToken)
+	travReq.Header.Set("Content-Type", "application/json")
 	travResp, err := http.DefaultClient.Do(travReq)
 	if err != nil {
 		t.Fatalf("POST /api/hitl/action traversal: %v", err)
@@ -214,6 +253,7 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 
 	csrfReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/hitl/action",
 		strings.NewReader(`{"session_id":"sess1","action_id":"act1","deny":false}`))
+	csrfReq.Header.Set("Authorization", "Bearer "+testWebToken)
 	csrfReq.Header.Set("Origin", "https://evil.example.com")
 	csrfResp, err := http.DefaultClient.Do(csrfReq)
 	if err != nil {
@@ -225,7 +265,7 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 
 	// 6. Test API Replay Endpoint
-	respReplay, err := http.Get(baseURL + "/api/replay?session=12345678")
+	respReplay, err := authGet(t, baseURL+"/api/replay?session=12345678", testWebToken)
 	if err != nil {
 		t.Fatalf("GET /api/replay: %v", err)
 	}
@@ -249,7 +289,7 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 
 	// 8. Test Dynamic Modes Endpoint (embedded builtin modes)
-	respModes, err := http.Get(baseURL + "/api/modes")
+	respModes, err := authGet(t, baseURL+"/api/modes", testWebToken)
 	if err != nil {
 		t.Fatalf("GET /api/modes: %v", err)
 	}
@@ -260,7 +300,7 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 
 	// 9. Test Session Detail Endpoint (redacted + ledger report)
-	respDetail, err := http.Get(baseURL + "/api/sessions/detail?session=12345678")
+	respDetail, err := authGet(t, baseURL+"/api/sessions/detail?session=12345678", testWebToken)
 	if err != nil {
 		t.Fatalf("GET /api/sessions/detail: %v", err)
 	}
@@ -271,7 +311,7 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 
 	// 10. Test Streamable HTTP MCP Endpoint mounted on /mcp
-	respMCP, err := http.Post(baseURL+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"tools/list"}`))
+	respMCP, err := authPostJSON(t, baseURL+"/mcp", testWebToken, `{"jsonrpc":"2.0","id":9,"method":"tools/list"}`)
 	if err != nil {
 		t.Fatalf("POST /mcp: %v", err)
 	}
@@ -285,6 +325,7 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	sseCtx, sseCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer sseCancel()
 	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/api/events/stream", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+testWebToken)
 	respSSE, err := http.DefaultClient.Do(sseReq)
 	if err != nil {
 		t.Fatalf("GET /api/events/stream: %v", err)
@@ -297,10 +338,9 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 	}
 
 	// 12. Test POST /api/sessions/fork (dry_run preserving s1 full result_ref outcome, CSRF 403, 404 unknown)
-	forkDryResp, err := http.Post(
-		baseURL+"/api/sessions/fork",
-		"application/json",
-		strings.NewReader(`{"session_id":"12345678","through_spec_id":"s1","goal":"use Redis cache instead","worker":"auto","dry_run":true}`),
+	forkDryResp, err := authPostJSON(
+		t, baseURL+"/api/sessions/fork", testWebToken,
+		`{"session_id":"12345678","through_spec_id":"s1","goal":"use Redis cache instead","worker":"auto","dry_run":true}`,
 	)
 	if err != nil {
 		t.Fatalf("POST /api/sessions/fork dry_run: %v", err)
@@ -340,6 +380,7 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 
 	forkCSRFReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/sessions/fork",
 		strings.NewReader(`{"session_id":"12345678","through_spec_id":"s1","dry_run":true}`))
+	forkCSRFReq.Header.Set("Authorization", "Bearer "+testWebToken)
 	forkCSRFReq.Header.Set("Origin", "https://evil.example.com")
 	forkCSRFResp, err := http.DefaultClient.Do(forkCSRFReq)
 	if err != nil {
@@ -350,10 +391,9 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 		t.Errorf("fork csrf status = %d, want 403", forkCSRFResp.StatusCode)
 	}
 
-	fork404Resp, err := http.Post(
-		baseURL+"/api/sessions/fork",
-		"application/json",
-		strings.NewReader(`{"session_id":"deadbeef9999","through_spec_id":"s1","dry_run":true}`),
+	fork404Resp, err := authPostJSON(
+		t, baseURL+"/api/sessions/fork", testWebToken,
+		`{"session_id":"deadbeef9999","through_spec_id":"s1","dry_run":true}`,
 	)
 	if err != nil {
 		t.Fatalf("POST /api/sessions/fork 404: %v", err)
@@ -363,10 +403,9 @@ func TestRunWebServer_Endpoints(t *testing.T) {
 		t.Errorf("fork unknown session status = %d, want 404", fork404Resp.StatusCode)
 	}
 
-	fork503Resp, err := http.Post(
-		baseURL+"/api/sessions/fork",
-		"application/json",
-		strings.NewReader(`{"session_id":"12345678","through_spec_id":"s1","dry_run":false}`),
+	fork503Resp, err := authPostJSON(
+		t, baseURL+"/api/sessions/fork", testWebToken,
+		`{"session_id":"12345678","through_spec_id":"s1","dry_run":false}`,
 	)
 	if err != nil {
 		t.Fatalf("POST /api/sessions/fork 503: %v", err)
@@ -405,6 +444,8 @@ func (p *stubForkProvider) RunHeadless(_ context.Context, prompt string, _ provi
 }
 
 func TestRunWebServer_ForkLiveExecution(t *testing.T) {
+	const testWebToken = "fork-live-token-0123456789abcdef"
+	t.Setenv("UTA_WEB_TOKEN", testWebToken)
 	tmp := t.TempDir()
 	st, err := store.Open(tmp + "/uta.db")
 	if err != nil {
@@ -464,10 +505,9 @@ func TestRunWebServer_ForkLiveExecution(t *testing.T) {
 	}
 
 	// Unknown worker returns 400.
-	badWorkerResp, err := http.Post(
-		baseURL+"/api/sessions/fork",
-		"application/json",
-		strings.NewReader(`{"session_id":"aaaaaaaa","through_spec_id":"s1","worker":"nonexistent","dry_run":false}`),
+	badWorkerResp, err := authPostJSON(
+		t, baseURL+"/api/sessions/fork", testWebToken,
+		`{"session_id":"aaaaaaaa","through_spec_id":"s1","worker":"nonexistent","dry_run":false}`,
 	)
 	if err != nil {
 		t.Fatalf("POST fork unknown worker: %v", err)
@@ -478,10 +518,9 @@ func TestRunWebServer_ForkLiveExecution(t *testing.T) {
 	}
 
 	// Valid fork returns 202 Accepted and completes a child session linked to parentID.
-	forkResp, err := http.Post(
-		baseURL+"/api/sessions/fork",
-		"application/json",
-		strings.NewReader(`{"session_id":"aaaaaaaa","through_spec_id":"s1","worker":"stub","dry_run":false}`),
+	forkResp, err := authPostJSON(
+		t, baseURL+"/api/sessions/fork", testWebToken,
+		`{"session_id":"aaaaaaaa","through_spec_id":"s1","worker":"stub","dry_run":false}`,
 	)
 	if err != nil {
 		t.Fatalf("POST fork live: %v", err)
@@ -521,10 +560,9 @@ func TestRunWebServer_ForkLiveExecution(t *testing.T) {
 	}
 
 	// Fork with a revised goal triggers fresh planning while still injecting preserved s1 context.
-	replanResp, err := http.Post(
-		baseURL+"/api/sessions/fork",
-		"application/json",
-		strings.NewReader(`{"session_id":"aaaaaaaa","through_spec_id":"s1","goal":"migrate cache to Redis","worker":"stub","dry_run":false}`),
+	replanResp, err := authPostJSON(
+		t, baseURL+"/api/sessions/fork", testWebToken,
+		`{"session_id":"aaaaaaaa","through_spec_id":"s1","goal":"migrate cache to Redis","worker":"stub","dry_run":false}`,
 	)
 	if err != nil {
 		t.Fatalf("POST fork revised goal: %v", err)

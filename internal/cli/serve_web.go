@@ -3,12 +3,17 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -32,6 +37,7 @@ type webServerOptions struct {
 	Port        int
 	OpenBrowser bool
 	MCPOnly     bool
+	AuthToken   string
 }
 
 // webEventHub multiplexes live trajectory events from web/MCP-launched missions
@@ -85,7 +91,30 @@ func isSafeHITLID(s string) bool {
 	return !strings.ContainsAny(s, "/\\\x00") && !strings.Contains(s, "..")
 }
 
+func generateWebAuthToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func isLocalHostHeader(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return false
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(strings.ToLower(h), "[]")
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
 func isSameOriginLocalRequest(r *http.Request) bool {
+	if !isLocalHostHeader(r.Host) {
+		return false
+	}
 	if sec := r.Header.Get("Sec-Fetch-Site"); sec != "" && sec != "same-origin" && sec != "none" {
 		return false
 	}
@@ -94,12 +123,63 @@ func isSameOriginLocalRequest(r *http.Request) bool {
 		if err != nil {
 			return false
 		}
-		host := u.Hostname()
-		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		oHost := strings.Trim(strings.ToLower(u.Hostname()), "[]")
+		if oHost != "127.0.0.1" && oHost != "localhost" && oHost != "::1" {
+			return false
+		}
+		rPort := ""
+		if _, p, err := net.SplitHostPort(strings.TrimSpace(r.Host)); err == nil {
+			rPort = p
+		}
+		if u.Port() != rPort {
+			return false
+		}
+	}
+	if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
+		if ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))); ct != "" && !strings.HasPrefix(ct, "application/json") {
 			return false
 		}
 	}
 	return true
+}
+
+func webAuthorized(r *http.Request, token string) bool {
+	if token == "" {
+		return true
+	}
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		got := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1 {
+			return true
+		}
+	}
+	if c, err := r.Cookie("uta_token"); err == nil {
+		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(token)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func webSecurityMiddleware(next http.Handler, authToken string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		if !isLocalHostHeader(r.Host) {
+			http.Error(w, "invalid host header", http.StatusForbidden)
+			return
+		}
+		// Require bearer token / session cookie for all /api/* routes (except
+		// public A2A card discovery). /mcp enforces the same token inside mcpSrv.
+		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/a2a/card" {
+			if !webAuthorized(r, authToken) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="uta-web"`)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func openURLInBrowser(targetURL string) {
@@ -126,8 +206,17 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 	hub := newWebEventHub()
 	ver, _, _ := version.Resolved()
 
+	authToken := strings.TrimSpace(opts.AuthToken)
+	if authToken == "" {
+		authToken = strings.TrimSpace(os.Getenv("UTA_WEB_TOKEN"))
+	}
+	if authToken == "" {
+		authToken = generateWebAuthToken()
+	}
+
 	// Streamable HTTP MCP endpoint (/mcp) available on both --web and --mcp-http.
 	mcpSrv := mcp.NewServer("uta", ver)
+	mcpSrv.SetAuthToken(authToken)
 	registerMCPTools(mcpSrv, app)
 	mux.Handle("/mcp", mcpSrv)
 
@@ -182,11 +271,11 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 	if opts.MCPOnly {
 		server := &http.Server{
 			Addr:              addr,
-			Handler:           mux,
+			Handler:           webSecurityMiddleware(mux, authToken),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
-		fmt.Fprintf(errOut, "[uta mcp-http] Streamable HTTP MCP listening at %s/mcp · tools=%d · project=%s\n",
-			baseURL, mcpSrv.ToolCount(), mcpProjectLabel(app))
+		fmt.Fprintf(errOut, "[uta mcp-http] Streamable HTTP MCP listening at %s/mcp · auth=Bearer %s · tools=%d · project=%s\n",
+			baseURL, authToken, mcpSrv.ToolCount(), mcpProjectLabel(app))
 		go func() {
 			<-ctx.Done()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -212,6 +301,18 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 			http.NotFound(w, r)
 			return
 		}
+		if qTok := r.URL.Query().Get("token"); qTok != "" && subtle.ConstantTimeCompare([]byte(qTok), []byte(authToken)) == 1 {
+			http.SetCookie(w, &http.Cookie{
+				Name:     "uta_token",
+				Value:    authToken,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+			})
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(dashWebHTML(app.ProjectName)))
 	})
@@ -286,9 +387,7 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 			"alerts_24h":     len(data.Alerts),
 			"hitl_pending":   len(pendingHITL),
 		}
-		enc := json.NewEncoder(w)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(envelope)
+		_, _ = io.WriteString(w, redactedJSONDump(envelope))
 	})
 
 	mux.HandleFunc("/api/modes", func(w http.ResponseWriter, r *http.Request) {
@@ -452,6 +551,7 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 			http.Error(w, "cross-origin request denied", http.StatusForbidden)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 		var body struct {
 			SessionID     string `json:"session_id"`
 			ThroughSpecID string `json:"through_spec_id"`
@@ -617,6 +717,7 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 			http.Error(w, "cross-origin request denied", http.StatusForbidden)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 		var body struct {
 			Goal   string `json:"goal"`
 			Worker string `json:"worker"`
@@ -746,6 +847,7 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 			http.Error(w, "cross-origin request denied", http.StatusForbidden)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
 			SessionID string `json:"session_id"`
 			ActionID  string `json:"action_id"`
@@ -762,6 +864,10 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 			return
 		}
 		sessionDir := hitl.SessionDir(app.StateDir, req.SessionID)
+		if _, statErr := os.Stat(hitl.PendingPath(sessionDir, req.ActionID)); statErr != nil {
+			http.Error(w, "no matching pending HITL request", http.StatusNotFound)
+			return
+		}
 		if req.Deny {
 			reason := req.Reason
 			if reason == "" {
@@ -818,17 +924,18 @@ func runWebServerWithOptions(ctx context.Context, app *App, opts webServerOption
 	// No global WriteTimeout so long-lived /api/events/stream SSE connections stay open.
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           webSecurityMiddleware(mux, authToken),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	authURL := baseURL + "/?token=" + authToken
 	fmt.Fprintf(errOut, "[uta web] dashboard server listening at %s · mcp=%s/mcp · a2a=%s/.well-known/agent-card.json · version=%s · project=%s\n",
-		baseURL, baseURL, baseURL, ver, mcpProjectLabel(app))
+		authURL, baseURL, baseURL, ver, mcpProjectLabel(app))
 
 	if opts.OpenBrowser {
 		go func() {
 			time.Sleep(150 * time.Millisecond)
-			openURLInBrowser(baseURL)
+			openURLInBrowser(authURL)
 		}()
 	}
 
@@ -1543,12 +1650,12 @@ func dashWebHTML(projectName string) string {
           let actions = '';
           if (p.options && p.options.length > 0) {
             actions = p.options.map(opt =>
-              '<button class="btn" onclick="resolveHITL(\'' + sid + '\',\'' + aid + '\',false,\'' + esc(opt) + '\')">' + esc(opt) + '</button>'
+              '<button class="btn" data-action="hitl" data-session-id="' + sid + '" data-action-id="' + aid + '" data-deny="false" data-choice="' + esc(opt) + '">' + esc(opt) + '</button>'
             ).join(' ');
           } else {
-            actions = '<button class="btn" onclick="resolveHITL(\'' + sid + '\',\'' + aid + '\',false)">Approve</button>';
+            actions = '<button class="btn" data-action="hitl" data-session-id="' + sid + '" data-action-id="' + aid + '" data-deny="false" data-choice="">Approve</button>';
           }
-          actions += ' <button class="btn btn-danger" onclick="resolveHITL(\'' + sid + '\',\'' + aid + '\',true)">Deny</button>';
+          actions += ' <button class="btn btn-danger" data-action="hitl" data-session-id="' + sid + '" data-action-id="' + aid + '" data-deny="true" data-choice="">Deny</button>';
           return '<div class="hitl-item">' +
             '<div><code>' + sid.substring(0, 8) + '</code> · <strong>' + esc(p.action || 'gate') + '</strong> (' + esc(p.severity || 'medium') + ')<br/>' +
             '<span style="font-size:0.84rem;color:var(--text);">' + esc(p.prompt || '') + '</span></div>' +
@@ -1621,7 +1728,7 @@ func dashWebHTML(projectName string) string {
           const stLower = String(st.status || '').toLowerCase();
           const isDone = stLower === 'completed' || stLower === 'ok' || stLower === 'done';
           const forkBtn = isDone
-            ? '<div style="margin-top:10px;"><button class="btn" style="padding:4px 10px;font-size:0.74rem;" onclick="forkFromNode(\'' + esc(s.id || id) + '\',\'' + esc(st.spec_id) + '\')">⑂ Fork from here</button></div>'
+            ? '<div style="margin-top:10px;"><button class="btn" style="padding:4px 10px;font-size:0.74rem;" data-action="fork" data-session-id="' + esc(s.id || id) + '" data-spec-id="' + esc(st.spec_id) + '">⑂ Fork from here</button></div>'
             : '';
           return '<div class="dag-node">' +
             '<div class="dag-node-head"><code>[' + esc(st.spec_id) + '] @' + esc(st.worker || s.worker || '-') + '</code>' +
@@ -1684,7 +1791,7 @@ func dashWebHTML(projectName string) string {
           sessionsHtml = sessions.map(s => {
             const st = esc(s.status || 'unknown').replace(/[^a-z0-9_-]/gi, '');
             const sid = s.id ? esc(s.id.substring(0, 8)) : '-';
-            return '<tr class="clickable-row" onclick="inspectSession(\'' + esc(s.id || '') + '\')">' +
+            return '<tr class="clickable-row" data-action="inspect" data-session-id="' + esc(s.id || '') + '">' +
               '<td><code>' + sid + '</code></td>' +
               '<td>' + esc(s.goal || '-') + '</td>' +
               '<td><code>' + esc(s.worker || '-') + '</code></td>' +
@@ -1738,12 +1845,34 @@ func dashWebHTML(projectName string) string {
       }
     }
 
+    document.addEventListener('click', (ev) => {
+      const target = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
+      if (!target) return;
+      const act = target.dataset.action;
+      if (act === 'hitl') {
+        resolveHITL(target.dataset.sessionId || '', target.dataset.actionId || '', target.dataset.deny === 'true', target.dataset.choice || '');
+      } else if (act === 'fork') {
+        forkFromNode(target.dataset.sessionId || '', target.dataset.specId || '');
+      } else if (act === 'inspect') {
+        inspectSession(target.dataset.sessionId || '');
+      }
+    });
+
+    let sseRefreshTimer = null;
+    function scheduleDashRefresh() {
+      if (sseRefreshTimer) return;
+      sseRefreshTimer = setTimeout(() => {
+        sseRefreshTimer = null;
+        fetchDash();
+      }, 250);
+    }
+
     function connectSSE() {
       if (typeof EventSource === 'undefined') return;
       const es = new EventSource('/api/events/stream');
       const badge = document.getElementById('sse-badge');
       es.addEventListener('ready', () => { badge.innerText = 'SSE Live'; });
-      es.addEventListener('trajectory', () => { fetchDash(); });
+      es.addEventListener('trajectory', () => { scheduleDashRefresh(); });
       es.onerror = () => { badge.innerText = 'SSE Reconnecting...'; };
     }
 
