@@ -156,6 +156,7 @@ export function openNewRunModal(ctx, { initialTab = 'goal' } = {}) {
   });
 
   const isolateCheck = el('input', { type: 'checkbox' });
+  const reviewPlanCheck = el('input', { type: 'checkbox' });
   const goalStatusHost = el('div', { class: 'mt-3' });
 
   // Steer Check state
@@ -282,9 +283,20 @@ export function openNewRunModal(ctx, { initialTab = 'goal' } = {}) {
       payload.max_subtasks = Math.floor(maxN);
     }
     if (isolateCheck.checked) payload.isolate = true;
+    if (reviewPlanCheck.checked) payload.review_plan = true;
 
     try {
       const res = await api.runStart(payload);
+      if (reviewPlanCheck.checked && res.session_id) {
+        toast(`Plan Studio opened for ${shortID(res.session_id)}`, 'ok');
+        await Promise.all([
+          ctx.refreshBase?.(),
+          ctx.refreshActiveRuns?.(),
+        ]);
+        closeModal();
+        ctx.navigate(`sessions/${res.session_id}`);
+        return;
+      }
       toast(`Run started: ${shortID(res.session_id || 'new')}`, 'ok');
       replace(goalStatusHost, el('div', { class: 'diag-banner is-ok' }, [
         el('div', { class: 'flex items-center justify-between gap-2 wrap w-full' }, [
@@ -407,6 +419,13 @@ export function openNewRunModal(ctx, { initialTab = 'goal' } = {}) {
             el('label', { class: 'field-label', text: 'Max Subtasks' }),
             maxSubtasksInput,
           ]),
+        ]),
+        el('div', { class: 'field' }, [
+          el('label', { class: 'check-row' }, [
+            reviewPlanCheck,
+            el('span', { text: 'Review plan before executing (Plan Studio)' }),
+          ]),
+          el('span', { class: 'field-hint', text: 'Pauses after planning in awaiting_plan_approval so you can edit subtasks, swap workers, adjust dependencies, and attach review comments.' }),
         ]),
         el('div', { class: 'field' }, [
           el('label', { class: 'check-row' }, [

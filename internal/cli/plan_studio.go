@@ -9,30 +9,77 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mattn/go-isatty"
 
 	"github.com/unleashtheagents/uta/internal/engine"
 )
 
-// runPlanStudio renders the AI Director's proposed DAG plan and lets an
-// operator interactively approve, edit prompts/titles, append subtasks,
-// reassign workers, attach/clear verification gates, or drop subtasks before
-// any worker tokens or worktrees are spent.
+// PlanStudioOptions configures an interactive Director Plan Studio session,
+// including metadata used when exporting the edited DAG to .uta/plans/<slug>.md
+// via the studio's `s` / `save` command.
+type PlanStudioOptions struct {
+	DefaultWorker string
+	Available     []string
+	RepoDir       string               // target repository root for `.uta/plans/<slug>.md` (defaults to cwd)
+	Artifact      *engine.PlanArtifact // optional pre-populated plan artifact metadata
+	Goal          string               // fallback goal when Artifact is nil
+	SavePath      string               // optional explicit file path override when saving without a slug arg
+	ApproveLabel  string               // prompt label for Enter/y (default: "unleash")
+	RawIn         io.Reader            // optional underlying TTY reader when in is already wrapped in *bufio.Reader
+}
+
+// RunPlanStudio launches the interactive Director Plan Studio DAG editor so an
+// operator can inspect, edit prompts/titles, append subtasks, reassign workers,
+// attach/clear verification gates, drop subtasks, or save the DAG to
+// `.uta/plans/<slug>.md` before execution.
+func RunPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWorker string, available []string, plan engine.Plan) (engine.Plan, error) {
+	edited, _, err := RunPlanStudioWithOptions(ctx, in, errw, plan, PlanStudioOptions{
+		DefaultWorker: defaultWorker,
+		Available:     available,
+	})
+	return edited, err
+}
+
+// runPlanStudio preserves the package-internal entrypoint used by `uta run`
+// and `uta shell`.
 func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWorker string, available []string, plan engine.Plan) (engine.Plan, error) {
+	return RunPlanStudio(ctx, in, errw, defaultWorker, available, plan)
+}
+
+// RunPlanStudioWithOptions runs the interactive Director Plan Studio with full
+// options and returns the edited plan, the last path saved via `s`/`save` (if
+// any), and any cancellation error.
+func RunPlanStudioWithOptions(ctx context.Context, in io.Reader, errw io.Writer, plan engine.Plan, opts PlanStudioOptions) (engine.Plan, string, error) {
 	if len(plan.Subtasks) == 0 {
-		return plan, nil
+		return plan, "", nil
 	}
-	if f, ok := in.(*os.File); ok {
+	ttyIn := opts.RawIn
+	if ttyIn == nil {
+		ttyIn = in
+	}
+	if f, ok := ttyIn.(*os.File); ok {
 		resuppress := restoreEchoDuring(f)
 		defer resuppress()
 	}
 
-	br := bufio.NewReader(in)
+	br, ok := in.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReader(in)
+	}
+	defaultWorker := opts.DefaultWorker
+	available := opts.Available
+	approveLabel := strings.TrimSpace(opts.ApproveLabel)
+	if approveLabel == "" {
+		approveLabel = "unleash"
+	}
+
+	var savedPath string
 	renderPlanStudioTable(errw, defaultWorker, plan)
 
 	for {
-		fmt.Fprint(errw, "  [Enter/y] unleash  [e id] edit  [a title] add  [w id=agent] worker  [g id=cmd] gate  [x id] drop  [n] cancel > ")
+		fmt.Fprintf(errw, "  [Enter/y] %s  [e id] edit  [a title] add  [w id=agent] worker  [g id=cmd] gate  [x id] drop  [s [slug]] save  [n] cancel > ", approveLabel)
 
 		type readRes struct {
 			line string
@@ -48,10 +95,10 @@ func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWor
 		select {
 		case <-ctx.Done():
 			fmt.Fprintln(errw)
-			return plan, ctx.Err()
+			return plan, savedPath, ctx.Err()
 		case r := <-ch:
 			if r.err != nil && r.line == "" {
-				return plan, context.Canceled
+				return plan, savedPath, context.Canceled
 			}
 			raw = strings.TrimSpace(r.line)
 		}
@@ -59,19 +106,37 @@ func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWor
 		lower := strings.ToLower(raw)
 		switch {
 		case raw == "" || lower == "y" || lower == "yes" || lower == "go" || lower == "run" || lower == "unleash":
-			return plan, nil
+			return plan, savedPath, nil
 		case lower == "n" || lower == "no" || lower == "q" || lower == "quit" || lower == "cancel":
-			return plan, context.Canceled
+			return plan, savedPath, context.Canceled
 		case lower == "?" || lower == "help":
 			fmt.Fprintln(errw, "  commands:")
-			fmt.Fprintln(errw, "    Enter / y          approve plan and start execution")
+			fmt.Fprintf(errw, "    Enter / y          approve plan and %s\n", approveLabel)
 			fmt.Fprintln(errw, "    e s1               edit subtask s1 title/prompt in $VISUAL/$EDITOR")
 			fmt.Fprintln(errw, "    e s1=<prompt>      replace subtask s1 prompt inline")
 			fmt.Fprintln(errw, "    a <title>          append a new subtask inline (or: a <title> :: <prompt>)")
 			fmt.Fprintln(errw, "    w s1=codex         assign subtask s1 (or *=codex for all) to provider")
 			fmt.Fprintln(errw, "    g s2=go test ./... attach/replace verification gate (g s2=none clears)")
 			fmt.Fprintln(errw, "    x s3               remove subtask s3 and clean up dependency edges")
+			fmt.Fprintln(errw, "    s [slug]           export current DAG plan to .uta/plans/<slug>.md (alias: save)")
 			fmt.Fprintln(errw, "    n                  cancel run")
+		case lower == "s" || lower == "save" || strings.HasPrefix(lower, "s ") || strings.HasPrefix(lower, "save "):
+			var slugArg string
+			if strings.HasPrefix(lower, "save ") {
+				slugArg = strings.TrimSpace(raw[len("save "):])
+			} else if strings.HasPrefix(lower, "s ") {
+				slugArg = strings.TrimSpace(raw[len("s "):])
+			}
+			path, art, err := ExportPlanStudioArtifact(plan, opts, slugArg)
+			if err != nil {
+				fmt.Fprintf(errw, "  save error: %v\n", err)
+				continue
+			}
+			savedPath = path
+			if opts.Artifact != nil && art != nil {
+				opts.Artifact.Slug = art.Slug
+			}
+			fmt.Fprintf(errw, "  saved plan artifact -> %s\n", path)
 		case lower == "e" || strings.HasPrefix(lower, "e "):
 			if lower == "e" {
 				fmt.Fprintln(errw, "  usage: e <subtask-id>  or  e <subtask-id>=<new prompt>")
@@ -109,11 +174,11 @@ func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWor
 			}
 			dispID := subtaskDisplayID(plan.Subtasks[idx], idx)
 			editor := resolveStudioEditor()
-			if editor == "" || !isTTYReader(in) {
+			if editor == "" || !isTTYReader(ttyIn) {
 				fmt.Fprintf(errw, "  $EDITOR unavailable on non-TTY or unset; use inline edit: e %s=<new prompt>\n", dispID)
 				continue
 			}
-			updated, err := editSubtaskWithEditor(ctx, editor, in, errw, plan.Subtasks[idx])
+			updated, err := editSubtaskWithEditor(ctx, editor, ttyIn, errw, plan.Subtasks[idx])
 			if err != nil {
 				fmt.Fprintf(errw, "  editor error: %v (fallback: e %s=<new prompt>)\n", err, dispID)
 				continue
@@ -242,9 +307,103 @@ func runPlanStudio(ctx context.Context, in io.Reader, errw io.Writer, defaultWor
 			plan.Subtasks = kept
 			renderPlanStudioTable(errw, defaultWorker, plan)
 		default:
-			fmt.Fprintf(errw, "  unrecognized action %q — press ? for help or Enter to unleash\n", raw)
+			fmt.Fprintf(errw, "  unrecognized action %q — press ? for help or Enter to %s\n", raw, approveLabel)
 		}
 	}
+}
+
+// SavePlanStudioDAG exports an edited Plan Studio DAG directly to
+// `<repoDir>/.uta/plans/<slug>.md` (deriving a safe slug from goal or the first
+// subtask when slug is empty).
+func SavePlanStudioDAG(repoDir, slug, goal, defaultWorker string, plan engine.Plan) (string, *engine.PlanArtifact, error) {
+	return ExportPlanStudioArtifact(plan, PlanStudioOptions{
+		DefaultWorker: defaultWorker,
+		RepoDir:       repoDir,
+		Goal:          goal,
+	}, slug)
+}
+
+// ExportPlanStudioArtifact converts the current Plan Studio DAG (merged with
+// any existing PlanArtifact metadata in opts) into a PlanArtifact and saves it
+// to `.uta/plans/<slug>.md` (or opts.SavePath when slugOverride is empty).
+func ExportPlanStudioArtifact(plan engine.Plan, opts PlanStudioOptions, slugOverride string) (string, *engine.PlanArtifact, error) {
+	repoDir := strings.TrimSpace(opts.RepoDir)
+	if repoDir == "" {
+		if opts.Artifact != nil && strings.TrimSpace(opts.Artifact.RepoDir) != "" {
+			repoDir = strings.TrimSpace(opts.Artifact.RepoDir)
+		} else {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return "", nil, fmt.Errorf("resolve working directory: %w", err)
+			}
+			repoDir = cwd
+		}
+	}
+
+	var art engine.PlanArtifact
+	if opts.Artifact != nil {
+		art = *opts.Artifact
+		if len(opts.Artifact.Questions) > 0 {
+			art.Questions = append([]engine.GrillAnswer(nil), opts.Artifact.Questions...)
+		}
+		if len(opts.Artifact.Constraints) > 0 {
+			art.Constraints = append([]string(nil), opts.Artifact.Constraints...)
+		}
+		if len(opts.Artifact.AcceptanceCriteria) > 0 {
+			art.AcceptanceCriteria = append([]string(nil), opts.Artifact.AcceptanceCriteria...)
+		}
+		if len(opts.Artifact.VerifyCommands) > 0 {
+			art.VerifyCommands = append([]string(nil), opts.Artifact.VerifyCommands...)
+		}
+	}
+	if strings.TrimSpace(art.Goal) == "" {
+		art.Goal = strings.TrimSpace(opts.Goal)
+	}
+	if strings.TrimSpace(art.Goal) == "" && len(plan.Subtasks) > 0 {
+		art.Goal = strings.TrimSpace(plan.Subtasks[0].Title)
+		if art.Goal == "" {
+			art.Goal = strings.TrimSpace(plan.Subtasks[0].Prompt)
+		}
+	}
+	if strings.TrimSpace(art.PlannerWorker) == "" {
+		art.PlannerWorker = strings.TrimSpace(opts.DefaultWorker)
+	}
+	if strings.TrimSpace(art.RepoDir) == "" {
+		art.RepoDir = repoDir
+	}
+	if art.CreatedAt.IsZero() {
+		art.CreatedAt = time.Now().UTC().Truncate(time.Second)
+	}
+
+	art.Subtasks = engine.CloneSubtaskSpecs(plan.Subtasks)
+
+	// Merge subtask gate commands into VerifyCommands without duplicates.
+	seenVerify := make(map[string]bool, len(art.VerifyCommands))
+	for _, vc := range art.VerifyCommands {
+		seenVerify[strings.TrimSpace(vc)] = true
+	}
+	for _, st := range art.Subtasks {
+		if st.Gate != nil {
+			cmd := strings.TrimSpace(st.Gate.Cmd)
+			if cmd != "" && !seenVerify[cmd] {
+				art.VerifyCommands = append(art.VerifyCommands, cmd)
+				seenVerify[cmd] = true
+			}
+		}
+	}
+
+	slugOverride = strings.TrimSpace(slugOverride)
+	if slugOverride != "" {
+		art.Slug = slugOverride
+		path, err := engine.SavePlanArtifact(repoDir, &art)
+		return path, &art, err
+	}
+	if strings.TrimSpace(opts.SavePath) != "" {
+		path, err := engine.SavePlanArtifactToPath(opts.SavePath, &art)
+		return path, &art, err
+	}
+	path, err := engine.SavePlanArtifact(repoDir, &art)
+	return path, &art, err
 }
 
 func subtaskDisplayID(st engine.SubtaskSpec, idx int) string {

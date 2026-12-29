@@ -83,6 +83,7 @@ type ActiveRun struct {
 	Goal      string    `json:"goal"`
 	Worker    string    `json:"worker"`
 	Mode      string    `json:"mode,omitempty"`
+	Status    string    `json:"status,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 	cancel    context.CancelFunc
 }
@@ -154,6 +155,19 @@ func (reg *ActiveRunRegistry) Unregister(sessionID string) {
 	reg.mu.Unlock()
 }
 
+// SetStatus updates the lifecycle status of an active run (e.g.
+// "running", "awaiting_plan_approval", "awaiting_breakpoint").
+func (reg *ActiveRunRegistry) SetStatus(sessionID, status string) {
+	if reg == nil || sessionID == "" {
+		return
+	}
+	reg.mu.Lock()
+	if run, ok := reg.runs[sessionID]; ok && run != nil {
+		run.Status = status
+	}
+	reg.mu.Unlock()
+}
+
 // Cancel invokes the cancel function for sessionID if currently active.
 func (reg *ActiveRunRegistry) Cancel(sessionID string) bool {
 	if reg == nil || sessionID == "" {
@@ -189,6 +203,7 @@ func (reg *ActiveRunRegistry) List() []ActiveRun {
 			Goal:      r.Goal,
 			Worker:    r.Worker,
 			Mode:      r.Mode,
+			Status:    r.Status,
 			StartedAt: r.StartedAt,
 		})
 	}
@@ -211,11 +226,13 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Goal        string `json:"goal"`
-		Mode        string `json:"mode"`
-		Worker      string `json:"worker"`
-		MaxSubtasks int    `json:"max_subtasks"`
-		Isolate     bool   `json:"isolate"`
+		Goal        string   `json:"goal"`
+		Mode        string   `json:"mode"`
+		Worker      string   `json:"worker"`
+		MaxSubtasks int      `json:"max_subtasks"`
+		Isolate     bool     `json:"isolate"`
+		ReviewPlan  bool     `json:"review_plan"`
+		PauseBefore []string `json:"pause_before"`
 	}
 	if err := decodeBoundedJSON(w, r, &req); err != nil {
 		writeDecodeJSONError(w, err)
@@ -228,6 +245,11 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.MaxSubtasks < 0 || req.MaxSubtasks > maxRunSubtasks {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("max_subtasks must be between 0 and %d", maxRunSubtasks))
+		return
+	}
+	pauseBefore, perr := engine.ValidatePauseBefore(req.PauseBefore)
+	if perr != nil {
+		writeJSONError(w, http.StatusBadRequest, perr.Error())
 		return
 	}
 	if s.deps.Registry == nil {
@@ -328,6 +350,7 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 
 	subCh := bus.Subscribe(64)
 	sessionIDCh := make(chan string, 1)
+	sidReady := make(chan struct{})
 	earlyErrCh := make(chan error, 1)
 	var (
 		sidOnce   sync.Once
@@ -336,6 +359,11 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 		createdID string
 		finished  bool
 	)
+	var bpGate *engine.BreakpointGate
+	if len(pauseBefore) > 0 {
+		bpGate = engine.NewBreakpointGate(pauseBefore)
+		runReq.BreakpointGate = bpGate
+	}
 	recordSID := func(id string) {
 		if id == "" {
 			return
@@ -351,12 +379,43 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 					Goal:      goal,
 					Worker:    worker,
 					Mode:      effMode,
+					Status:    "running",
 					StartedAt: startedAt,
 					cancel:    cancelRun,
 				})
+				if bpGate != nil {
+					s.RegisterBreakpointGate(id, bpGate)
+				}
 			}
+			close(sidReady)
 			sessionIDCh <- id
 		})
+	}
+
+	if req.ReviewPlan {
+		prevApprove := runReq.ApprovePlan
+		planStudioHook := s.PlanApprovalHook(func(ctx context.Context) (string, error) {
+			select {
+			case <-sidReady:
+				stateMu.Lock()
+				id := createdID
+				stateMu.Unlock()
+				return id, nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}, goal, worker, avail)
+		if prevApprove != nil {
+			runReq.ApprovePlan = func(ctx context.Context, p engine.Plan) (engine.Plan, error) {
+				next, err := prevApprove(ctx, p)
+				if err != nil {
+					return engine.Plan{}, err
+				}
+				return planStudioHook(ctx, next)
+			}
+		} else {
+			runReq.ApprovePlan = planStudioHook
+		}
 	}
 
 	go func() {
@@ -375,6 +434,8 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 			sid := createdID
 			stateMu.Unlock()
 			if sid != "" {
+				s.pendingPlans.Remove(sid)
+				s.UnregisterBreakpointGate(sid)
 				s.activeRuns.Unregister(sid)
 			}
 			cleanupRun()
@@ -396,13 +457,18 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 
 	select {
 	case sid := <-sessionIDCh:
-		writeJSONRedacted(w, http.StatusOK, map[string]any{
-			"ok":         true,
-			"session_id": sid,
-			"status":     "running",
-			"mode":       effMode,
-			"worker":     worker,
-		})
+		resp := map[string]any{
+			"ok":          true,
+			"session_id":  sid,
+			"status":      "running",
+			"mode":        effMode,
+			"worker":      worker,
+			"review_plan": req.ReviewPlan,
+		}
+		if len(pauseBefore) > 0 {
+			resp["pause_before"] = pauseBefore
+		}
+		writeJSONRedacted(w, http.StatusOK, resp)
 	case rerr := <-earlyErrCh:
 		writeJSONError(w, http.StatusInternalServerError, "run launch failed: "+rerr.Error())
 	case <-time.After(runStartTimeout):

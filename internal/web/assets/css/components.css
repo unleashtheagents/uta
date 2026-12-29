@@ -2514,11 +2514,301 @@ tr.diff-line.has-comments .diff-add-btn,
   max-width: 180px;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Plan Studio, Node Breakpoints, Counterfactual Patches & Best-of-N Races   */
+
+.plan-studio-panel {
+  border: 1px solid var(--warn);
+  background: var(--bg-1);
+  border-radius: var(--r-md);
+  margin: var(--s-3) 0;
+  overflow: hidden;
+}
+
+.plan-studio-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  padding: 10px var(--s-4);
+  background: var(--warn-bg);
+  border-bottom: 1px solid var(--rule);
+}
+
+.plan-studio-body {
+  padding: var(--s-3) var(--s-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+
+.plan-subtask-card {
+  border: 1px solid var(--rule-2);
+  background: var(--bg-2);
+  border-radius: var(--r-md);
+  padding: var(--s-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.plan-subtask-top {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr) 150px auto;
+  gap: var(--s-2);
+  align-items: center;
+}
+
+.plan-subtask-meta {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: var(--s-2);
+  align-items: center;
+}
+
+.plan-subtask-desc {
+  min-height: 62px;
+  resize: vertical;
+}
+
+.plan-studio-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  padding: 10px var(--s-4);
+  border-top: 1px solid var(--rule);
+  background: var(--bg-2);
+}
+
+.bp-banner {
+  border: 1px solid var(--warn);
+  background: var(--bg-1);
+  border-radius: var(--r-md);
+  margin: var(--s-3) 0;
+  overflow: hidden;
+}
+
+.bp-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  padding: 10px var(--s-4);
+  background: var(--warn-bg);
+  border-bottom: 1px solid var(--rule);
+}
+
+.bp-banner-body {
+  padding: var(--s-3) var(--s-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+
+.bp-patch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-3);
+}
+
+.dag-staged-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: var(--s-3);
+  border: 1px solid var(--rule-2);
+  background: var(--accent-bg);
+  border-radius: var(--r-md);
+}
+
+.dag-node.has-breakpoint .dag-node-box {
+  stroke-dasharray: 5 3;
+  stroke-width: 2;
+}
+
+.dag-node.has-patch .dag-node-box {
+  stroke-width: 2;
+}
+
+.patch-section {
+  border: 1px solid var(--rule);
+  background: var(--bg-2);
+  border-radius: var(--r-md);
+  padding: var(--s-3);
+  margin-bottom: var(--s-3);
+}
+
+.patch-entry-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  margin-bottom: var(--s-2);
+}
+
+.patch-entry-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--s-2);
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--bg-1);
+  border: 1px solid var(--rule);
+}
+
+.patch-bp-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.patch-bp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--rule-2);
+  border-radius: var(--r-sm);
+  background: var(--bg-1);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.patch-bp-chip.is-armed {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+}
+
+/* Races (Best-of-N) Side-by-Side Diff Picker */
+.race-selector-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  margin-bottom: var(--s-3);
+}
+
+.race-summary-panel {
+  border: 1px solid var(--rule);
+  background: var(--bg-1);
+  border-radius: var(--r-md);
+  padding: var(--s-3) var(--s-4);
+  margin-bottom: var(--s-4);
+}
+
+.race-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: var(--s-3);
+  align-items: start;
+}
+
+.race-card {
+  border: 1px solid var(--rule-2);
+  background: var(--bg-1);
+  border-radius: var(--r-md);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.race-card.is-recommended {
+  border-color: var(--accent);
+}
+
+.race-card.is-picked {
+  border-color: var(--mint);
+}
+
+.race-card.is-tampered {
+  border-color: var(--hot);
+}
+
+.race-card-head {
+  padding: var(--s-3) var(--s-4);
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.race-card-body {
+  padding: var(--s-3) var(--s-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+
+.race-tamper-alert {
+  border: 1px solid var(--hot);
+  background: var(--hot-bg);
+  color: var(--hot);
+  border-radius: var(--r-sm);
+  padding: 8px 10px;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+
+.race-metrics-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.race-rationale {
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--bg-2);
+  border: 1px solid var(--rule);
+  font-size: 12.5px;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+}
+
+.race-diff-wrap {
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+}
+
+.race-card-foot {
+  padding: 10px var(--s-4);
+  border-top: 1px solid var(--rule);
+  background: var(--bg-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+
 /* Narrow-Viewport Responsiveness (<= 640px): Split-diff stacking & zero horizontal overflow */
 @media (max-width: 640px) {
   .grid-2,
   .grid-cards,
-  .wt-grid {
+  .wt-grid,
+  .race-grid,
+  .bp-patch-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .plan-subtask-top,
+  .plan-subtask-meta {
     grid-template-columns: 1fr;
   }
 

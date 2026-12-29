@@ -192,3 +192,98 @@ func TestPlanStudio_WaveGroupingDisplay(t *testing.T) {
 		t.Errorf("cyclic waves = %v (max=%d), expected 2 bounded wave entries", waves, maxW)
 	}
 }
+
+func TestPlanStudio_SaveCommandWritesPlanArtifact(t *testing.T) {
+	repoDir := t.TempDir()
+	initial := engine.Plan{
+		Subtasks: []engine.SubtaskSpec{
+			{ID: "s1", Title: "Audit auth", Prompt: "Initial prompt", FilesTouched: []string{"internal/auth.go"}},
+			{ID: "s2", Title: "Write tests", Prompt: "Add unit tests", Needs: []string{"s1"}},
+		},
+	}
+
+	script := strings.Join([]string{
+		"w s1=codex",
+		"e s1=Verify JWT signature and expiry strictly",
+		"g s2=go test -race ./...",
+		"s studio-edited-auth",
+		"y",
+	}, "\n") + "\n"
+
+	var errw bytes.Buffer
+	got, savedPath, err := RunPlanStudioWithOptions(context.Background(), strings.NewReader(script), &errw, initial, PlanStudioOptions{
+		DefaultWorker: "claude",
+		Available:     []string{"claude", "codex"},
+		RepoDir:       repoDir,
+		Goal:          "Harden JWT auth",
+	})
+	if err != nil {
+		t.Fatalf("RunPlanStudioWithOptions: %v", err)
+	}
+	wantPath := filepath.Join(repoDir, ".uta", "plans", "studio-edited-auth.md")
+	if savedPath != wantPath {
+		t.Fatalf("savedPath = %q, want %q\noutput:\n%s", savedPath, wantPath, errw.String())
+	}
+	if len(got.Subtasks) != 2 || got.Subtasks[0].Worker != "codex" {
+		t.Fatalf("unexpected edited plan: %+v", got)
+	}
+	if !strings.Contains(errw.String(), "saved plan artifact -> "+wantPath) {
+		t.Errorf("expected save confirmation in studio output:\n%s", errw.String())
+	}
+
+	loaded, err := engine.LoadPlanArtifact(savedPath)
+	if err != nil {
+		t.Fatalf("LoadPlanArtifact(%s): %v", savedPath, err)
+	}
+	if loaded.Slug != "studio-edited-auth" || loaded.Goal != "Harden JWT auth" {
+		t.Errorf("loaded metadata mismatch: %+v", loaded)
+	}
+	if len(loaded.Subtasks) != 2 {
+		t.Fatalf("loaded subtasks = %d, want 2", len(loaded.Subtasks))
+	}
+	if loaded.Subtasks[0].Worker != "codex" || loaded.Subtasks[0].Prompt != "Verify JWT signature and expiry strictly" {
+		t.Errorf("loaded s1 mismatch: %+v", loaded.Subtasks[0])
+	}
+	if loaded.Subtasks[1].Gate == nil || loaded.Subtasks[1].Gate.Cmd != "go test -race ./..." {
+		t.Errorf("loaded s2 gate mismatch: %+v", loaded.Subtasks[1].Gate)
+	}
+	if len(loaded.VerifyCommands) != 1 || loaded.VerifyCommands[0] != "go test -race ./..." {
+		t.Errorf("expected gate command surfaced in VerifyCommands, got %v", loaded.VerifyCommands)
+	}
+}
+
+func TestPlanStudio_SaveCommandRejectsTraversalAndHelperWorks(t *testing.T) {
+	repoDir := t.TempDir()
+	initial := engine.Plan{
+		Subtasks: []engine.SubtaskSpec{
+			{ID: "s1", Title: "Build feature", Prompt: "Implement feature"},
+		},
+	}
+
+	var errw bytes.Buffer
+	_, savedPath, err := RunPlanStudioWithOptions(context.Background(), strings.NewReader("save ../../evil\ny\n"), &errw, initial, PlanStudioOptions{
+		DefaultWorker: "claude",
+		Available:     []string{"claude"},
+		RepoDir:       repoDir,
+		Goal:          "Safe goal",
+	})
+	if err != nil {
+		t.Fatalf("RunPlanStudioWithOptions: %v", err)
+	}
+	if savedPath != "" {
+		t.Errorf("expected empty savedPath after rejected traversal, got %q", savedPath)
+	}
+	if !strings.Contains(errw.String(), "save error:") {
+		t.Errorf("expected save error diagnostic in studio output:\n%s", errw.String())
+	}
+
+	// Standalone helper SavePlanStudioDAG writes `.uta/plans/<slug>.md`.
+	path, art, err := SavePlanStudioDAG(repoDir, "", "Exported Studio Plan", "claude", initial)
+	if err != nil {
+		t.Fatalf("SavePlanStudioDAG: %v", err)
+	}
+	wantPath := filepath.Join(repoDir, ".uta", "plans", "exported-studio-plan.md")
+	if path != wantPath || art.Slug != "exported-studio-plan" {
+		t.Fatalf("SavePlanStudioDAG path=%q slug=%q, want %q", path, art.Slug, wantPath)
+	}
+}

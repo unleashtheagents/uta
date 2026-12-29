@@ -185,9 +185,11 @@ function openSpanDrawer(span, onFork) {
   });
 }
 
-function buildDAGSvg(graph, onNodeClick) {
+function buildDAGSvg(graph, onNodeClick, opts = {}) {
   const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
   const edges = Array.isArray(graph?.edges) ? graph.edges : [];
+  const pauseBeforeSet = opts?.pauseBeforeSet instanceof Set ? opts.pauseBeforeSet : new Set();
+  const patchedSpecSet = opts?.patchedSpecSet instanceof Set ? opts.patchedSpecSet : new Set();
   if (!nodes.length) {
     return emptyState('No DAG nodes', 'This session has no subtasks recorded yet.');
   }
@@ -281,14 +283,19 @@ function buildDAGSvg(graph, onNodeClick) {
     const tone = statusTone(statusStr);
     const color = statusColorVar(statusStr);
     const specText = n.spec_id ? String(n.spec_id) : '';
+    const specKey = specText || String(n.id);
+    const isBp = pauseBeforeSet.has(specKey);
+    const isPatched = patchedSpecSet.has(specKey);
     const rawLabel = String(n.title || n.label || specText || shortID(n.id));
     const maxChars = specText ? Math.max(10, 23 - Math.min(specText.length, 10)) : 23;
     const label = rawLabel.length > maxChars ? rawLabel.slice(0, maxChars - 1) + '…' : rawLabel;
     const clipId = `dag-clip-${String(n.id).replace(/[^a-zA-Z0-9_-]/g, '')}`;
     const clipW = specText ? Math.max(76, nodeW - 28 - Math.min(specText.length * 6.4, 72)) : nodeW - 24;
     const sub = `${n.worker || 'uta'} · ${statusStr}`;
+    const extraCls = `${isBp ? ' has-breakpoint' : ''}${isPatched ? ' has-patch' : ''}`;
+    const markers = [isBp ? '⏸' : '', isPatched ? '✎' : ''].filter(Boolean).join(' ');
     const g = svgEl('g', {
-      class: `dag-node dag-status-${tone}`,
+      class: `dag-node dag-status-${tone}${extraCls}`,
       'data-node-id': String(n.id),
       'data-spec-id': specText,
       'data-status': statusStr,
@@ -296,17 +303,18 @@ function buildDAGSvg(graph, onNodeClick) {
       cursor: 'pointer',
       tabindex: '0',
       role: 'button',
-      'aria-label': `${rawLabel} (${statusStr})`,
+      'aria-label': `${rawLabel} (${statusStr})${isBp ? ', breakpoint armed' : ''}${isPatched ? ', patched' : ''}`,
     }, [
       svgEl('clipPath', { id: clipId }, [
         svgEl('rect', { x: 12, y: 0, width: clipW.toFixed(1), height: nodeH }),
       ]),
-      svgEl('rect', { class: 'dag-node-box', width: nodeW, height: nodeH, rx: 6, fill: 'var(--bg-2)', stroke: color, 'stroke-width': 1.4 }),
+      svgEl('rect', { class: 'dag-node-box', width: nodeW, height: nodeH, rx: 6, fill: 'var(--bg-2)', stroke: isBp ? 'var(--warn)' : color, 'stroke-width': isBp || isPatched ? 2 : 1.4 }),
       svgEl('rect', { class: 'dag-node-stripe', width: 4, height: nodeH, rx: 2, fill: color }),
       svgEl('text', { x: 14, y: 24, 'clip-path': `url(#${clipId})`, fill: 'var(--ink)', 'font-size': 12, 'font-weight': 500, 'font-family': 'var(--sans)', text: label }),
       svgEl('text', { class: 'dag-node-sub', x: 14, y: 42, fill: 'var(--ink-3)', 'font-size': 10.5, 'font-family': 'var(--mono)', text: sub }),
       specText ? svgEl('text', { x: nodeW - 10, y: 18, fill: 'var(--ink-4)', 'font-size': 9.5, 'font-family': 'var(--mono)', 'text-anchor': 'end', text: specText.length > 12 ? specText.slice(0, 11) + '…' : specText }) : null,
-      svgEl('title', { class: 'dag-node-title', text: `${n.title || n.id}\nStatus: ${statusStr}\nWorker: ${n.worker || '—'}` }),
+      markers ? svgEl('text', { x: nodeW - 10, y: 44, fill: isBp ? 'var(--warn)' : 'var(--accent)', 'font-size': 10.5, 'font-family': 'var(--mono)', 'text-anchor': 'end', text: markers }) : null,
+      svgEl('title', { class: 'dag-node-title', text: `${n.title || n.id}\nStatus: ${statusStr}\nWorker: ${n.worker || '—'}${isBp ? '\nBreakpoint: pause before node' : ''}${isPatched ? '\nCounterfactual patch staged' : ''}\nClick to inspect/patch or toggle breakpoint` }),
     ]);
     g.addEventListener('click', () => onNodeClick(n));
     g.addEventListener('keydown', (e) => {
@@ -354,6 +362,448 @@ export async function mount(root, ctx, initialParam = '') {
   let steerNote = '';
   let steerBusy = false;
   let steerStatus = null;
+
+  // Plan Studio state (awaiting_plan_approval)
+  let planStudioData = null;
+  let planStudioLoading = false;
+  let planStudioError = '';
+  let planStudioBusy = false;
+  let planDraftSubtasks = [];
+  let planGlobalComment = '';
+  let planLoadedForId = '';
+
+  // Live Breakpoint state (awaiting_breakpoint)
+  let breakpointData = null;
+  let breakpointBusy = false;
+  let breakpointError = '';
+  let bpPromptDraft = '';
+  let bpOutputSpec = '';
+  let bpOutputDraft = '';
+  let bpWhiteboardDraft = '';
+  let bpLastPausedKey = '';
+
+  // Staged counterfactual state patches & node breakpoints (for DAG inspector + Fork drawer)
+  let stagedPatches = { subtask_outputs: {}, subtask_prompts: {}, whiteboard_kv: {} };
+  let stagedPauseBefore = new Set();
+
+  const resetStagedCounterfactual = () => {
+    stagedPatches = { subtask_outputs: {}, subtask_prompts: {}, whiteboard_kv: {} };
+    stagedPauseBefore = new Set();
+  };
+
+  const countStagedPatches = () => (
+    Object.keys(stagedPatches.subtask_outputs).length +
+    Object.keys(stagedPatches.subtask_prompts).length +
+    Object.keys(stagedPatches.whiteboard_kv).length
+  );
+
+  const getPatchedSpecSet = () => {
+    const out = new Set();
+    for (const k of Object.keys(stagedPatches.subtask_outputs)) out.add(k);
+    for (const k of Object.keys(stagedPatches.subtask_prompts)) out.add(k);
+    return out;
+  };
+
+  const buildCleanStatePatches = () => {
+    const out = {};
+    if (Object.keys(stagedPatches.subtask_outputs).length) {
+      out.subtask_outputs = { ...stagedPatches.subtask_outputs };
+    }
+    if (Object.keys(stagedPatches.subtask_prompts).length) {
+      out.subtask_prompts = { ...stagedPatches.subtask_prompts };
+    }
+    if (Object.keys(stagedPatches.whiteboard_kv).length) {
+      out.whiteboard_kv = { ...stagedPatches.whiteboard_kv };
+    }
+    return Object.keys(out).length ? out : null;
+  };
+
+  const parseWhiteboardLines = (rawText) => {
+    const out = {};
+    const lines = String(rawText || '').split('\n');
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) continue;
+      const eq = line.indexOf('=');
+      if (eq <= 0) continue;
+      const k = line.slice(0, eq).trim();
+      const v = line.slice(eq + 1).trim();
+      if (k) out[k] = v;
+    }
+    return out;
+  };
+
+  const loadPlanStudio = async (id, { force = false } = {}) => {
+    if (!id) return;
+    if (!force && planLoadedForId === id && planStudioData) return;
+    planStudioLoading = true;
+    planStudioError = '';
+    try {
+      const res = await api.runPlan(id);
+      if (id !== selectedId) return;
+      planStudioData = res;
+      planLoadedForId = id;
+      planDraftSubtasks = (Array.isArray(res?.subtasks) ? res.subtasks : []).map((st, idx) => ({
+        id: st.id || `s${idx + 1}`,
+        title: st.title || st.id || `s${idx + 1}`,
+        description: st.description || st.prompt || '',
+        worker: st.worker || res.default_worker || '',
+        needsText: Array.isArray(st.needs) ? st.needs.join(', ') : '',
+        verify_cmd: st.verify_cmd || '',
+        retry_gate: Boolean(st.retry_gate),
+        comment: '',
+      }));
+      planGlobalComment = '';
+    } catch (err) {
+      if (id !== selectedId) return;
+      if (err?.status === 404) {
+        planStudioData = null;
+        planLoadedForId = '';
+        planDraftSubtasks = [];
+      } else {
+        planStudioError = extractErrMessage(err, 'Could not load pending plan');
+      }
+    } finally {
+      if (id === selectedId) {
+        planStudioLoading = false;
+        renderDetail(true);
+      }
+    }
+  };
+
+  const submitPlanDecision = async (action) => {
+    if (!selectedId || planStudioBusy) return;
+    const targetId = selectedId;
+    planStudioBusy = true;
+    planStudioError = '';
+    renderDetail(true);
+    try {
+      const payload = { action };
+      if (action === 'approve') {
+        payload.subtasks = planDraftSubtasks.map((row) => {
+          const needs = String(row.needsText || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const item = {
+            id: String(row.id || '').trim(),
+            title: String(row.title || '').trim(),
+            description: String(row.description || '').trim(),
+            worker: String(row.worker || '').trim(),
+            needs,
+            verify_cmd: String(row.verify_cmd || '').trim(),
+            retry_gate: Boolean(row.retry_gate),
+          };
+          const cBody = String(row.comment || '').trim();
+          if (cBody) {
+            item.comments = [{ subtask_id: item.id, body: cBody }];
+          }
+          return item;
+        });
+        const gComment = String(planGlobalComment || '').trim();
+        if (gComment) {
+          payload.comments = [{ body: gComment }];
+        }
+      }
+      await api.runPlanDecision(targetId, payload);
+      if (targetId !== selectedId) return;
+      planStudioData = null;
+      planLoadedForId = '';
+      planDraftSubtasks = [];
+      planGlobalComment = '';
+      toast(action === 'approve' ? 'Plan approved — executing DAG' : 'Plan cancelled', action === 'approve' ? 'ok' : 'warn');
+      await Promise.all([
+        ctx.refreshBase?.(),
+        ctx.refreshActiveRuns?.(),
+      ]);
+      loadSession(targetId, { preserveScroll: true });
+    } catch (err) {
+      if (targetId !== selectedId) return;
+      planStudioError = extractErrMessage(err, `Plan ${action} failed`);
+      toast(`Plan ${action} failed: ${planStudioError}`, 'err', 4200);
+    } finally {
+      planStudioBusy = false;
+      if (targetId === selectedId) renderDetail(true);
+    }
+  };
+
+  const loadBreakpointState = async (id) => {
+    if (!id) return;
+    try {
+      const res = await api.runBreakpoint(id);
+      if (id !== selectedId) return;
+      breakpointData = res;
+      if (Array.isArray(res?.pause_before) && res.pause_before.length) {
+        for (const sid of res.pause_before) stagedPauseBefore.add(String(sid));
+      }
+      if (res?.active && res?.breakpoint) {
+        const key = `${id}::${res.breakpoint.spec_id}::${res.breakpoint.paused_at || ''}`;
+        if (key !== bpLastPausedKey) {
+          bpLastPausedKey = key;
+          bpPromptDraft = res.breakpoint.prompt || '';
+          const prior = Array.isArray(res.breakpoint.prior_outcomes) ? res.breakpoint.prior_outcomes : [];
+          bpOutputSpec = prior[0]?.ID || prior[0]?.id || '';
+          bpOutputDraft = prior[0]?.Result || prior[0]?.result || '';
+          bpWhiteboardDraft = '';
+          breakpointError = '';
+        }
+      }
+      renderDetail(true);
+    } catch {
+      // ignore 404/transient error for non-breakpoint sessions
+    }
+  };
+
+  const submitBreakpointDecision = async (action) => {
+    if (!selectedId || breakpointBusy) return;
+    const targetId = selectedId;
+    breakpointBusy = true;
+    breakpointError = '';
+    renderDetail(true);
+    try {
+      const payload = { action };
+      if (action === 'continue') {
+        const sp = {};
+        const specId = breakpointData?.breakpoint?.spec_id || '';
+        const origPrompt = breakpointData?.breakpoint?.prompt || '';
+        if (specId && bpPromptDraft.trim() && bpPromptDraft.trim() !== origPrompt.trim()) {
+          sp.subtask_prompts = { [specId]: bpPromptDraft.trim() };
+        }
+        if (bpOutputSpec && bpOutputDraft.trim()) {
+          const prior = Array.isArray(breakpointData?.breakpoint?.prior_outcomes) ? breakpointData.breakpoint.prior_outcomes : [];
+          const match = prior.find((o) => (o.ID || o.id) === bpOutputSpec);
+          const origOut = match ? (match.Result || match.result || '') : '';
+          if (bpOutputDraft !== origOut) {
+            sp.subtask_outputs = { [bpOutputSpec]: bpOutputDraft };
+          }
+        }
+        const wb = parseWhiteboardLines(bpWhiteboardDraft);
+        if (Object.keys(wb).length) {
+          sp.whiteboard_kv = wb;
+        }
+        if (Object.keys(sp).length) {
+          payload.state_patches = sp;
+        }
+      }
+      await api.runBreakpointAction(targetId, payload);
+      if (targetId !== selectedId) return;
+      breakpointData = null;
+      bpLastPausedKey = '';
+      toast(action === 'continue' ? 'Breakpoint resumed' : 'Run aborted at breakpoint', action === 'continue' ? 'ok' : 'warn');
+      await Promise.all([
+        ctx.refreshBase?.(),
+        ctx.refreshActiveRuns?.(),
+      ]);
+      loadSession(targetId, { preserveScroll: true });
+    } catch (err) {
+      if (targetId !== selectedId) return;
+      breakpointError = extractErrMessage(err, `Breakpoint ${action} failed`);
+      toast(`Breakpoint ${action} failed: ${breakpointError}`, 'err', 4000);
+    } finally {
+      breakpointBusy = false;
+      if (targetId === selectedId) renderDetail(true);
+    }
+  };
+
+  const toggleNodeBreakpoint = async (specID, armed) => {
+    const clean = String(specID || '').trim();
+    if (!clean) return;
+    if (armed) stagedPauseBefore.add(clean);
+    else stagedPauseBefore.delete(clean);
+    if (selectedId && isRunActive(selectedId)) {
+      try {
+        await api.runBreakpointAction(selectedId, {
+          action: armed ? 'add' : 'remove',
+          spec_id: clean,
+        });
+        toast(armed ? `Live breakpoint armed before ${clean}` : `Live breakpoint cleared for ${clean}`, 'ok', 2200);
+      } catch (err) {
+        toast(`Could not update live breakpoint: ${extractErrMessage(err)}`, 'warn', 3200);
+      }
+    } else {
+      toast(armed ? `Breakpoint staged before ${clean} (applies on fork)` : `Breakpoint removed for ${clean}`, 'info', 2000);
+    }
+    if (activeTab === 'dag') renderDetailBody(true);
+  };
+
+  const openNodeInspectorDrawer = (node, span) => {
+    const specKey = String(node?.spec_id || span?.spec_id || node?.id || span?.id || '').trim();
+    const title = span?.title || node?.title || shortID(specKey);
+    const worker = span?.worker || node?.worker || '—';
+    const status = span?.status || node?.status || 'pending';
+    const origOutput = span?.result_text || '';
+    const origPrompt = span?.prompt || '';
+
+    const bpCheck = el('input', {
+      type: 'checkbox',
+      checked: stagedPauseBefore.has(specKey),
+    });
+    bpCheck.addEventListener('change', () => {
+      toggleNodeBreakpoint(specKey, bpCheck.checked);
+    });
+
+    const outTa = el('textarea', {
+      class: 'textarea',
+      value: Object.prototype.hasOwnProperty.call(stagedPatches.subtask_outputs, specKey)
+        ? stagedPatches.subtask_outputs[specKey]
+        : origOutput,
+      placeholder: 'Override this node’s output for counterfactual fork replay…',
+    });
+    const outStatusBadge = el('span', {
+      class: Object.prototype.hasOwnProperty.call(stagedPatches.subtask_outputs, specKey) ? 'badge badge-accent' : 'badge',
+      text: Object.prototype.hasOwnProperty.call(stagedPatches.subtask_outputs, specKey) ? 'output patched' : 'unmodified',
+    });
+
+    const promptTa = el('textarea', {
+      class: 'textarea',
+      value: Object.prototype.hasOwnProperty.call(stagedPatches.subtask_prompts, specKey)
+        ? stagedPatches.subtask_prompts[specKey]
+        : origPrompt,
+      placeholder: 'Override this downstream node’s prompt instructions (keeps DAG intact without full replan)…',
+    });
+    const promptStatusBadge = el('span', {
+      class: Object.prototype.hasOwnProperty.call(stagedPatches.subtask_prompts, specKey) ? 'badge badge-accent' : 'badge',
+      text: Object.prototype.hasOwnProperty.call(stagedPatches.subtask_prompts, specKey) ? 'prompt patched' : 'unmodified',
+    });
+
+    const kv = el('div', { class: 'detail-kv' }, [
+      el('div', { class: 'detail-k', text: 'Spec ID' }),
+      el('div', { class: 'detail-v mono', text: specKey || '—' }),
+      el('div', { class: 'detail-k', text: 'Subtask ID' }),
+      el('div', { class: 'detail-v mono', text: span?.id || node?.id || '—' }),
+      el('div', { class: 'detail-k', text: 'Worker' }),
+      el('div', { class: 'detail-v mono', text: worker }),
+      el('div', { class: 'detail-k', text: 'Status' }),
+      el('div', { class: 'detail-v' }, [badge(status)]),
+      Array.isArray(node?.needs) && node.needs.length ? el('div', { class: 'detail-k', text: 'Needs' }) : null,
+      Array.isArray(node?.needs) && node.needs.length ? el('div', { class: 'detail-v mono', text: node.needs.join(', ') }) : null,
+      span ? el('div', { class: 'detail-k', text: 'Duration' }) : null,
+      span ? el('div', { class: 'detail-v mono', text: `${fmtDuration(span.duration_ms)} (+${fmtDuration(span.offset_ms)})` }) : null,
+      span ? el('div', { class: 'detail-k', text: 'Usage' }) : null,
+      span ? el('div', { class: 'detail-v mono', text: `${fmtTokens(span.tokens_in)} in · ${fmtTokens(span.tokens_out)} out · ${fmtUSD(span.usd_cents)}` }) : null,
+    ]);
+
+    const events = Array.isArray(span?.events) ? span.events : [];
+
+    openDrawer({
+      eyebrow: `DAG NODE · ${specKey}`,
+      title,
+      body: el('div', null, [
+        kv,
+        el('div', { class: 'patch-section' }, [
+          el('div', { class: 'flex items-center justify-between gap-2 wrap mb-2' }, [
+            el('span', { class: 'mono text-xs text-warn', text: 'NODE BREAKPOINT' }),
+            badge(isRunActive(selectedId) ? 'live + fork' : 'fork checkpoint', 'warn'),
+          ]),
+          el('label', { class: 'check-row' }, [
+            bpCheck,
+            el('span', { text: `Pause before node ${specKey} executes` }),
+          ]),
+        ]),
+        el('div', { class: 'patch-section' }, [
+          el('div', { class: 'flex items-center justify-between gap-2 wrap mb-2' }, [
+            el('span', { class: 'mono text-xs text-accent', text: 'COUNTERFACTUAL OUTPUT PATCH' }),
+            outStatusBadge,
+          ]),
+          outTa,
+          el('div', { class: 'flex items-center gap-2 mt-2 wrap' }, [
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-primary',
+              text: 'Stage Output Patch',
+              onClick: () => {
+                stagedPatches.subtask_outputs[specKey] = outTa.value;
+                outStatusBadge.className = 'badge badge-accent';
+                outStatusBadge.textContent = 'output patched';
+                toast(`Staged counterfactual output for ${specKey}`, 'ok', 2200);
+                if (activeTab === 'dag') renderDetailBody(true);
+              },
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm',
+              text: 'Clear Patch',
+              onClick: () => {
+                delete stagedPatches.subtask_outputs[specKey];
+                outTa.value = origOutput;
+                outStatusBadge.className = 'badge';
+                outStatusBadge.textContent = 'unmodified';
+                toast(`Cleared output patch for ${specKey}`, 'info', 1800);
+                if (activeTab === 'dag') renderDetailBody(true);
+              },
+            }),
+          ]),
+        ]),
+        el('div', { class: 'patch-section' }, [
+          el('div', { class: 'flex items-center justify-between gap-2 wrap mb-2' }, [
+            el('span', { class: 'mono text-xs text-accent', text: 'DOWNSTREAM PROMPT PATCH' }),
+            promptStatusBadge,
+          ]),
+          promptTa,
+          el('div', { class: 'flex items-center gap-2 mt-2 wrap' }, [
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-primary',
+              text: 'Stage Prompt Patch',
+              onClick: () => {
+                const v = promptTa.value.trim();
+                if (!v) {
+                  toast('Prompt patch cannot be empty', 'warn', 2400);
+                  return;
+                }
+                stagedPatches.subtask_prompts[specKey] = v;
+                promptStatusBadge.className = 'badge badge-accent';
+                promptStatusBadge.textContent = 'prompt patched';
+                toast(`Staged prompt override for ${specKey}`, 'ok', 2200);
+                if (activeTab === 'dag') renderDetailBody(true);
+              },
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm',
+              text: 'Clear Patch',
+              onClick: () => {
+                delete stagedPatches.subtask_prompts[specKey];
+                promptTa.value = origPrompt;
+                promptStatusBadge.className = 'badge';
+                promptStatusBadge.textContent = 'unmodified';
+                toast(`Cleared prompt patch for ${specKey}`, 'info', 1800);
+                if (activeTab === 'dag') renderDetailBody(true);
+              },
+            }),
+          ]),
+        ]),
+        el('div', { class: 'mb-3' }, [
+          el('button', {
+            type: 'button',
+            class: 'btn btn-mint btn-sm',
+            text: `Fork through ${specKey} (with staged patches) →`,
+            onClick: () => {
+              closeDrawer();
+              openForkDrawer(span?.id || specKey);
+            },
+          }),
+        ]),
+        span?.error ? el('div', { class: 'mb-3' }, [
+          el('div', { class: 'mono text-xs text-hot mb-2', text: 'ERROR' }),
+          el('pre', { class: 'code-block', text: span.error }),
+        ]) : null,
+        el('div', { class: 'mono text-xs muted mb-2', text: `EVENTS (${events.length})` }),
+        events.length
+          ? el('div', { class: 'transcript-feed' }, events.map((ev) =>
+            el('div', {
+              class: 'tr-row',
+              onClick: () => openEventDrawer(ev, `${ev.kind} · seq ${ev.seq}`),
+            }, [
+              el('span', { class: 'tr-seq', text: `#${ev.seq}` }),
+              el('span', { class: 'tr-kind', text: ev.kind }),
+              el('span', { class: 'tr-text', text: summarizePayload(ev) }),
+            ])
+          ))
+          : el('div', { class: 'muted text-xs', text: 'No events attached to this node.' }),
+      ]),
+    });
+  };
 
   const submitSteer = async ({ note = '', pauseAfterWave = false } = {}) => {
     if (!selectedId || steerBusy) return;
@@ -616,12 +1066,124 @@ export async function mount(root, ctx, initialParam = '') {
           el('div', { class: 'flex items-center gap-2 wrap' }, [
             el('span', { class: 'mono text-xs text-accent', text: String(idText) }),
             el('span', { class: 'text-sm', text: String(titleText) }),
+            item.patched ? badge('output patched', 'accent') : null,
+            item.patched_prompt ? badge('prompt patched', 'accent') : null,
           ]),
           el('div', { class: 'mono text-xs muted', text: metaParts.join(' · ') }),
         ]),
         badge(tagLabel, tone),
       ]);
     }));
+
+    // Counterfactual State Patches & Breakpoints editor inside Fork drawer
+    const specChoices = [...new Set([
+      ...spans.map((sp) => sp.spec_id || shortID(sp.id)),
+      ...(Array.isArray(graphData?.nodes) ? graphData.nodes.map((n) => n.spec_id || shortID(n.id)) : []),
+    ].filter(Boolean))];
+
+    const patchSummaryHost = el('div');
+    const bpChipsHost = el('div', { class: 'patch-bp-chips' });
+
+    const renderBreakpointChips = () => {
+      if (!specChoices.length) {
+        replace(bpChipsHost, el('span', { class: 'text-xs muted', text: 'No DAG spec IDs available.' }));
+        return;
+      }
+      replace(bpChipsHost, ...specChoices.map((sid) => {
+        const armed = stagedPauseBefore.has(sid);
+        const cb = el('input', { type: 'checkbox', checked: armed });
+        cb.addEventListener('change', () => {
+          if (cb.checked) stagedPauseBefore.add(sid);
+          else stagedPauseBefore.delete(sid);
+          renderBreakpointChips();
+          if (activeTab === 'dag') renderDetailBody(true);
+        });
+        return el('label', { class: `patch-bp-chip mono${armed ? ' is-armed' : ''}` }, [
+          cb,
+          el('span', { text: sid }),
+        ]);
+      }));
+    };
+    renderBreakpointChips();
+
+    const patchKindSel = el('select', { class: 'select' }, [
+      el('option', { value: 'subtask_outputs', text: 'Subtask Output Override' }),
+      el('option', { value: 'subtask_prompts', text: 'Subtask Prompt Override' }),
+      el('option', { value: 'whiteboard_kv', text: 'Whiteboard KV Override' }),
+    ]);
+    const patchTargetInput = el('input', {
+      type: 'text',
+      class: 'input mono',
+      placeholder: specChoices[0] ? `spec_id (e.g. ${specChoices[0]})` : 'spec_id or key',
+      value: matchedInitial?.spec_id || specChoices[0] || '',
+    });
+    const patchValInput = el('textarea', {
+      class: 'textarea',
+      placeholder: 'Replacement output, prompt text, or whiteboard value…',
+    });
+
+    const renderStagedPatchList = () => {
+      const entries = [];
+      for (const [k, v] of Object.entries(stagedPatches.subtask_outputs)) {
+        entries.push({ kind: 'subtask_outputs', label: 'output', key: k, val: v });
+      }
+      for (const [k, v] of Object.entries(stagedPatches.subtask_prompts)) {
+        entries.push({ kind: 'subtask_prompts', label: 'prompt', key: k, val: v });
+      }
+      for (const [k, v] of Object.entries(stagedPatches.whiteboard_kv)) {
+        entries.push({ kind: 'whiteboard_kv', label: 'whiteboard', key: k, val: v });
+      }
+      if (!entries.length) {
+        replace(patchSummaryHost, el('div', { class: 'text-xs muted mb-2', text: 'No counterfactual state patches staged. Add an override below or click any DAG node.' }));
+        return;
+      }
+      replace(patchSummaryHost, el('div', { class: 'patch-entry-list' }, entries.map((ent) =>
+        el('div', { class: 'patch-entry-row' }, [
+          el('div', { class: 'min-w-0' }, [
+            el('div', { class: 'flex items-center gap-2 wrap' }, [
+              badge(ent.label, 'accent'),
+              el('span', { class: 'mono text-xs cell-primary', text: ent.key }),
+            ]),
+            el('div', { class: 'mono text-xs muted truncate', text: String(ent.val).slice(0, 120) }),
+          ]),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-sm',
+            text: 'Remove',
+            onClick: () => {
+              delete stagedPatches[ent.kind][ent.key];
+              renderStagedPatchList();
+              if (activeTab === 'dag') renderDetailBody(true);
+            },
+          }),
+        ])
+      )));
+    };
+    renderStagedPatchList();
+
+    const addPatchBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-sm',
+      text: '+ Add State Patch',
+      onClick: () => {
+        const kind = patchKindSel.value;
+        const key = patchTargetInput.value.trim();
+        const val = patchValInput.value;
+        if (!key) {
+          toast('Enter a spec_id or key for the patch', 'warn', 2400);
+          return;
+        }
+        if (kind === 'subtask_prompts' && !val.trim()) {
+          toast('Subtask prompt override cannot be empty', 'warn', 2400);
+          return;
+        }
+        stagedPatches[kind][key] = val;
+        patchValInput.value = '';
+        renderStagedPatchList();
+        if (activeTab === 'dag') renderDetailBody(true);
+        toast(`Added ${kind} patch for ${key}`, 'ok', 2000);
+      },
+    });
 
     submitBtn.addEventListener('click', async () => {
       const isDryRun = dryRunCheck.checked;
@@ -642,6 +1204,13 @@ export async function mount(root, ctx, initialParam = '') {
         } else if (chosenVal) {
           payload.subtask_id = chosenVal;
           payload.through_spec_id = chosenVal;
+        }
+        const patchesObj = buildCleanStatePatches();
+        if (patchesObj) {
+          payload.state_patches = patchesObj;
+        }
+        if (stagedPauseBefore.size > 0) {
+          payload.pause_before = [...stagedPauseBefore];
         }
         if (!isDryRun) {
           payload.execute = execCheck.checked;
@@ -676,12 +1245,16 @@ export async function mount(root, ctx, initialParam = '') {
 
           const effectiveGoal = res.rerun_goal || res.goal || goalInput.value.trim() || sess.goal || '';
           const goalChanged = Boolean(goalInput.value.trim() && sess.goal && goalInput.value.trim() !== String(sess.goal).trim());
+          const patchCount = Array.isArray(res.patch_records) ? res.patch_records.length : 0;
+          const bpList = Array.isArray(res.pause_before) ? res.pause_before : [];
 
           replace(resultBox, el('div', { class: 'fork-preview' }, [
             el('div', { class: 'fork-preview-head' }, [
               badge('dry-run preview', 'accent'),
               badge(`reuse ${preserved.length}`, 'ok'),
               badge(`re-run ${rerun.length}`, rerun.length ? 'warn' : 'default'),
+              patchCount ? badge(`${patchCount} patch${patchCount === 1 ? '' : 'es'}`, 'accent') : null,
+              bpList.length ? badge(`pause: ${bpList.join(', ')}`, 'warn') : null,
               res.worker ? badge(res.worker, 'info') : null,
               res.through_spec_id ? badge(`through ${res.through_spec_id}`, 'default') : null,
             ]),
@@ -697,7 +1270,7 @@ export async function mount(root, ctx, initialParam = '') {
             ]),
             el('div', { class: 'fork-preview-section' }, [
               el('div', { class: 'fork-preview-title mono text-xs text-warn', text: `RE-RUN SUBTASKS (${rerun.length})` }),
-              goalChanged && !Array.isArray(res.rerun_subtasks) && !Array.isArray(res.rerun_specs) && rerun.length
+              goalChanged && !patchCount && !Array.isArray(res.rerun_subtasks) && !Array.isArray(res.rerun_specs) && rerun.length
                 ? el('div', { class: 'text-xs muted', text: 'Goal edited — the Director will replan remaining work rather than re-running old specs verbatim.' })
                 : null,
               rerun.length
@@ -717,11 +1290,14 @@ export async function mount(root, ctx, initialParam = '') {
         const statusLabel = res.status || (res.accepted ? 'accepted' : 'ok');
         const recoveredCount = res.recovered_subtasks ?? (Array.isArray(res.preserved_subtasks) ? res.preserved_subtasks.length : 0);
         const parentRef = res.forked_from || res.parent_session_id || '';
+        const patchCount = Array.isArray(res.patch_records) ? res.patch_records.length : 0;
         toast(`Fork created (${statusLabel})`, 'ok');
         const nodes = [
           el('div', { class: 'flex items-center gap-2 mb-2 wrap' }, [
             badge(statusLabel),
             el('span', { class: 'mono text-xs muted', text: `recovered ${recoveredCount} subtask(s)` }),
+            patchCount ? badge(`${patchCount} state patch${patchCount === 1 ? '' : 'es'} sealed`, 'accent') : null,
+            Array.isArray(res.pause_before) && res.pause_before.length ? badge(`pause: ${res.pause_before.join(', ')}`, 'warn') : null,
           ]),
         ];
         if (parentRef) {
@@ -775,11 +1351,23 @@ export async function mount(root, ctx, initialParam = '') {
         el('div', { class: 'field' }, [
           el('label', { class: 'field-label', text: 'Forked Goal' }),
           goalInput,
-          el('span', { class: 'field-hint', text: 'Keep the original goal to re-run remaining DAG subtasks, or edit to replan.' }),
+          el('span', { class: 'field-hint', text: 'Keep the original goal (or use state patches below) to preserve the DAG and re-run remaining nodes.' }),
         ]),
         el('div', { class: 'field' }, [
           el('label', { class: 'field-label', text: 'Worker Provider' }),
           workerSel,
+        ]),
+        el('div', { class: 'patch-section' }, [
+          el('div', { class: 'mono text-xs text-accent mb-2', text: 'COUNTERFACTUAL STATE PATCHES' }),
+          patchSummaryHost,
+          el('div', { class: 'field mb-2' }, [patchKindSel]),
+          el('div', { class: 'field mb-2' }, [patchTargetInput]),
+          el('div', { class: 'field mb-2' }, [patchValInput]),
+          addPatchBtn,
+        ]),
+        el('div', { class: 'patch-section' }, [
+          el('div', { class: 'mono text-xs text-warn mb-2', text: 'PAUSE BEFORE NODES (BREAKPOINTS)' }),
+          bpChipsHost,
         ]),
         el('div', { class: 'field' }, [
           el('label', { class: 'check-row' }, [
@@ -1178,13 +1766,41 @@ export async function mount(root, ctx, initialParam = '') {
       }
       const dagNode = buildDAGSvg(graphData, (node) => {
         const freshNode = (graphData?.nodes || []).find((n) => n.id === node.id) || node;
-        const span = (waterfallData?.spans || []).find((sp) => sp.id === freshNode.id);
-        if (span) openSpanDrawer(span, openForkDrawer);
-        else openEventDrawer({ kind: 'node', seq: freshNode.ord, payload: freshNode }, freshNode.title || shortID(freshNode.id));
+        const span = (waterfallData?.spans || []).find((sp) => sp.id === freshNode.id || (freshNode.spec_id && sp.spec_id === freshNode.spec_id));
+        openNodeInspectorDrawer(freshNode, span || null);
+      }, {
+        pauseBeforeSet: stagedPauseBefore,
+        patchedSpecSet: getPatchedSpecSet(),
       });
       dagWrapEl = dagNode.classList?.contains('dag-wrap') ? dagNode : null;
       dagRenderedSig = dagWrapEl ? dagTopologySignature(graphData) : '';
-      replace(bodyHost, dagNode);
+      const stagedCount = countStagedPatches();
+      const bpCount = stagedPauseBefore.size;
+      const stagedBar = (stagedCount > 0 || bpCount > 0) ? el('div', { class: 'dag-staged-bar' }, [
+        el('div', { class: 'flex items-center gap-2 wrap' }, [
+          stagedCount > 0 ? badge(`${stagedCount} state patch${stagedCount === 1 ? '' : 'es'} staged`, 'accent') : null,
+          bpCount > 0 ? badge(`breakpoints: ${[...stagedPauseBefore].join(', ')}`, 'warn') : null,
+        ]),
+        el('div', { class: 'flex items-center gap-2 wrap' }, [
+          el('button', {
+            type: 'button',
+            class: 'btn btn-sm btn-primary',
+            text: 'Fork with Patches →',
+            onClick: () => openForkDrawer(''),
+          }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-sm',
+            text: 'Clear Staged',
+            onClick: () => {
+              resetStagedCounterfactual();
+              renderDetailBody(true);
+            },
+          }),
+        ]),
+      ]) : null;
+      const dagHint = el('div', { class: 'mono text-xs muted mb-2', text: 'Click any DAG node to inspect/patch its output or prompt, or toggle a pre-node breakpoint.' });
+      replace(bodyHost, stagedBar, dagHint, dagNode);
       if (preserveScroll && dagWrapEl) {
         dagWrapEl.scrollLeft = prevDagScrollLeft;
         dagWrapEl.scrollTop = prevDagScrollTop;
@@ -1516,6 +2132,320 @@ export async function mount(root, ctx, initialParam = '') {
       ]);
     }
 
+    const renderPlanStudioPanel = (session) => {
+      const awaitingPlan = String(session?.status || '').toLowerCase() === 'awaiting_plan_approval' || Boolean(planStudioData);
+      if (!awaitingPlan) return null;
+      if (planStudioLoading && !planStudioData) {
+        return el('section', { class: 'plan-studio-panel', role: 'region', 'aria-label': 'Plan Studio' }, [
+          el('div', { class: 'plan-studio-head' }, [
+            el('div', { class: 'flex items-center gap-2' }, [
+              badge('awaiting_plan_approval', 'warn'),
+              el('span', { class: 'mono text-xs', text: 'PLAN STUDIO' }),
+            ]),
+          ]),
+          el('div', { class: 'plan-studio-body' }, [loadingState('Loading proposed DAG plan…')]),
+        ]);
+      }
+      if (!planStudioData) return null;
+
+      const availWorkers = [...new Set([
+        ...(Array.isArray(planStudioData.available_workers) ? planStudioData.available_workers : []),
+        planStudioData.default_worker || '',
+        ...(ctx.state.providers || []).filter((p) => p && p.available).map((p) => p.name),
+      ].filter(Boolean))];
+
+      const rows = planDraftSubtasks.map((row, idx) => {
+        const idInput = el('input', {
+          type: 'text',
+          class: 'input mono',
+          value: row.id,
+          placeholder: `s${idx + 1}`,
+          disabled: planStudioBusy,
+          'aria-label': `Subtask ${idx + 1} ID`,
+        });
+        idInput.addEventListener('input', () => { row.id = idInput.value; });
+
+        const titleInput = el('input', {
+          type: 'text',
+          class: 'input',
+          value: row.title,
+          placeholder: 'Short subtask title',
+          disabled: planStudioBusy,
+          'aria-label': `Subtask ${idx + 1} title`,
+        });
+        titleInput.addEventListener('input', () => { row.title = titleInput.value; });
+
+        const workerList = [...new Set([...availWorkers, row.worker].filter(Boolean))];
+        const workerSel = el('select', {
+          class: 'select',
+          disabled: planStudioBusy,
+          'aria-label': `Subtask ${idx + 1} worker`,
+        }, [
+          el('option', { value: '', text: `(default: ${planStudioData.default_worker || 'auto'})`, selected: !row.worker }),
+          ...workerList.map((w) => el('option', { value: w, text: w, selected: row.worker === w })),
+        ]);
+        workerSel.addEventListener('change', () => { row.worker = workerSel.value; });
+
+        const descTa = el('textarea', {
+          class: 'textarea plan-subtask-desc',
+          value: row.description,
+          placeholder: 'Subtask instructions / prompt…',
+          disabled: planStudioBusy,
+          'aria-label': `Subtask ${idx + 1} description`,
+        });
+        descTa.addEventListener('input', () => { row.description = descTa.value; });
+
+        const needsInput = el('input', {
+          type: 'text',
+          class: 'input mono',
+          value: row.needsText,
+          placeholder: 'needs (comma-separated, e.g. s1, s2)',
+          disabled: planStudioBusy,
+          'aria-label': `Subtask ${idx + 1} dependencies`,
+        });
+        needsInput.addEventListener('input', () => { row.needsText = needsInput.value; });
+
+        const verifyInput = el('input', {
+          type: 'text',
+          class: 'input mono',
+          value: row.verify_cmd,
+          placeholder: 'verify gate cmd (optional, e.g. go test ./...)',
+          disabled: planStudioBusy,
+          'aria-label': `Subtask ${idx + 1} verify command`,
+        });
+        verifyInput.addEventListener('input', () => { row.verify_cmd = verifyInput.value; });
+
+        const retryCheck = el('input', {
+          type: 'checkbox',
+          checked: Boolean(row.retry_gate),
+          disabled: planStudioBusy,
+        });
+        retryCheck.addEventListener('change', () => { row.retry_gate = retryCheck.checked; });
+
+        const commentInput = el('input', {
+          type: 'text',
+          class: 'input',
+          value: row.comment || '',
+          placeholder: 'Inline review comment for this node (ASI01-fenced on approve)…',
+          disabled: planStudioBusy,
+          'aria-label': `Subtask ${idx + 1} inline review comment`,
+        });
+        commentInput.addEventListener('input', () => { row.comment = commentInput.value; });
+
+        return el('div', { class: 'plan-subtask-card' }, [
+          el('div', { class: 'plan-subtask-top' }, [
+            idInput,
+            titleInput,
+            workerSel,
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-danger',
+              text: 'Drop',
+              disabled: planStudioBusy || planDraftSubtasks.length <= 1,
+              onClick: () => {
+                planDraftSubtasks.splice(idx, 1);
+                renderDetail(true);
+              },
+            }),
+          ]),
+          descTa,
+          el('div', { class: 'plan-subtask-meta' }, [
+            needsInput,
+            verifyInput,
+            el('label', { class: 'check-row text-xs' }, [
+              retryCheck,
+              el('span', { text: 'Retry on gate fail' }),
+            ]),
+          ]),
+          commentInput,
+        ]);
+      });
+
+      const globalCommentTa = el('textarea', {
+        class: 'textarea',
+        value: planGlobalComment,
+        placeholder: 'Optional plan-wide review comment appended (ASI01-fenced) to all subtasks…',
+        disabled: planStudioBusy,
+        'aria-label': 'Plan-wide review comment',
+      });
+      globalCommentTa.addEventListener('input', () => { planGlobalComment = globalCommentTa.value; });
+
+      return el('section', { class: 'plan-studio-panel', role: 'region', 'aria-label': 'Plan Studio' }, [
+        el('div', { class: 'plan-studio-head' }, [
+          el('div', { class: 'flex items-center gap-2 wrap' }, [
+            badge('awaiting_plan_approval', 'warn'),
+            el('span', { class: 'mono text-xs', text: 'PLAN STUDIO · REVIEW & EDIT DAG' }),
+            el('span', { class: 'mono text-xs muted', text: `${planDraftSubtasks.length} subtask${planDraftSubtasks.length === 1 ? '' : 's'}` }),
+          ]),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-sm',
+            text: '+ Add Subtask',
+            disabled: planStudioBusy,
+            onClick: () => {
+              const nextNum = planDraftSubtasks.length + 1;
+              let candidate = `s${nextNum}`;
+              const used = new Set(planDraftSubtasks.map((r) => r.id));
+              let k = nextNum;
+              while (used.has(candidate)) {
+                k += 1;
+                candidate = `s${k}`;
+              }
+              planDraftSubtasks.push({
+                id: candidate,
+                title: `Subtask ${candidate}`,
+                description: '',
+                worker: planStudioData.default_worker || '',
+                needsText: '',
+                verify_cmd: '',
+                retry_gate: false,
+                comment: '',
+              });
+              renderDetail(true);
+            },
+          }),
+        ]),
+        el('div', { class: 'plan-studio-body' }, [
+          planStudioError ? el('div', { class: 'diag-banner is-err' }, [
+            badge('validation error', 'hot'),
+            el('span', { class: 'text-sm', text: planStudioError }),
+          ]) : null,
+          ...rows,
+          el('div', { class: 'field mb-0' }, [
+            el('label', { class: 'field-label', text: 'Plan-wide Inline Review Comment (optional)' }),
+            globalCommentTa,
+          ]),
+        ]),
+        el('div', { class: 'plan-studio-foot' }, [
+          el('span', { class: 'mono text-xs muted', text: 'DAG acyclicity, worker names & ASI01 comment fencing validated on approve.' }),
+          el('div', { class: 'flex items-center gap-2 wrap' }, [
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-danger',
+              text: planStudioBusy ? 'Cancelling…' : 'Cancel Plan',
+              disabled: planStudioBusy,
+              onClick: () => submitPlanDecision('cancel'),
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-primary',
+              text: planStudioBusy ? 'Approving…' : 'Approve & Run',
+              disabled: planStudioBusy,
+              onClick: () => submitPlanDecision('approve'),
+            }),
+          ]),
+        ]),
+      ]);
+    };
+
+    const renderBreakpointBanner = (session) => {
+      const isPaused = Boolean(breakpointData?.active) || String(session?.status || '').toLowerCase() === 'awaiting_breakpoint';
+      if (!isPaused) return null;
+      const bp = breakpointData?.breakpoint;
+      if (!bp) {
+        return el('section', { class: 'bp-banner', role: 'region', 'aria-label': 'Node Breakpoint' }, [
+          el('div', { class: 'bp-banner-head' }, [
+            el('div', { class: 'flex items-center gap-2' }, [
+              badge('awaiting_breakpoint', 'warn'),
+              el('span', { class: 'mono text-xs', text: 'NODE BREAKPOINT PAUSED' }),
+            ]),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm',
+              text: 'Load Breakpoint Details',
+              onClick: () => loadBreakpointState(session.id),
+            }),
+          ]),
+        ]);
+      }
+
+      const priorList = Array.isArray(bp.prior_outcomes) ? bp.prior_outcomes : [];
+      const promptTa = el('textarea', {
+        class: 'textarea',
+        value: bpPromptDraft,
+        disabled: breakpointBusy,
+        placeholder: 'Optionally override this node’s prompt before continuing…',
+      });
+      promptTa.addEventListener('input', () => { bpPromptDraft = promptTa.value; });
+
+      const outSpecSel = el('select', { class: 'select', disabled: breakpointBusy }, [
+        el('option', { value: '', text: '(select upstream node output to patch)', selected: !bpOutputSpec }),
+        ...priorList.map((o) => {
+          const oid = o.ID || o.id || '';
+          return el('option', { value: oid, text: `${oid} — ${o.Title || o.title || oid}`, selected: bpOutputSpec === oid });
+        }),
+      ]);
+      const outTa = el('textarea', {
+        class: 'textarea',
+        value: bpOutputDraft,
+        disabled: breakpointBusy,
+        placeholder: 'Optionally override upstream output before continuing…',
+      });
+      outSpecSel.addEventListener('change', () => {
+        bpOutputSpec = outSpecSel.value;
+        const m = priorList.find((o) => (o.ID || o.id) === bpOutputSpec);
+        bpOutputDraft = m ? (m.Result || m.result || '') : '';
+        outTa.value = bpOutputDraft;
+      });
+      outTa.addEventListener('input', () => { bpOutputDraft = outTa.value; });
+
+      const wbTa = el('textarea', {
+        class: 'textarea mono',
+        value: bpWhiteboardDraft,
+        disabled: breakpointBusy,
+        placeholder: 'Optional whiteboard_kv overrides (one key=value per line)…',
+      });
+      wbTa.addEventListener('input', () => { bpWhiteboardDraft = wbTa.value; });
+
+      return el('section', { class: 'bp-banner', role: 'region', 'aria-label': 'Live Node Breakpoint' }, [
+        el('div', { class: 'bp-banner-head' }, [
+          el('div', { class: 'flex items-center gap-2 wrap' }, [
+            badge('awaiting_breakpoint', 'warn'),
+            el('span', { class: 'mono text-xs', text: `PAUSED BEFORE NODE ${bp.spec_id}` }),
+            bp.title ? el('span', { class: 'text-xs muted', text: bp.title }) : null,
+            bp.worker ? badge(bp.worker, 'default') : null,
+          ]),
+          el('div', { class: 'flex items-center gap-2 wrap' }, [
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-danger',
+              text: breakpointBusy ? 'Working…' : 'Abort Run',
+              disabled: breakpointBusy,
+              onClick: () => submitBreakpointDecision('abort'),
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-mint',
+              text: breakpointBusy ? 'Resuming…' : 'Continue Run',
+              disabled: breakpointBusy,
+              onClick: () => submitBreakpointDecision('continue'),
+            }),
+          ]),
+        ]),
+        el('div', { class: 'bp-banner-body' }, [
+          breakpointError ? el('div', { class: 'diag-banner is-err' }, [
+            badge('error', 'hot'),
+            el('span', { class: 'text-sm', text: breakpointError }),
+          ]) : null,
+          el('div', { class: 'bp-patch-grid' }, [
+            el('div', { class: 'field mb-0' }, [
+              el('label', { class: 'field-label', text: `Node ${bp.spec_id} Prompt Override` }),
+              promptTa,
+            ]),
+            el('div', { class: 'field mb-0' }, [
+              el('label', { class: 'field-label', text: 'Upstream Output Override (optional)' }),
+              outSpecSel,
+              outTa,
+            ]),
+          ]),
+          el('div', { class: 'field mb-0' }, [
+            el('label', { class: 'field-label', text: 'Whiteboard KV Patches (optional, key=value)' }),
+            wbTa,
+          ]),
+        ]),
+      ]);
+    };
+
     const head = el('div', { class: 'session-detail-head' }, [
       el('div', { class: 'session-detail-top' }, [
         el('div', null, [
@@ -1564,6 +2494,8 @@ export async function mount(root, ctx, initialParam = '') {
         sess.principal ? el('span', { text: `principal: ${sess.principal}` }) : null,
         sess.surface ? el('span', { text: `surface: ${sess.surface}` }) : null,
       ]),
+      renderPlanStudioPanel(sess),
+      renderBreakpointBanner(sess),
       steerBar,
       el('div', { class: 'flex items-center justify-between wrap gap-2' }, [tabs]),
     ]);
@@ -1610,6 +2542,13 @@ export async function mount(root, ctx, initialParam = '') {
       }
       detailLoading = false;
       renderDetail(preserveScroll);
+      const stLower = String(wf?.session?.status || '').toLowerCase();
+      if (stLower === 'awaiting_plan_approval') {
+        loadPlanStudio(id);
+      }
+      if (stLower === 'awaiting_breakpoint' || isRunActive(id)) {
+        loadBreakpointState(id);
+      }
     } catch (err) {
       detailLoading = false;
       if (id !== selectedId) return;
@@ -1646,6 +2585,18 @@ export async function mount(root, ctx, initialParam = '') {
     steerNote = '';
     steerBusy = false;
     steerStatus = null;
+    planStudioData = null;
+    planStudioLoading = false;
+    planStudioError = '';
+    planStudioBusy = false;
+    planDraftSubtasks = [];
+    planGlobalComment = '';
+    planLoadedForId = '';
+    breakpointData = null;
+    breakpointBusy = false;
+    breakpointError = '';
+    bpLastPausedKey = '';
+    resetStagedCounterfactual();
     if (pushHash) window.history.replaceState(null, '', `#/sessions/${encodeURIComponent(id)}`);
     renderList();
     renderDetail(false);
@@ -1667,6 +2618,8 @@ export async function mount(root, ctx, initialParam = '') {
   const statusSel = el('select', { class: 'select' }, [
     el('option', { value: '', text: 'All statuses' }),
     el('option', { value: 'running', text: 'running' }),
+    el('option', { value: 'awaiting_plan_approval', text: 'awaiting_plan_approval' }),
+    el('option', { value: 'awaiting_breakpoint', text: 'awaiting_breakpoint' }),
     el('option', { value: 'completed', text: 'completed' }),
     el('option', { value: 'pending', text: 'pending' }),
     el('option', { value: 'failed', text: 'failed' }),
@@ -1746,6 +2699,11 @@ export async function mount(root, ctx, initialParam = '') {
             const nextStatus = String(updated.status || '');
             if (prevStatus !== nextStatus) {
               waterfallData.session.status = nextStatus;
+              if (nextStatus.toLowerCase() === 'awaiting_plan_approval') {
+                loadPlanStudio(selectedId, { force: true });
+              } else if (nextStatus.toLowerCase() === 'awaiting_breakpoint') {
+                loadBreakpointState(selectedId);
+              }
               if (activeTab !== 'replay' && activeTab !== 'compare') {
                 renderDetail(true);
               }
@@ -1754,6 +2712,37 @@ export async function mount(root, ctx, initialParam = '') {
           if (activeTab === 'dag' && selectedId) {
             refreshDAGInPlace();
           }
+        }
+      } else if (eventName === 'plan_pending') {
+        const sid = payload?.session_id || '';
+        if (sid && sid === selectedId) {
+          if (waterfallData?.session) waterfallData.session.status = 'awaiting_plan_approval';
+          loadPlanStudio(sid, { force: true });
+        } else if (sid) {
+          toast(`Plan Studio awaiting approval on ${shortID(sid)}`, 'warn', 4000);
+        }
+      } else if (eventName === 'plan_resolved') {
+        const sid = payload?.session_id || '';
+        if (sid && sid === selectedId) {
+          planStudioData = null;
+          planLoadedForId = '';
+          planDraftSubtasks = [];
+          loadSession(sid, { preserveScroll: true });
+        }
+      } else if (eventName === 'breakpoint_hit') {
+        const sid = payload?.session_id || '';
+        if (sid && sid === selectedId) {
+          if (waterfallData?.session) waterfallData.session.status = 'awaiting_breakpoint';
+          loadBreakpointState(sid);
+        } else if (sid) {
+          toast(`Breakpoint hit on ${shortID(sid)} (${payload?.spec_id || 'node'})`, 'warn', 4000);
+        }
+      } else if (eventName === 'breakpoint_resolved') {
+        const sid = payload?.session_id || '';
+        if (sid && sid === selectedId) {
+          breakpointData = null;
+          bpLastPausedKey = '';
+          loadSession(sid, { preserveScroll: true });
         }
       } else if (eventName === 'trajectory' && payload?.session_id === selectedId) {
         // Incremental ring buffer append for Transcript (O(1) DOM append)

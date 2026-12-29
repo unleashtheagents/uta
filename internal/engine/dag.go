@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/unleashtheagents/uta/internal/hooks"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -182,6 +183,17 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 	wavesCompleted := 0
 	pausedByOperator := false
 
+	// Ephemeral loopback Peer Mailbox MCP server: lazily started when
+	// EnablePeerMailbox is true and a wave runs (especially >= 2 parallel
+	// subtasks). Deferred Close ensures clean shutdown and temp file cleanup.
+	var pmSess *peerMailboxSession
+	defer func() {
+		if pmSess != nil {
+			pmSess.Close()
+		}
+	}()
+	baseWorkerReq := req
+
 	for {
 		// Find all runnable in this wave; mark skips for tasks with failed deps.
 		var wave []int
@@ -275,11 +287,39 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 
 		waveSteerCtx := formatLiveSteerContext(liveSteerNotes)
 
+		// Start ephemeral loopback Peer Mailbox MCP server when enabled and a
+		// parallel wave (>= 2 subtasks) runs (or once already started for the session).
+		waveReq := baseWorkerReq
+		var wavePeerIDs []string
+		if req.EnablePeerMailbox && (len(wave) >= 2 || pmSess != nil) {
+			if pmSess == nil {
+				pm, pmErr := s.startPeerMailboxSession(ctx, sessionID, req)
+				if pmErr != nil {
+					s.emit(sessionID, "", trajectory.SubtaskStdout, map[string]any{
+						"peer_mailbox_error": pmErr.Error(),
+					})
+				} else {
+					pmSess = pm
+					pmSess.applyToRequest(&baseWorkerReq)
+					waveReq = baseWorkerReq
+				}
+			}
+			if pmSess != nil {
+				wavePeerIDs = make([]string, len(wave))
+				for k, idx := range wave {
+					wavePeerIDs[k] = plan.Subtasks[idx].ID
+				}
+			}
+		}
+
 		// Execute the wave concurrently.
 		var wg sync.WaitGroup
 		var mu sync.Mutex
+		var bpAbortErr error
 		for _, idx := range wave {
 			i := idx
+			origSpecID := plan.Subtasks[i].ID
+			origTitle := plan.Subtasks[i].Title
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -300,14 +340,14 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 							Error: cancelErr.Error(), ErrorKind: "cancelled",
 						}))
 						s.emit(sessionID, dbIDs[i], trajectory.SubtaskFailed, map[string]any{
-							"spec_id": plan.Subtasks[i].ID, "error": cancelErr.Error(), "kind": "cancelled",
+							"spec_id": origSpecID, "error": cancelErr.Error(), "kind": "cancelled",
 						})
 						mu.Lock()
 						outcomes[i] = SubtaskOutcome{
-							ID: plan.Subtasks[i].ID, Title: plan.Subtasks[i].Title, Worker: workers[i], Failed: true,
+							ID: origSpecID, Title: origTitle, Worker: workers[i], Failed: true,
 							Result: fmt.Sprintf("failed (cancelled): %v", cancelErr),
 						}
-						failed[plan.Subtasks[i].ID] = true
+						failed[origSpecID] = true
 						anyFailed = true
 						mu.Unlock()
 						return
@@ -315,20 +355,95 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 					defer func() { <-sem }()
 				}
 				mu.Lock()
+				spec := cloneSubtaskSpec(plan.Subtasks[i])
 				snap := make([]SubtaskOutcome, 0, len(req.PriorOutcomes)+len(outcomes))
 				snap = append(snap, req.PriorOutcomes...)
 				snap = append(snap, outcomes...)
 				mu.Unlock()
-				allNeeds := append(append([]string(nil), plan.Subtasks[i].PriorNeeds...), plan.Subtasks[i].Needs...)
+				allNeeds := append(append([]string(nil), spec.PriorNeeds...), spec.Needs...)
 				upstreamSummary := buildUpstreamOutcomeSummary(snap, allNeeds) + waveSteerCtx
-				outcome := s.runDAGSubtask(ctx, sessionID, dbIDs[i], plan.Subtasks[i], provs[i], workers[i], req, upstreamSummary)
+
+				// Node Breakpoint Gate: pause cleanly right before executing
+				// spec if configured in BreakpointGate.PauseBefore.
+				if waveReq.BreakpointGate != nil && waveReq.BreakpointGate.ShouldPause(spec.ID) {
+					dec, berr := waveReq.BreakpointGate.WaitIfNeeded(ctx, BreakpointSnapshot{
+						SessionID:     sessionID,
+						SpecID:        spec.ID,
+						Title:         spec.Title,
+						Worker:        workers[i],
+						Prompt:        spec.Prompt,
+						Needs:         append([]string(nil), spec.Needs...),
+						PriorOutcomes: snap,
+						PausedAt:      time.Now().UTC(),
+					})
+					if berr != nil || dec.Action == BreakpointAbort {
+						abortErr := berr
+						if abortErr == nil {
+							abortErr = ErrBreakpointAborted
+						}
+						now := time.Now()
+						s.dbErr(sessionID, dbIDs[i], "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+							ID: dbIDs[i], Status: "cancelled", CompletedAt: &now,
+							Error: abortErr.Error(), ErrorKind: "cancelled",
+						}))
+						s.emit(sessionID, dbIDs[i], trajectory.SubtaskFailed, map[string]any{
+							"spec_id": spec.ID, "error": abortErr.Error(), "kind": "cancelled", "breakpoint": true,
+						})
+						mu.Lock()
+						outcomes[i] = SubtaskOutcome{
+							ID: spec.ID, Title: spec.Title, Worker: workers[i], Failed: true,
+							Result: "cancelled: " + abortErr.Error(),
+						}
+						failed[spec.ID] = true
+						anyFailed = true
+						if bpAbortErr == nil {
+							bpAbortErr = abortErr
+						}
+						mu.Unlock()
+						return
+					}
+					if !dec.StatePatches.IsEmpty() {
+						if patchedPrompt, ok := dec.StatePatches.SubtaskPrompts[spec.ID]; ok && strings.TrimSpace(patchedPrompt) != "" {
+							spec.Prompt = patchedPrompt
+						}
+						if len(dec.StatePatches.SubtaskPrompts) > 0 {
+							mu.Lock()
+							plan.Subtasks = dec.StatePatches.ApplyToSubtasks(plan.Subtasks)
+							mu.Unlock()
+						}
+						if len(dec.StatePatches.SubtaskOutputs) > 0 {
+							if updatedSnap, _, perr := dec.StatePatches.ApplyToOutcomeSlice(snap, nil); perr == nil {
+								snap = updatedSnap
+								upstreamSummary = buildUpstreamOutcomeSummary(snap, allNeeds) + waveSteerCtx
+							}
+							mu.Lock()
+							for j := range outcomes {
+								if patchedOut, ok := dec.StatePatches.SubtaskOutputs[outcomes[j].ID]; ok {
+									outcomes[j].Result = patchedOut
+									outcomes[j].Failed = false
+									outcomes[j].Skipped = false
+								}
+							}
+							mu.Unlock()
+						}
+						if len(dec.StatePatches.WhiteboardKV) > 0 {
+							s.applyWhiteboardPatchKV(sessionID, dec.StatePatches.WhiteboardKV)
+						}
+					}
+				}
+
+				if pmSess != nil {
+					upstreamSummary = PeerMailboxPromptHint(spec.ID, wavePeerIDs) + "\n" + upstreamSummary
+				}
+
+				outcome := s.runDAGSubtask(ctx, sessionID, dbIDs[i], spec, provs[i], workers[i], waveReq, upstreamSummary)
 				mu.Lock()
 				outcomes[i] = outcome
 				if outcome.Failed {
-					failed[plan.Subtasks[i].ID] = true
+					failed[origSpecID] = true
 					anyFailed = true
 				} else if suspendedFromErrOrContext(nil, ctx) == nil {
-					completed[plan.Subtasks[i].ID] = true
+					completed[origSpecID] = true
 				}
 				mu.Unlock()
 			}()
@@ -337,7 +452,37 @@ func (s *Supervisor) runDAG(ctx context.Context, sessionID string, plan Plan, re
 		if susp := suspendedFromErrOrContext(nil, ctx); susp != nil {
 			return outcomes, anyFailed, false, susp
 		}
+		if bpAbortErr != nil {
+			return outcomes, anyFailed, false, bpAbortErr
+		}
 		wavesCompleted++
+
+		// Universal lifecycle hook: WaveComplete.
+		if hookMgr := s.effectiveHooks(req); hookMgr != nil {
+			waveSpecIDs := make([]string, len(wave))
+			waveFailed := 0
+			for k, idx := range wave {
+				waveSpecIDs[k] = plan.Subtasks[idx].ID
+				if outcomes[idx].Failed {
+					waveFailed++
+				}
+			}
+			waveRes := hookMgr.Fire(ctx, hooks.EventWaveComplete, hooks.HookPayload{
+				Event:     hooks.EventWaveComplete,
+				SessionID: sessionID,
+				Workdir:   req.Workdir,
+				Wave:      wavesCompleted,
+				IsError:   waveFailed > 0,
+				Metadata: map[string]any{
+					"spec_ids":    waveSpecIDs,
+					"wave_size":   len(wave),
+					"wave_failed": waveFailed,
+				},
+			})
+			if waveRes.Decision == hooks.DecisionDeny {
+				return outcomes, true, false, fmt.Errorf("wave %d denied by WaveComplete hook: %s", wavesCompleted, firstNonEmpty(strings.TrimSpace(waveRes.Reason), "denied"))
+			}
+		}
 
 		// Mid-wave dynamic DAG replanning: inspect completed subtasks in this
 		// wave for explicit `UTA_REPLAN:` directives before compaction so
@@ -584,7 +729,9 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 				ResultText: Truncate(cachedText, 8000),
 				MetaJSON:   subtaskFullMeta(spec, 0, 0, 0, 0, blobRef),
 			}))
-			return SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: workerName, Result: cachedText}
+			outcome := SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: workerName, Result: cachedText}
+			s.fireTaskCompletedHook(ctx, sessionID, subtaskID, spec, workerName, req, outcome)
+			return outcome
 		}
 	}
 
@@ -632,10 +779,12 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 			ResultText: Truncate(lastResult.FinalText, 8000), RawOutputRef: rawRef,
 			Error: lastErr.Error(), ErrorKind: kind,
 		}))
-		return SubtaskOutcome{
+		outcome := SubtaskOutcome{
 			ID: spec.ID, Title: spec.Title, Worker: workerName,
 			Result: fmt.Sprintf("failed (%s): %v", kind, lastErr), Failed: true,
 		}
+		s.fireTaskCompletedHook(ctx, sessionID, subtaskID, spec, workerName, req, outcome)
+		return outcome
 	}
 
 	resultRef := ""
@@ -658,7 +807,9 @@ func (s *Supervisor) runDAGSubtask(ctx context.Context, sessionID, subtaskID str
 		ResultText: Truncate(lastResult.FinalText, 8000), RawOutputRef: rawRef,
 		MetaJSON: subtaskFullMeta(spec, lastResult.TokensIn, lastResult.TokensOut, lastResult.ApproxUSDCents, lastResult.ExactUSD, resultRef),
 	}))
-	return SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: workerName, Result: lastResult.FinalText}
+	outcome := SubtaskOutcome{ID: spec.ID, Title: spec.Title, Worker: workerName, Result: lastResult.FinalText}
+	s.fireTaskCompletedHook(ctx, sessionID, subtaskID, spec, workerName, req, outcome)
+	return outcome
 }
 
 // runGatedAttempts runs the subtask's worker and then its gate, re-running

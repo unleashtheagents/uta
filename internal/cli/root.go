@@ -409,9 +409,9 @@ func NewRootCmd() *cobra.Command {
 	root.Flags().Bool("print-jsonl", false, "stream trajectory events as JSONL when running a natural-language goal")
 
 	addTo("start", newQuickstartCmd(), newHelloCmd(), newDemoCmd(), newSetupCmd(), newDoctorCmd(), newInitCmd(), newAuthCmd(), newLimitsCmd(), newProvidersCmd(), newNebiusCmd())
-	addTo("orchestrate", newRunCmd(), newPRCmd(), newIssueCmd(), shellCmd, newMissionCmd(), newResumeCmd(), newUndoCmd(), newWorkspacesCmd(), newDiscussCmd(), newImproveCmd(), newOptimizeCmd(), newAuditCmd(), newEvalCmd(), newShadowCmd(), newHITLCmd())
+	addTo("orchestrate", newRunCmd(), newRaceCmd(), newPlanCmd(), newPRCmd(), newIssueCmd(), shellCmd, newMissionCmd(), newResumeCmd(), newUndoCmd(), newWorkspacesCmd(), newDiscussCmd(), newImproveCmd(), newOptimizeCmd(), newAuditCmd(), newEvalCmd(), newShadowCmd(), newHITLCmd())
 	addTo("inspect", newSessionsCmd(), newTrajectoryCmd(), newLedgerCmd(), newReplayCmd(), newBenchCmd(), newPerfCmd(), newDashCmd())
-	addTo("workspace", newTemplatesCmd(), newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newPermissionsCmd(), newSandboxCmd())
+	addTo("workspace", newTemplatesCmd(), newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newHooksCmd(), newPermissionsCmd(), newSandboxCmd())
 	addTo("data", newMemoryCmd(), newRecallCmd(), newIdeasCmd(), newExportDBCmd(), newImportCmd())
 	addTo("integrate", newServeCmd())
 

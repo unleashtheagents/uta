@@ -534,7 +534,7 @@ func longestCommonPrefix(items []string) string {
 
 var shellSlashCommands = []string{
 	"/agents", "/cd", "/clear", "/compact", "/cost", "/diff", "/direct",
-	"/exit", "/fanout", "/help", "/image", "/mission", "/mode", "/model",
+	"/exit", "/fanout", "/grill", "/help", "/image", "/mission", "/mode", "/model",
 	"/nebius", "/new", "/orchestrate", "/permissions", "/perms", "/plan",
 	"/providers", "/quit", "/resume", "/rewind", "/rules", "/see",
 	"/sessions", "/skills", "/status", "/steer", "/studio", "/tools",

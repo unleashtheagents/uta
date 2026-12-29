@@ -57,7 +57,7 @@ The control commands split into three groups:
 | Group | Commands | What they steer |
 |---|---|---|
 | conversation | `/new` `/clear` `/compact` `/use` `/resume` `/sessions` `/direct` `/fanout` `/diff` `/rewind` `/image` | *which* conversation you're in, direct vs fan-out execution, and workspace rollback |
-| agent & director control | `/steer` `/studio` `/plan` `/agents` `/worker` `/model` `/nebius` `/tools` `/mode` `/skills` `/permissions` `/cost` `/mission` `/status` | *how* plans are reviewed or steered mid-flight, *who* works, on *what model*, under *which rules* |
+| agent & director control | `/grill` `/run` `/steer` `/studio` `/plan` `/agents` `/worker` `/model` `/nebius` `/tools` `/mode` `/skills` `/permissions` `/cost` `/mission` `/status` | *how* requirements are interviewed, saved plans executed, or waves steered mid-flight, *who* works, on *what model*, under *which rules* |
 | terminal | `/cd` `/help` `/exit` | the shell itself |
 
 ## Hello world (with cross-agent handoff & Plan Studio)
@@ -118,6 +118,8 @@ Per-turn limits mirror `uta run`: `--max-parallel`, `--max-subtasks`,
 | `<text>` | Send a goal to the active agent. First input starts a run; later inputs resume the session. |
 | `@<agent> <text>` | Route one turn to a specific agent (`@agy`, `@claude`, `@codex`, `@nebius`, `@gemini`, etc.) without changing the default worker. |
 | `@<file> <text>`, `... @dir/ ...` | Attach a file (or directory listing) to the goal, leading or inline (`"compare @pkg/a.go with @README.md"`). Known agent names route instead. |
+| `/grill <goal>` | Run a strictly read-only **pre-flight adversarial requirements interview** (`uta plan --interview`), optionally edit the resulting DAG in Director Plan Studio, and save a versionable `.uta/plans/<slug>.md` artifact ([`docs/race-and-plan.md`](race-and-plan.md)). |
+| `/run <plan-file>` | Execute a saved `.uta/plans/<slug>.md` plan artifact immediately inside the shell using your active worker, mode, and workdir (equivalent to `uta run --plan-file <path>`). |
 | `/steer <note>` | Post a **live mid-flight operator steering note** to the active (or most-recent) session via the SQLite Whiteboard (`steer:notes:<sessionID>`). Active wave workers finish undisturbed; every subsequent DAG wave and final synthesis receives your `## Live Operator Steering` directive (works even from a second terminal attached to the same workspace DB!). |
 | `/steer pause` | Request a **clean pause-after-wave** (`steer:pause:<sessionID>`) on an active DAG run. The current wave finishes and integrates cleanly, remaining downstream waves pause without wasting tokens, and completed `result_ref` outcomes stay ready for `uta run --resume-session <id>`. |
 | `/studio [on\|off]` | Toggle interactive **Director Plan Studio** before planned fan-out turns so you can inspect waves, reassign workers (`w`), attach gates (`g`), edit (`e`), add (`a`), or drop (`x`) subtasks before execution. |

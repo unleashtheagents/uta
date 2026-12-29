@@ -505,6 +505,35 @@ func handleShellCommand(ctx context.Context, line string, b shellBackend, out, e
 		if err := b.ExecFanout(ctx, strings.Join(args, " ")); err != nil {
 			fmt.Fprintln(errw, "turn failed:", err)
 		}
+	case "grill":
+		goal := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), fields[0]))
+		if goal == "" {
+			fmt.Fprintln(errw, "usage: /grill <goal>   (adversarial pre-flight interview -> .uta/plans/<slug>.md)")
+			return
+		}
+		gb, ok := b.(grillBackend)
+		if !ok {
+			fmt.Fprintln(errw, "grill: not supported by this shell backend")
+			return
+		}
+		if err := gb.Grill(ctx, out, goal); err != nil {
+			fmt.Fprintln(errw, "grill:", err)
+		}
+	case "run":
+		planArg := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), fields[0]))
+		planArg = strings.TrimSpace(strings.TrimPrefix(planArg, "--plan-file"))
+		if planArg == "" {
+			fmt.Fprintln(errw, "usage: /run <plan-file.md>   (execute a saved .uta/plans/<slug>.md artifact)")
+			return
+		}
+		rb, ok := b.(planFileRunnerBackend)
+		if !ok {
+			fmt.Fprintln(errw, "run: not supported by this shell backend")
+			return
+		}
+		if err := rb.RunPlanFile(ctx, planArg); err != nil {
+			fmt.Fprintln(errw, "run:", err)
+		}
 	case "steer":
 		rawArg := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), fields[0]))
 		if rawArg == "" {
@@ -658,6 +687,8 @@ agent control
   /nebius [tier]      list or switch Nebius Token Factory NVIDIA Nemotron tiers
                       (ultra | super | lightning | vl | route <goal>)
   /plan [on|off|goal] toggle interactive Director Plan Studio (or preview routing for <goal>)
+  /grill <goal>       run a read-only pre-flight requirements interview and save .uta/plans/<slug>.md
+  /run <plan-file>    execute a saved .uta/plans/<slug>.md artifact immediately
   /studio [on|off]    toggle interactive Director Plan Studio before fan-out runs
   /steer <note|pause> send live mid-flight guidance (or pause after current wave) to active session
   /skills             list discovered workspace rules (AGENTS.md, CLAUDE.md) & skills
@@ -974,8 +1005,135 @@ type planStudioBackend interface {
 	SetPlanStudio(on bool)
 }
 
+type grillBackend interface {
+	Grill(ctx context.Context, out io.Writer, goal string) error
+}
+
+type planFileRunnerBackend interface {
+	RunPlanFile(ctx context.Context, path string) error
+}
+
 func (s *utaShell) PlanStudio() bool      { return s.planStudio }
 func (s *utaShell) SetPlanStudio(on bool) { s.planStudio = on }
+
+func (s *utaShell) Grill(parent context.Context, out io.Writer, goal string) error {
+	turnCtx, stop := turnSignalContext(parent)
+	defer stop()
+	if out == nil {
+		out = s.out
+	}
+	env := append([]string(nil), s.app.ProjectSubtaskEnv()...)
+	if s.mode != nil {
+		env = engine.MergeProfileEnv(env, s.mode.Env)
+	}
+	if m := s.models[s.worker]; m != "" {
+		env = append(env, m)
+	}
+	art, savedPath, err := RunShellGrillWithOptions(turnCtx, s.app, s.stdin, out, goal, GrillCLIOptions{
+		Interview:    true,
+		Worker:       s.worker,
+		Workdir:      s.effectiveWorkdir(),
+		MaxQuestions: engine.DefaultGrillQuestions,
+		Timeout:      s.subtaskTimeout,
+		Env:          env,
+		ErrOut:       s.errw,
+	})
+	if err != nil {
+		return err
+	}
+	if savedPath != "" {
+		fmt.Fprintf(out, "  Saved plan artifact: %s (%d subtask(s))\n", savedPath, len(art.Subtasks))
+		fmt.Fprintf(out, "  Immediate run:       /run %s  (or: uta run --plan-file %s)\n", savedPath, savedPath)
+	}
+	return nil
+}
+
+func (s *utaShell) RunPlanFile(parent context.Context, path string) error {
+	art, err := engine.LoadPlanArtifact(strings.TrimSpace(path))
+	if err != nil {
+		return fmt.Errorf("load plan file %q: %w", path, err)
+	}
+	turnCtx, stop := turnSignalContext(parent)
+	defer stop()
+	ctx, cancel := context.WithCancel(turnCtx)
+	defer cancel()
+
+	bus := trajectory.NewBus()
+	rdr := NewRenderer(s.errw, s.noColor)
+	goal := engine.PlanArtifactToRunGoal(art)
+	rdr.ShowGoal(goal, s.worker)
+	renderDone := rdr.Subscribe(bus)
+
+	recorder := trajectory.NewRecorder(s.app.Store)
+	sup := engine.New(engine.Deps{
+		Store:      s.app.Store,
+		Blobs:      s.app.Blobs,
+		Recorder:   recorder,
+		Bus:        bus,
+		Registry:   s.app.Registry,
+		Usage:      s.app.Usage,
+		Memory:     memory.NewFromEnv(s.app.Store.DB),
+		Whiteboard: whiteboard.New(s.app.Store.DB),
+		Hooks:      newHooksManager(s.app, s.effectiveWorkdir(), s.errw),
+	})
+
+	req := engine.RunRequest{
+		Goal:            goal,
+		WorkerName:      s.worker,
+		MaxParallel:     s.maxParallel,
+		MaxSubtasks:     s.maxSubtasks,
+		SubtaskTimeout:  s.subtaskTimeout,
+		RunTimeout:      s.runTimeout,
+		PreApproveTools: append([]string(nil), s.preApprove...),
+		Workdir:         s.workdir,
+		PreSetSubtasks:  engine.CloneSubtaskSpecs(art.Subtasks),
+		Env:             s.app.ProjectSubtaskEnv(),
+		Isolation:       envIsolation(s.app),
+	}
+	preamble, perr := applyOrchestrationPreamble(ctx, orchestrationPreambleConfig{
+		App:             s.app,
+		Bus:             bus,
+		Recorder:        recorder,
+		Cancel:          cancel,
+		Workdir:         s.effectiveWorkdir(),
+		BudgetWallClock: s.runTimeout,
+		Mode:            s.mode,
+		ModePreloaded:   true,
+		Surface:         principal.SurfaceShell,
+		Stdin:           s.stdin,
+		ErrOut:          s.errw,
+	}, forRunRequest(&req))
+	if perr != nil {
+		bus.Shutdown()
+		<-renderDone
+		return perr
+	}
+	defer preamble.Close()
+	if preamble.Hooks != nil {
+		sup.Hooks = preamble.Hooks
+	}
+	if m := s.models[s.worker]; m != "" {
+		req.Env = append(req.Env, m)
+	}
+	result, runErr := sup.Run(ctx, req)
+	if result.SessionID != "" {
+		s.sessionID = result.SessionID
+		s.lastSession = result.SessionID
+		if terr := state.TouchActiveSession(s.app.StateDir, result.SessionID); terr != nil {
+			fmt.Fprintln(s.errw, "warn: update active thread:", terr)
+		}
+	}
+	bus.Shutdown()
+	<-renderDone
+	if runErr != nil {
+		return runErr
+	}
+	if result.FinalAnswer != "" {
+		printWrapped(s.out, result.FinalAnswer)
+	}
+	fmt.Fprintf(s.errw, "\n[uta] session %s status=%s%s\n", shortID(result.SessionID), result.Status, sessionUsageSummary(s.app, result.SessionID, result.Subtasks))
+	return nil
+}
 
 func (s *utaShell) resolveSteerSessionID() (string, error) {
 	if s.app == nil || s.app.Store == nil {
@@ -1132,6 +1290,7 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 		Usage:      s.app.Usage,
 		Memory:     memory.NewFromEnv(s.app.Store.DB),
 		Whiteboard: whiteboard.New(s.app.Store.DB),
+		Hooks:      newHooksManager(s.app, s.effectiveWorkdir(), s.errw),
 	})
 
 	env := s.app.ProjectSubtaskEnv()
@@ -1192,6 +1351,9 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 			return perr
 		}
 		defer preamble.Close()
+		if preamble.Hooks != nil {
+			sup.Hooks = preamble.Hooks
+		}
 		req.Env = append(req.Env, modelEnv...)
 		result, err = sup.Run(ctx, req)
 	} else {
@@ -1212,6 +1374,9 @@ func (s *utaShell) execTurn(parent context.Context, worker, goal string) error {
 			return perr
 		}
 		defer preamble.Close()
+		if preamble.Hooks != nil {
+			sup.Hooks = preamble.Hooks
+		}
 		req.Env = append(req.Env, modelEnv...)
 		result, err = sup.Resume(ctx, req)
 	}

@@ -4,7 +4,7 @@
 import { api } from '../api.js';
 import {
   el, replace, viewHeader, badge, emptyState, loadingState,
-  openDrawer, closeDrawer, copyText, toast, shortID, fmtRelativeTime,
+  openDrawer, closeDrawer, copyText, toast, shortID, fmtRelativeTime, fmtDuration, fmtTokens,
 } from '../ui.js';
 
 function safeExternalURL(raw) {
@@ -360,9 +360,64 @@ function renderSplitFile(file, commentCtx) {
   return el('table', { class: 'diff-table diff-split-table mono' }, [colgroup, el('tbody', null, rows)]);
 }
 
+function renderReadOnlyUnifiedDiff(rawDiff) {
+  const parsedFiles = parseUnifiedDiff(rawDiff || '');
+  if (!parsedFiles.length) {
+    return el('div', { class: 'panel-body muted text-xs mono', text: 'No unified diff hunks recorded for this candidate.' });
+  }
+  return el('div', null, parsedFiles.map((file) => {
+    const rows = file.rows.map((r) => {
+      if (r.kind === 'meta') {
+        return el('tr', { class: 'diff-line diff-meta' }, [
+          el('td', { class: 'diff-num', text: '' }),
+          el('td', { class: 'diff-num', text: '' }),
+          el('td', { class: 'diff-sign', text: '' }),
+          el('td', { class: 'diff-code', text: r.text }),
+        ]);
+      }
+      if (r.kind === 'hunk') {
+        return el('tr', { class: 'diff-line diff-hunk' }, [
+          el('td', { class: 'diff-num', text: '…' }),
+          el('td', { class: 'diff-num', text: '…' }),
+          el('td', { class: 'diff-sign', text: '@@' }),
+          el('td', { class: 'diff-code', text: r.text }),
+        ]);
+      }
+      const sign = r.kind === 'add' ? '+' : r.kind === 'del' ? '-' : ' ';
+      const cls = r.kind === 'add' ? 'diff-line diff-add' : r.kind === 'del' ? 'diff-line diff-del' : 'diff-line';
+      return el('tr', { class: cls }, [
+        el('td', { class: 'diff-num', text: r.oldNum === '' ? '' : String(r.oldNum) }),
+        el('td', { class: 'diff-num', text: r.newNum === '' ? '' : String(r.newNum) }),
+        el('td', { class: 'diff-sign', text: sign }),
+        el('td', { class: 'diff-code', text: r.text }),
+      ]);
+    });
+    return el('div', { class: 'diff-file-card' }, [
+      el('div', { class: 'diff-file-head' }, [
+        el('span', { class: 'mono text-xs cell-primary', text: file.path }),
+        el('div', { class: 'flex items-center gap-2 mono text-xs' }, [
+          el('span', { class: 'text-mint', text: `+${file.additions}` }),
+          el('span', { class: 'text-hot', text: `-${file.deletions}` }),
+        ]),
+      ]),
+      el('table', { class: 'diff-table mono' }, [el('tbody', null, rows)]),
+    ]);
+  }));
+}
+
+function fmtRaceCost(usd) {
+  const n = Number(usd);
+  if (!Number.isFinite(n) || n <= 0) return '$0.00';
+  if (n < 0.01) return '$' + n.toFixed(4);
+  if (n < 1) return '$' + n.toFixed(3);
+  return '$' + n.toFixed(2);
+}
+
 export async function mount(root, ctx, initialParam = '') {
-  let activeTab = initialParam === 'prs' ? 'prs' : 'worktrees';
-  let pendingSelectWtId = initialParam && initialParam !== 'prs' ? initialParam : '';
+  const isRacesParam = initialParam === 'races' || initialParam.startsWith('races/');
+  let activeTab = initialParam === 'prs' ? 'prs' : isRacesParam ? 'races' : 'worktrees';
+  let pendingSelectWtId = initialParam && initialParam !== 'prs' && !isRacesParam ? initialParam : '';
+  let pendingSelectRaceId = initialParam.startsWith('races/') ? initialParam.slice(6) : '';
 
   // Worktrees state
   let wtData = null;
@@ -411,12 +466,26 @@ export async function mount(root, ctx, initialParam = '') {
   let prDetailLoading = false;
   let prDetailError = '';
 
+  // Races (Best-of-N) state
+  let racesData = null;
+  let racesLoading = false;
+  let racesError = '';
+  let selectedRaceId = '';
+  let raceDetail = null;
+  let raceDetailLoading = false;
+  let raceDetailError = '';
+  let raceCleanupLosers = true;
+  let pickingCandidateId = '';
+  let racePickError = '';
+  const collapsedDiffIds = new Set();
+
   const tabsHost = el('div', { class: 'tabs' });
   const bodyHost = el('div');
 
   const renderTabs = () => {
     const wtCount = Array.isArray(wtData?.worktrees) ? wtData.worktrees.length : null;
     const prCount = Array.isArray(prsData?.prs) ? prsData.prs.length : null;
+    const raceCount = Array.isArray(racesData?.races) ? racesData.races.length : null;
     replace(tabsHost,
       el('button', {
         type: 'button',
@@ -438,6 +507,17 @@ export async function mount(root, ctx, initialParam = '') {
           window.history.replaceState(null, '', '#/worktrees/prs');
           render();
           if (!prsData && !prsLoading) loadPRs();
+        },
+      }),
+      el('button', {
+        type: 'button',
+        class: `tab-btn${activeTab === 'races' ? ' is-active' : ''}`,
+        text: raceCount !== null ? `Races (Best-of-N) (${raceCount})` : 'Races (Best-of-N)',
+        onClick: () => {
+          activeTab = 'races';
+          window.history.replaceState(null, '', selectedRaceId ? `#/worktrees/races/${encodeURIComponent(selectedRaceId)}` : '#/worktrees/races');
+          render();
+          if (!racesData && !racesLoading) loadRaces();
         },
       })
     );
@@ -1221,6 +1301,284 @@ export async function mount(root, ctx, initialParam = '') {
     ]);
   };
 
+  // -------------------------------------------------------------------------
+  // Races (Best-of-N) Side-by-Side Diff Picker
+
+  const loadRaces = async () => {
+    racesLoading = true;
+    racesError = '';
+    render();
+    try {
+      racesData = await api.races();
+      const list = Array.isArray(racesData?.races) ? racesData.races : [];
+      if (pendingSelectRaceId && list.some((r) => r.id === pendingSelectRaceId)) {
+        selectedRaceId = pendingSelectRaceId;
+        pendingSelectRaceId = '';
+      } else if (list.length && (!selectedRaceId || !list.some((r) => r.id === selectedRaceId))) {
+        selectedRaceId = list[0].id;
+      }
+      if (selectedRaceId) {
+        loadRaceDetail(selectedRaceId);
+      } else {
+        raceDetail = null;
+      }
+    } catch (err) {
+      racesError = extractErrMessage(err, 'Failed to load races.');
+    } finally {
+      racesLoading = false;
+      render();
+    }
+  };
+
+  const loadRaceDetail = async (id) => {
+    if (!id) return;
+    selectedRaceId = id;
+    raceDetailLoading = true;
+    raceDetailError = '';
+    racePickError = '';
+    render();
+    try {
+      raceDetail = await api.raceDetail(id);
+    } catch (err) {
+      raceDetail = null;
+      raceDetailError = extractErrMessage(err, `Failed to load race ${id}.`);
+    } finally {
+      raceDetailLoading = false;
+      render();
+    }
+  };
+
+  const pickRaceWinner = async (race, cand) => {
+    if (!race || !cand || pickingCandidateId) return;
+    pickingCandidateId = cand.id;
+    racePickError = '';
+    render();
+    try {
+      const res = await api.racePick(race.id, {
+        candidate_id: cand.id,
+        cleanup_losers: raceCleanupLosers,
+      });
+      toast(`Integrated race winner ${cand.id} (${cand.worker || 'worker'})`, 'ok', 3600);
+      if (res?.race) {
+        raceDetail = res.race;
+      }
+      pickingCandidateId = '';
+      await Promise.all([loadRaces(), loadWorktrees()]);
+    } catch (err) {
+      pickingCandidateId = '';
+      const msg = extractErrMessage(err, 'Could not integrate race winner.');
+      racePickError = msg;
+      toast(`Pick winner failed: ${msg}`, 'err', 4200);
+      render();
+    }
+  };
+
+  const renderRacesTab = () => {
+    if (racesLoading && !racesData) return loadingState('Loading Best-of-N races…');
+    if (racesError) {
+      return el('div', { class: 'diag-banner is-err' }, [
+        badge('error', 'hot'),
+        el('span', { class: 'text-sm', text: racesError }),
+      ]);
+    }
+    const races = Array.isArray(racesData?.races) ? racesData.races : [];
+    if (!races.length) {
+      return emptyState(
+        'No Best-of-N races recorded',
+        'Run `uta race -g "<goal>" --workers claude,codex,gemini --verify "go test ./..."` to compare multi-vendor candidates side-by-side here.'
+      );
+    }
+
+    const raceSel = el('select', { class: 'select', 'aria-label': 'Select Best-of-N race' }, races.map((r) => {
+      const goalSnip = String(r.goal || r.id).slice(0, 64);
+      const pickedMark = r.picked_id ? ` · picked:${r.picked_id}` : r.recommended_id ? ` · rec:${r.recommended_id}` : '';
+      return el('option', {
+        value: r.id,
+        text: `${shortID(r.id, 12)} — ${goalSnip}${pickedMark}`,
+        selected: r.id === selectedRaceId,
+      });
+    }));
+    raceSel.addEventListener('change', () => {
+      selectedRaceId = raceSel.value;
+      window.history.replaceState(null, '', `#/worktrees/races/${encodeURIComponent(selectedRaceId)}`);
+      loadRaceDetail(selectedRaceId);
+    });
+
+    const cleanupCheck = el('input', { type: 'checkbox', checked: raceCleanupLosers });
+    cleanupCheck.addEventListener('change', () => { raceCleanupLosers = cleanupCheck.checked; });
+
+    const selectorBar = el('div', { class: 'race-selector-bar' }, [
+      el('span', { class: 'mono text-xs muted', text: 'RACE:' }),
+      raceSel,
+      el('label', { class: 'check-row text-xs' }, [
+        cleanupCheck,
+        el('span', { text: 'Clean up losing worktrees on pick' }),
+      ]),
+    ]);
+
+    if (raceDetailLoading && !raceDetail) {
+      return el('div', null, [selectorBar, loadingState(`Loading race ${shortID(selectedRaceId, 12)}…`)]);
+    }
+    if (raceDetailError) {
+      return el('div', null, [
+        selectorBar,
+        el('div', { class: 'diag-banner is-err' }, [
+          badge('error', 'hot'),
+          el('span', { class: 'text-sm', text: raceDetailError }),
+        ]),
+      ]);
+    }
+    const race = raceDetail || races.find((r) => r.id === selectedRaceId) || races[0];
+    if (!race) return selectorBar;
+
+    const candidates = Array.isArray(race.candidates) ? race.candidates : [];
+
+    const summaryPanel = el('section', { class: 'race-summary-panel' }, [
+      el('div', { class: 'flex items-center justify-between gap-2 wrap mb-2' }, [
+        el('div', { class: 'flex items-center gap-2 wrap' }, [
+          el('span', { class: 'mono text-xs text-accent', text: race.id }),
+          badge(race.status || 'completed'),
+          race.recommended_id ? badge(`recommended: ${race.recommended_id}`, 'accent') : null,
+          race.picked_id ? badge(`picked: ${race.picked_id}`, 'ok') : null,
+        ]),
+        el('span', { class: 'mono text-xs muted', text: race.created_at ? fmtRelativeTime(race.created_at) : '' }),
+      ]),
+      el('h2', { class: 'session-detail-goal mb-2', text: race.goal || '(untitled race)' }),
+      el('div', { class: 'session-meta-strip' }, [
+        el('span', { text: `candidates: ${candidates.length}` }),
+        race.verify_cmd ? el('span', { class: 'mono', text: `verify: ${race.verify_cmd}` }) : null,
+        race.judge_worker ? el('span', { text: `judge: ${race.judge_worker}` }) : null,
+      ]),
+      racePickError ? el('div', { class: 'diag-banner is-err mt-3' }, [
+        badge('integrate error', 'hot'),
+        el('span', { class: 'text-sm', text: racePickError }),
+      ]) : null,
+    ]);
+
+    if (!candidates.length) {
+      return el('div', null, [
+        selectorBar,
+        summaryPanel,
+        emptyState('No candidates in race record', 'This race file has zero recorded candidates.'),
+      ]);
+    }
+
+    const cards = el('div', { class: 'race-grid' }, candidates.map((cand) => {
+      const isRec = Boolean(race.recommended_id && cand.id === race.recommended_id);
+      const isPicked = Boolean(race.picked_id && cand.id === race.picked_id);
+      const isTampered = Boolean(cand.verify_tampered);
+      const isPicking = pickingCandidateId === cand.id;
+      const diffCollapsed = collapsedDiffIds.has(cand.id);
+      const files = Array.isArray(cand.changed_files) ? cand.changed_files : [];
+      const hasScore = Number.isFinite(Number(cand.judge_score)) && Number(cand.judge_score) > 0;
+      const hasVerify = Boolean(race.verify_cmd) || cand.verify_passed || isTampered;
+
+      const cardCls = `race-card${isPicked ? ' is-picked' : isRec ? ' is-recommended' : ''}${isTampered ? ' is-tampered' : ''}`;
+
+      return el('article', { class: cardCls }, [
+        el('div', { class: 'race-card-head' }, [
+          el('div', { class: 'flex items-center justify-between gap-2 wrap' }, [
+            el('div', { class: 'flex items-center gap-2 wrap' }, [
+              el('span', { class: 'mono text-sm cell-primary', text: cand.id || 'candidate' }),
+              cand.worker ? badge(cand.worker, 'info') : null,
+              cand.model ? badge(cand.model, 'default') : null,
+            ]),
+            el('div', { class: 'flex items-center gap-1 wrap' }, [
+              isPicked ? badge('PICKED WINNER', 'ok') : null,
+              isRec ? badge('RECOMMENDED', 'accent') : null,
+              badge(cand.status || 'completed'),
+            ]),
+          ]),
+          el('div', { class: 'flex items-center gap-2 wrap' }, [
+            isTampered
+              ? badge('TAMPERED', 'hot')
+              : hasVerify
+                ? badge(cand.verify_passed ? 'VERIFY PASS' : 'VERIFY FAIL', cand.verify_passed ? 'ok' : 'hot')
+                : badge('NO VERIFY GATE', 'default'),
+            hasScore ? badge(`judge ${Number(cand.judge_score).toFixed(2)} / 1.00`, Number(cand.judge_score) >= 0.75 ? 'ok' : 'warn') : null,
+          ]),
+        ]),
+        el('div', { class: 'race-card-body' }, [
+          isTampered ? el('div', { class: 'race-tamper-alert', role: 'alert' }, [
+            badge('TAMPERED', 'hot'),
+            el('span', {
+              text: Array.isArray(cand.tamper_details) && cand.tamper_details.length
+                ? `VerifyGuard tampered alert: ${cand.tamper_details.join('; ')}`
+                : 'VerifyGuard detected modified tests, skipped assertions, or altered lint/CI rules. Verification disqualified.',
+            }),
+          ]) : null,
+          el('div', { class: 'race-metrics-strip mono' }, [
+            el('span', { text: `cost: ${fmtRaceCost(cand.cost_usd)}` }),
+            el('span', { text: `latency: ${fmtDuration(cand.latency_ms)}` }),
+            (cand.tokens_in || cand.tokens_out) ? el('span', { text: `tokens: ${fmtTokens(cand.tokens_in)}/${fmtTokens(cand.tokens_out)}` }) : null,
+            el('span', { text: `files: ${files.length}` }),
+          ]),
+          cand.judge_rationale ? el('div', null, [
+            el('div', { class: 'mono text-xs muted mb-1', text: 'JUDGE RATIONALE' }),
+            el('div', { class: 'race-rationale', text: cand.judge_rationale }),
+          ]) : null,
+          cand.error ? el('div', null, [
+            el('div', { class: 'mono text-xs text-hot mb-1', text: 'ERROR' }),
+            el('pre', { class: 'code-block', text: cand.error }),
+          ]) : null,
+          cand.diff_stat ? el('div', null, [
+            el('div', { class: 'mono text-xs muted mb-1', text: 'DIFF STAT' }),
+            el('pre', { class: 'code-block', text: cand.diff_stat }),
+          ]) : null,
+          files.length ? el('div', { class: 'flex gap-1 wrap' }, files.slice(0, 12).map((fp) =>
+            el('span', { class: 'badge mono', text: fp })
+          )) : null,
+          el('div', null, [
+            el('div', { class: 'flex items-center justify-between gap-2 mb-1 wrap' }, [
+              el('div', { class: 'flex items-center gap-2' }, [
+                el('span', { class: 'mono text-xs muted', text: 'UNIFIED DIFF' }),
+                cand.diff_truncated ? badge('truncated', 'warn') : null,
+              ]),
+              el('div', { class: 'flex items-center gap-1' }, [
+                cand.diff_unified ? el('button', {
+                  type: 'button',
+                  class: 'btn btn-ghost btn-sm',
+                  text: 'Copy Diff',
+                  onClick: () => copyText(cand.diff_unified, `Copied diff for ${cand.id}`),
+                }) : null,
+                el('button', {
+                  type: 'button',
+                  class: 'btn btn-ghost btn-sm',
+                  text: diffCollapsed ? 'Show Diff' : 'Hide Diff',
+                  onClick: () => {
+                    if (diffCollapsed) collapsedDiffIds.delete(cand.id);
+                    else collapsedDiffIds.add(cand.id);
+                    render();
+                  },
+                }),
+              ]),
+            ]),
+            !diffCollapsed ? el('div', { class: 'race-diff-wrap' }, [
+              renderReadOnlyUnifiedDiff(cand.diff_unified),
+            ]) : null,
+          ]),
+        ]),
+        el('div', { class: 'race-card-foot' }, [
+          el('span', { class: 'mono text-xs muted', text: cand.branch || shortID(cand.id, 12) }),
+          el('button', {
+            type: 'button',
+            class: `btn btn-sm${isPicked ? ' btn-mint' : isRec ? ' btn-primary' : ' btn-mint'}`,
+            text: isPicked ? 'Winner Integrated ✓' : isPicking ? 'Integrating…' : 'Pick & Integrate Winner',
+            disabled: Boolean(pickingCandidateId) || isPicked || isTampered,
+            title: isTampered
+              ? 'Blocked: candidate triggered verifyguard TAMPERED alert'
+              : isPicked
+                ? 'Already integrated'
+                : `Integrate ${cand.id} into repository`,
+            onClick: () => pickRaceWinner(race, cand),
+          }),
+        ]),
+      ]);
+    }));
+
+    return el('div', null, [selectorBar, summaryPanel, cards]);
+  };
+
   const render = ({ focusComposer = false } = {}) => {
     const workspace = document.getElementById('workspace');
     const prevWorkspaceScroll = workspace ? workspace.scrollTop : 0;
@@ -1230,7 +1588,7 @@ export async function mount(root, ctx, initialParam = '') {
     });
 
     renderTabs();
-    replace(bodyHost, activeTab === 'prs' ? renderPRsTab() : renderWorktreesTab());
+    replace(bodyHost, activeTab === 'prs' ? renderPRsTab() : activeTab === 'races' ? renderRacesTab() : renderWorktreesTab());
 
     bodyHost.querySelectorAll('.diff-scroll[data-file]').forEach((node) => {
       const saved = prevDiffScrolls.get(node.dataset.file);
@@ -1251,9 +1609,9 @@ export async function mount(root, ctx, initialParam = '') {
 
   replace(root,
     viewHeader({
-      eyebrow: '10 / WORKTREES & PRS',
-      title: 'Worktrees & Pull Requests',
-      subtitle: 'Inspect isolated git worktree diffs, integrate or discard branches safely, monitor CI checks, and reply to PR review threads.',
+      eyebrow: '10 / WORKTREES, PRS & RACES',
+      title: 'Worktrees, Pull Requests & Races',
+      subtitle: 'Inspect isolated git worktree diffs, compare Best-of-N race candidates side-by-side, monitor CI checks, and reply to PR review threads.',
       actions: [
         el('button', {
           type: 'button',
@@ -1263,6 +1621,8 @@ export async function mount(root, ctx, initialParam = '') {
             if (activeTab === 'prs') {
               loadPRs();
               if (selectedPrNum) loadPRDetail(selectedPrNum);
+            } else if (activeTab === 'races') {
+              loadRaces();
             } else {
               loadWorktrees();
               if (selectedWtId) {
@@ -1279,6 +1639,7 @@ export async function mount(root, ctx, initialParam = '') {
   );
 
   if (activeTab === 'prs') await loadPRs();
+  else if (activeTab === 'races') await loadRaces();
   else await loadWorktrees();
 
   return {
@@ -1288,6 +1649,23 @@ export async function mount(root, ctx, initialParam = '') {
           activeTab = 'prs';
           render();
           if (!prsData && !prsLoading) loadPRs();
+        }
+        return;
+      }
+      if (param === 'races' || (param && param.startsWith('races/'))) {
+        const targetRace = param.startsWith('races/') ? param.slice(6) : '';
+        if (activeTab !== 'races') {
+          activeTab = 'races';
+          render();
+        }
+        if (targetRace) {
+          pendingSelectRaceId = targetRace;
+          selectedRaceId = targetRace;
+        }
+        if (!racesData && !racesLoading) {
+          loadRaces();
+        } else if (targetRace) {
+          loadRaceDetail(targetRace);
         }
         return;
       }

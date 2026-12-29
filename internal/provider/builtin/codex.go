@@ -8,13 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/redact"
 )
 
 // Codex is the OpenAI Codex CLI provider (`codex exec --json`).
@@ -58,19 +61,30 @@ func (c *Codex) Detect(ctx context.Context) provider.Detection {
 		ver = m
 	}
 	return provider.Detection{
-		Available:  true,
-		BinaryPath: path,
-		Version:    ver,
-		Capabilities: []provider.Capability{
-			provider.CapResume,
-			provider.CapStreamJSON,
-			provider.CapToolPreApprove,
-		},
-		Notes: "OpenAI Codex CLI",
+		Available:    true,
+		BinaryPath:   path,
+		Version:      ver,
+		Capabilities: c.Capabilities(),
+		Notes:        "OpenAI Codex CLI",
+	}
+}
+
+// Capabilities reports the capability flags advertised by the Codex CLI provider.
+func (c *Codex) Capabilities() []provider.Capability {
+	return []provider.Capability{
+		provider.CapResume,
+		provider.CapStreamJSON,
+		provider.CapToolPreApprove,
+		provider.CapMCP,
 	}
 }
 
 func buildCodexArgs(opts provider.RunOptions, resumeID string) []string {
+	args, _ := buildCodexArgsWithMCP(opts, resumeID)
+	return args
+}
+
+func buildCodexArgsWithMCP(opts provider.RunOptions, resumeID string) ([]string, error) {
 	var args []string
 	if resumeID != "" {
 		args = []string{"exec", "resume", resumeID, "--json"}
@@ -83,9 +97,203 @@ func buildCodexArgs(opts provider.RunOptions, resumeID string) []string {
 	if opts.Workdir != "" && resumeID == "" {
 		args = append(args, "-C", opts.Workdir)
 	}
+	if cfgPath := strings.TrimSpace(opts.MCPConfigPath); cfgPath != "" {
+		mcpArgs, err := codexMCPConfigArgs(cfgPath)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, mcpArgs...)
+	}
 	args = append(args, opts.ExtraArgs...)
 	args = append(args, "-") // read prompt from stdin to avoid argv E2BIG
-	return args
+	return args, nil
+}
+
+type codexMCPConfigFile struct {
+	MCPServers map[string]codexMCPServerEntry `json:"mcpServers"`
+}
+
+type codexMCPServerEntry struct {
+	Type    string            `json:"type,omitempty"`
+	Command string            `json:"command,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	URL     string            `json:"url,omitempty"`
+	HTTPURL string            `json:"httpUrl,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// codexMCPConfigArgs reads a standard `.mcp.json` file and translates each
+// server entry (stdio command/args/env or Streamable HTTP url/headers) into
+// Codex CLI `-c mcp_servers.<name>....` TOML config overrides. Returned errors
+// never include raw secret values from the config file.
+func codexMCPConfigArgs(path string) ([]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("codex mcp config: read %q: %w", path, err)
+	}
+	var cfg codexMCPConfigFile
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		// Never include raw file bytes or unredacted parser excerpts in errors
+		// because MCP config files commonly contain Bearer tokens and API keys.
+		safeErr, _ := redact.String(err.Error())
+		return nil, fmt.Errorf("codex mcp config: parse %q: %s", path, safeErr)
+	}
+	if len(cfg.MCPServers) == 0 {
+		return nil, nil
+	}
+
+	names := make([]string, 0, len(cfg.MCPServers))
+	for name := range cfg.MCPServers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var args []string
+	for _, rawName := range names {
+		name := strings.TrimSpace(rawName)
+		if name == "" {
+			return nil, fmt.Errorf("codex mcp config: %q contains empty server name", path)
+		}
+		entry := cfg.MCPServers[rawName]
+		prefix := "mcp_servers." + codexTOMLKey(name)
+
+		urlStr := strings.TrimSpace(entry.URL)
+		if urlStr == "" {
+			urlStr = strings.TrimSpace(entry.HTTPURL)
+		}
+		cmdStr := strings.TrimSpace(entry.Command)
+
+		switch {
+		case urlStr != "":
+			args = append(args, "-c", prefix+".url="+codexTOMLString(urlStr))
+			if len(entry.Headers) > 0 {
+				hdrTable, herr := codexTOMLInlineTable(entry.Headers)
+				if herr != nil {
+					return nil, fmt.Errorf("codex mcp config: server %q headers: %w", name, herr)
+				}
+				if hdrTable != "" {
+					args = append(args, "-c", prefix+".http_headers="+hdrTable)
+				}
+			}
+		case cmdStr != "":
+			args = append(args, "-c", prefix+".command="+codexTOMLString(cmdStr))
+			if len(entry.Args) > 0 {
+				args = append(args, "-c", prefix+".args="+codexTOMLStringArray(entry.Args))
+			}
+			if len(entry.Env) > 0 {
+				envTable, eerr := codexTOMLInlineTable(entry.Env)
+				if eerr != nil {
+					return nil, fmt.Errorf("codex mcp config: server %q env: %w", name, eerr)
+				}
+				if envTable != "" {
+					args = append(args, "-c", prefix+".env="+envTable)
+				}
+			}
+		default:
+			return nil, fmt.Errorf("codex mcp config: server %q must specify url or command", name)
+		}
+	}
+	return args, nil
+}
+
+// codexTOMLKey formats a TOML key segment: bare keys containing only ASCII
+// letters, digits, underscores, and hyphens are left unquoted; all other keys
+// are encoded as TOML basic strings so dots, spaces, or quotes cannot inject
+// extra table paths.
+func codexTOMLKey(k string) string {
+	if isTOMLBareKey(k) {
+		return k
+	}
+	return codexTOMLString(k)
+}
+
+func isTOMLBareKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// codexTOMLString encodes s as a TOML v1.0.0 basic string.
+func codexTOMLString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if c < 0x20 || c == 0x7f {
+				fmt.Fprintf(&b, `\u%04X`, c)
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func codexTOMLStringArray(items []string) string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, item := range items {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(codexTOMLString(item))
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func codexTOMLInlineTable(m map[string]string) (string, error) {
+	if len(m) == 0 {
+		return "", nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if strings.TrimSpace(k) == "" {
+			return "", errors.New("empty key in map")
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(codexTOMLKey(k))
+		b.WriteString(" = ")
+		b.WriteString(codexTOMLString(m[k]))
+	}
+	b.WriteByte('}')
+	return b.String(), nil
 }
 
 // codexGrantsFullAuto reports whether opts explicitly grants full shell +
@@ -147,7 +355,10 @@ func (c *Codex) ResumeHeadless(ctx context.Context, sessionID, prompt string, op
 }
 
 func (c *Codex) runHeadless(ctx context.Context, prompt, resumeID string, opts provider.RunOptions, events chan<- provider.Event) (provider.RunResult, error) {
-	args := buildCodexArgs(opts, resumeID)
+	args, err := buildCodexArgsWithMCP(opts, resumeID)
+	if err != nil {
+		return provider.RunResult{}, err
+	}
 	if opts.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
@@ -252,7 +463,7 @@ func (c *Codex) runHeadless(ctx context.Context, prompt, resumeID string, opts p
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return result, ctx.Err()
 		}
-		stderr := strings.TrimSpace(stderrBuf.String())
+		stderr, _ := redact.String(strings.TrimSpace(stderrBuf.String()))
 		low := strings.ToLower(stderr)
 		stderr += confined.ProviderNote(c.Name(), stderr)
 		switch {

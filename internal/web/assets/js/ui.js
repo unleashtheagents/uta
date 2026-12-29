@@ -196,10 +196,10 @@ export function safeJSON(val, maxLen = 0) {
 
 export function statusTone(status) {
   const s = String(status || '').toLowerCase();
-  if (['completed', 'done', 'ok', 'verified', 'pass', 'passed', 'approved', 'active', 'available'].includes(s)) return 'ok';
+  if (['completed', 'done', 'ok', 'verified', 'pass', 'passed', 'approved', 'active', 'available', 'picked', 'integrated', 'recommended'].includes(s)) return 'ok';
   if (['running', 'in_progress', 'dispatched', 'info'].includes(s)) return 'info';
-  if (['pending', 'warn', 'warning', 'partial', 'medium', 'med', 'paused', 'draft', 'unchained', 'superseded'].includes(s)) return 'warn';
-  if (['failed', 'error', 'broken', 'denied', 'rejected', 'high', 'critical', 'severe', 'cancelled'].includes(s)) return 'hot';
+  if (['pending', 'warn', 'warning', 'partial', 'medium', 'med', 'paused', 'draft', 'unchained', 'superseded', 'awaiting_plan_approval', 'awaiting_breakpoint'].includes(s)) return 'warn';
+  if (['failed', 'error', 'broken', 'denied', 'rejected', 'high', 'critical', 'severe', 'cancelled', 'tampered'].includes(s)) return 'hot';
   return 'default';
 }
 

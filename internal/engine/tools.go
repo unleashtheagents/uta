@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/hooks"
+	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/whiteboard"
 )
 
@@ -218,6 +220,253 @@ func runTool(parent context.Context, spec ToolSpec) ToolResult {
 	}
 	res.Findings = findings
 	return res
+}
+
+// RunToolWithHooks runs an external ToolSpec through the universal lifecycle
+// hooks manager when mgr != nil, firing EventPreToolUse (honoring deny and
+// input overwrite), EventPostToolUse (honoring overwriteResult), and
+// EventPostToolUseFailure on error. When mgr == nil, delegates directly to runTool.
+func RunToolWithHooks(ctx context.Context, mgr *hooks.Manager, sessionID, subtaskID string, spec ToolSpec) ToolResult {
+	if mgr == nil {
+		return runTool(ctx, spec)
+	}
+	inBytes, _ := json.Marshal(map[string]any{
+		"cmd":        spec.Cmd,
+		"args":       spec.Args,
+		"workdir":    spec.Workdir,
+		"shell_mode": spec.ShellMode,
+	})
+	pre := mgr.Fire(ctx, hooks.EventPreToolUse, hooks.HookPayload{
+		Event:     hooks.EventPreToolUse,
+		SessionID: sessionID,
+		SubtaskID: subtaskID,
+		Workdir:   spec.Workdir,
+		Tool:      spec.ID,
+		Input:     json.RawMessage(inBytes),
+	})
+	if pre.Decision == hooks.DecisionDeny {
+		reason := strings.TrimSpace(pre.Reason)
+		if reason == "" {
+			reason = "denied by PreToolUse hook"
+		}
+		return ToolResult{
+			ID:  spec.ID,
+			Err: fmt.Errorf("tool %q denied by hook: %s", spec.ID, reason),
+		}
+	}
+	if len(pre.Overwrite) > 0 {
+		var ov struct {
+			Cmd       *string           `json:"cmd"`
+			Args      []string          `json:"args"`
+			Workdir   *string           `json:"workdir"`
+			ShellMode *bool             `json:"shell_mode"`
+			Env       map[string]string `json:"env"`
+		}
+		if err := json.Unmarshal(pre.Overwrite, &ov); err == nil {
+			if ov.Cmd != nil && strings.TrimSpace(*ov.Cmd) != "" {
+				spec.Cmd = *ov.Cmd
+			}
+			if ov.Args != nil {
+				spec.Args = append([]string(nil), ov.Args...)
+			}
+			if ov.Workdir != nil {
+				spec.Workdir = *ov.Workdir
+			}
+			if ov.ShellMode != nil {
+				spec.ShellMode = *ov.ShellMode
+			}
+			if len(ov.Env) > 0 {
+				if spec.Env == nil {
+					spec.Env = make(map[string]string, len(ov.Env))
+				}
+				for k, v := range ov.Env {
+					spec.Env[k] = v
+				}
+			}
+		}
+	}
+
+	res := runTool(ctx, spec)
+	if res.Err != nil {
+		postFail := mgr.Fire(ctx, hooks.EventPostToolUseFailure, hooks.HookPayload{
+			Event:     hooks.EventPostToolUseFailure,
+			SessionID: sessionID,
+			SubtaskID: subtaskID,
+			Workdir:   spec.Workdir,
+			Tool:      spec.ID,
+			Input:     json.RawMessage(inBytes),
+			Result:    res.Stdout,
+			Error:     res.Err.Error(),
+			IsError:   true,
+		})
+		if postFail.HasOverwriteResult {
+			res.Stderr = postFail.OverwriteResult
+		}
+		return res
+	}
+	post := mgr.Fire(ctx, hooks.EventPostToolUse, hooks.HookPayload{
+		Event:     hooks.EventPostToolUse,
+		SessionID: sessionID,
+		SubtaskID: subtaskID,
+		Workdir:   spec.Workdir,
+		Tool:      spec.ID,
+		Input:     json.RawMessage(inBytes),
+		Result:    res.Stdout,
+		IsError:   false,
+	})
+	if post.HasOverwriteResult {
+		res.Stdout = post.OverwriteResult
+	}
+	return res
+}
+
+// HookedToolGate wraps an optional provider.ToolGate with universal runtime
+// lifecycle hooks (EventPreToolUse, EventPostToolUse, EventPostToolUseFailure)
+// and stamps session/subtask/isolation metadata onto every request.
+type HookedToolGate struct {
+	inner     provider.ToolGate
+	hooks     *hooks.Manager
+	sessionID string
+	subtaskID string
+	workdir   string
+	isolated  bool
+}
+
+// WrapToolGateWithHooks wraps inner with session/subtask stamping and universal
+// lifecycle hooks. Returns nil when both inner and mgr are nil.
+func WrapToolGateWithHooks(inner provider.ToolGate, mgr *hooks.Manager, sessionID, subtaskID, workdir string, isolated bool) provider.ToolGate {
+	if inner == nil && mgr == nil {
+		return nil
+	}
+	if mgr == nil {
+		return scopeToolGate(inner, sessionID, subtaskID, isolated)
+	}
+	return &HookedToolGate{
+		inner:     inner,
+		hooks:     mgr,
+		sessionID: sessionID,
+		subtaskID: subtaskID,
+		workdir:   workdir,
+		isolated:  isolated,
+	}
+}
+
+func (g *HookedToolGate) stamp(req provider.ToolRequest) provider.ToolRequest {
+	if req.SessionID == "" {
+		req.SessionID = g.sessionID
+	}
+	if req.SubtaskID == "" {
+		req.SubtaskID = g.subtaskID
+	}
+	if req.Workdir == "" {
+		req.Workdir = g.workdir
+	}
+	if g.isolated {
+		req.Isolated = true
+	}
+	return req
+}
+
+func rawHookToolInput(arguments string) json.RawMessage {
+	trimmed := strings.TrimSpace(arguments)
+	if trimmed == "" {
+		return json.RawMessage("{}")
+	}
+	if json.Valid([]byte(trimmed)) {
+		return json.RawMessage(trimmed)
+	}
+	b, err := json.Marshal(map[string]string{"raw": trimmed})
+	if err != nil {
+		return json.RawMessage("{}")
+	}
+	return json.RawMessage(b)
+}
+
+// CheckRequest runs EventPreToolUse hooks (honoring deny and overwrite) and
+// delegates to the wrapped ToolGate, returning the potentially overwritten
+// ToolRequest alongside the ToolDecision.
+func (g *HookedToolGate) CheckRequest(ctx context.Context, req provider.ToolRequest) (provider.ToolRequest, provider.ToolDecision, error) {
+	req = g.stamp(req)
+	if g.hooks != nil {
+		res := g.hooks.Fire(ctx, hooks.EventPreToolUse, hooks.HookPayload{
+			Event:     hooks.EventPreToolUse,
+			SessionID: req.SessionID,
+			SubtaskID: req.SubtaskID,
+			Workdir:   req.Workdir,
+			Tool:      req.Tool,
+			Input:     rawHookToolInput(req.Arguments),
+		})
+		if res.Decision == hooks.DecisionDeny {
+			reason := strings.TrimSpace(res.Reason)
+			if reason == "" {
+				reason = "denied by PreToolUse hook"
+			}
+			return req, provider.ToolDecision{Allow: false, Reason: reason, Source: "hook"}, nil
+		}
+		if len(res.Overwrite) > 0 {
+			req.Arguments = string(res.Overwrite)
+		}
+	}
+	if g.inner != nil {
+		dec, err := g.inner.Check(ctx, req)
+		return req, dec, err
+	}
+	return req, provider.ToolDecision{Allow: true, Reason: "allowed by hooks", Source: "hook"}, nil
+}
+
+// Check implements provider.ToolGate.
+func (g *HookedToolGate) Check(ctx context.Context, req provider.ToolRequest) (provider.ToolDecision, error) {
+	_, dec, err := g.CheckRequest(ctx, req)
+	return dec, err
+}
+
+// ApplyAfter runs the wrapped ToolGate.After plus EventPostToolUse (when !isErr)
+// or EventPostToolUseFailure (when isErr), honoring overwriteResult.
+func (g *HookedToolGate) ApplyAfter(ctx context.Context, req provider.ToolRequest, output string, isErr bool) (finalOutput string, overwritten bool, extra string) {
+	req = g.stamp(req)
+	finalOutput = output
+	if g.inner != nil {
+		extra = g.inner.After(ctx, req, output, isErr)
+	}
+	if g.hooks != nil {
+		ev := hooks.EventPostToolUse
+		errText := ""
+		if isErr {
+			ev = hooks.EventPostToolUseFailure
+			errText = output
+		}
+		res := g.hooks.Fire(ctx, ev, hooks.HookPayload{
+			Event:     ev,
+			SessionID: req.SessionID,
+			SubtaskID: req.SubtaskID,
+			Workdir:   req.Workdir,
+			Tool:      req.Tool,
+			Input:     rawHookToolInput(req.Arguments),
+			Result:    output,
+			Error:     errText,
+			IsError:   isErr,
+		})
+		if res.HasOverwriteResult {
+			return res.OverwriteResult, true, extra
+		}
+		if res.Decision == hooks.DecisionDeny && strings.TrimSpace(res.Reason) != "" {
+			if strings.TrimSpace(extra) != "" {
+				extra += "\n"
+			}
+			extra += "[hook feedback] " + strings.TrimSpace(res.Reason)
+		}
+	}
+	return finalOutput, false, extra
+}
+
+// After implements provider.ToolGate. When a PostToolUse / PostToolUseFailure
+// hook supplies overwriteResult, that value is returned so callers observe it.
+func (g *HookedToolGate) After(ctx context.Context, req provider.ToolRequest, output string, isErr bool) string {
+	finalOut, overwritten, extra := g.ApplyAfter(ctx, req, output, isErr)
+	if overwritten {
+		return finalOut
+	}
+	return extra
 }
 
 // ---------- adapters ----------

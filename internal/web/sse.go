@@ -30,13 +30,23 @@ type SteerNotification struct {
 	Ts             time.Time
 }
 
-// NotifyHub fans out wakeups and live Director steer notifications to active
-// SSE clients with a configurable concurrency cap.
+// SSEEvent carries a named real-time server event (such as `plan_pending`,
+// `plan_resolved`, `breakpoint_hit`, or `breakpoint_resolved`) pushed to
+// connected `/api/events/stream` subscribers.
+type SSEEvent struct {
+	Event     string
+	SessionID string
+	Payload   map[string]any
+}
+
+// NotifyHub fans out wakeups, live Director steer notifications, and named
+// control-plane events to active SSE clients with a configurable concurrency cap.
 type NotifyHub struct {
 	mu         sync.Mutex
 	maxClients int
 	subs       map[chan struct{}]struct{}
 	steerSubs  map[chan SteerNotification]struct{}
+	eventSubs  map[chan SSEEvent]struct{}
 }
 
 // NewNotifyHub constructs a NotifyHub with DefaultMaxSSEClients.
@@ -53,6 +63,7 @@ func NewNotifyHubWithLimit(maxClients int) *NotifyHub {
 		maxClients: maxClients,
 		subs:       map[chan struct{}]struct{}{},
 		steerSubs:  map[chan SteerNotification]struct{}{},
+		eventSubs:  map[chan SSEEvent]struct{}{},
 	}
 }
 
@@ -106,6 +117,55 @@ func (h *NotifyHub) UnsubscribeSteer(ch chan SteerNotification) {
 	}
 	h.mu.Lock()
 	delete(h.steerSubs, ch)
+	h.mu.Unlock()
+}
+
+// SubscribeEvents registers a channel receiving named SSE events (e.g. plan_pending).
+func (h *NotifyHub) SubscribeEvents() chan SSEEvent {
+	ch := make(chan SSEEvent, 32)
+	h.mu.Lock()
+	if h.eventSubs == nil {
+		h.eventSubs = map[chan SSEEvent]struct{}{}
+	}
+	h.eventSubs[ch] = struct{}{}
+	h.mu.Unlock()
+	return ch
+}
+
+// UnsubscribeEvents removes a named SSE event subscription channel.
+func (h *NotifyHub) UnsubscribeEvents(ch chan SSEEvent) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	delete(h.eventSubs, ch)
+	h.mu.Unlock()
+}
+
+// BroadcastEvent emits a named SSE event (e.g., "plan_pending", "breakpoint_hit")
+// to connected SSE clients and wakes regular delta subscribers.
+func (h *NotifyHub) BroadcastEvent(eventName, sessionID string, payload map[string]any) {
+	if h == nil || strings.TrimSpace(eventName) == "" {
+		return
+	}
+	ev := SSEEvent{
+		Event:     strings.TrimSpace(eventName),
+		SessionID: strings.TrimSpace(sessionID),
+		Payload:   payload,
+	}
+	h.mu.Lock()
+	for ch := range h.eventSubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	for ch := range h.subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 	h.mu.Unlock()
 }
 
@@ -237,6 +297,8 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 	defer s.hub.Unsubscribe(wakeCh)
 	steerCh := s.hub.SubscribeSteer()
 	defer s.hub.UnsubscribeSteer(steerCh)
+	eventCh := s.hub.SubscribeEvents()
+	defer s.hub.UnsubscribeEvents(eventCh)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -345,6 +407,15 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 				},
 			}), "\n", "")
 			if _, werr := fmt.Fprintf(w, "event: trajectory\ndata: %s\n\n", line); werr != nil {
+				return
+			}
+			flusher.Flush()
+		case cev := <-eventCh:
+			if filterSession != "" && cev.SessionID != "" && cev.SessionID != filterSession {
+				continue
+			}
+			line := strings.ReplaceAll(redactedJSONDump(cev.Payload), "\n", "")
+			if _, werr := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", cev.Event, line); werr != nil {
 				return
 			}
 			flusher.Flush()

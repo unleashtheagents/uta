@@ -15,6 +15,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/hitl"
+	"github.com/unleashtheagents/uta/internal/hooks"
 	"github.com/unleashtheagents/uta/internal/improve"
 	"github.com/unleashtheagents/uta/internal/otel"
 	"github.com/unleashtheagents/uta/internal/principal"
@@ -62,6 +63,7 @@ type orchestrationPreambleConfig struct {
 	// Optional overrides for unit tests or specialized callers.
 	HITL         hitl.Approver
 	ToolGate     provider.ToolGate
+	Hooks        *hooks.Manager
 	SkipToolGate bool
 	Stdin        io.Reader
 	ErrOut       io.Writer
@@ -78,6 +80,7 @@ type orchestrationPreambleResult struct {
 	Vibe           string
 	HITL           hitl.Approver
 	ToolGate       provider.ToolGate
+	Hooks          *hooks.Manager
 	Sentinel       *sentinel.Sentinel
 	RuntimeConfig  config.RuntimeConfig
 	FallbackRouter *provider.FallbackRouter
@@ -248,6 +251,7 @@ type preambleTarget interface {
 	applyMCP(ctx context.Context, mode *profile.MissionProfile, errw io.Writer) string
 	setHITL(h hitl.Approver)
 	setToolGate(g provider.ToolGate)
+	setHooks(h *hooks.Manager)
 	setVibe(vibe string)
 	setSurface(surface string)
 	envSlice() []string
@@ -280,6 +284,12 @@ func (t *runPreambleTarget) setHITL(h hitl.Approver) {
 func (t *runPreambleTarget) setToolGate(g provider.ToolGate) {
 	if t.req.ToolGate == nil {
 		t.req.ToolGate = g
+	}
+}
+
+func (t *runPreambleTarget) setHooks(h *hooks.Manager) {
+	if t.req.Hooks == nil {
+		t.req.Hooks = h
 	}
 }
 
@@ -329,6 +339,8 @@ func (t *resumePreambleTarget) setToolGate(g provider.ToolGate) {
 	}
 }
 
+func (t *resumePreambleTarget) setHooks(*hooks.Manager) {}
+
 func (t *resumePreambleTarget) setVibe(vibe string) { t.req.Vibe = vibe }
 
 func (t *resumePreambleTarget) setSurface(surface string) {
@@ -377,6 +389,8 @@ func (t *improvePreambleTarget) setToolGate(g provider.ToolGate) {
 	}
 }
 
+func (t *improvePreambleTarget) setHooks(*hooks.Manager) {}
+
 func (t *improvePreambleTarget) setVibe(vibe string) { t.req.Vibe = vibe }
 
 func (t *improvePreambleTarget) setSurface(surface string) {
@@ -422,6 +436,8 @@ func (t *auditPreambleTarget) setToolGate(g provider.ToolGate) {
 		t.req.ToolGate = g
 	}
 }
+
+func (t *auditPreambleTarget) setHooks(*hooks.Manager) {}
 
 func (t *auditPreambleTarget) setVibe(vibe string) {
 	t.req.Vibe = vibe
@@ -515,6 +531,8 @@ func (t *missionPreambleTarget) setToolGate(g provider.ToolGate) {
 		t.req.ToolGate = g
 	}
 }
+
+func (t *missionPreambleTarget) setHooks(*hooks.Manager) {}
 
 func (t *missionPreambleTarget) setVibe(string) {}
 
@@ -612,6 +630,8 @@ func (t *discussionPreambleTarget) applyMCP(context.Context, *profile.MissionPro
 func (t *discussionPreambleTarget) setHITL(hitl.Approver) {}
 
 func (t *discussionPreambleTarget) setToolGate(provider.ToolGate) {}
+
+func (t *discussionPreambleTarget) setHooks(*hooks.Manager) {}
 
 func (t *discussionPreambleTarget) setVibe(string) {}
 
@@ -770,6 +790,14 @@ func applyOrchestrationPreamble(
 		target.setToolGate(tg)
 	}
 
+	hookMgr := cfg.Hooks
+	if hookMgr == nil && cfg.App != nil {
+		hookMgr = newHooksManager(cfg.App, workdir, errw)
+	}
+	if target != nil && hookMgr != nil {
+		target.setHooks(hookMgr)
+	}
+
 	surface := strings.TrimSpace(cfg.Surface)
 	if surface == "" {
 		surface = principal.SurfaceCLI
@@ -829,12 +857,37 @@ func applyOrchestrationPreamble(
 		Vibe:           vibe,
 		HITL:           hitlApprover,
 		ToolGate:       tg,
+		Hooks:          hookMgr,
 		Sentinel:       sent,
 		RuntimeConfig:  rtCfg,
 		FallbackRouter: fallbackRouter,
 		OTelExporter:   otelExp,
 		MCPConfigPath:  mcpConfigPath,
 	}, nil
+}
+
+// newHooksManager initializes a trust-gated universal hooks manager for
+// workdir and app.GlobalHome. Fast and side-effect-free when no hook config
+// files exist; repo-local hooks strictly respect sandbox.IsRepoTrusted.
+func newHooksManager(app *App, workdir string, errw io.Writer) *hooks.Manager {
+	if app == nil {
+		return nil
+	}
+	repoDir := strings.TrimSpace(workdir)
+	if repoDir == "" {
+		repoDir = app.EffectiveWorkdir("")
+	}
+	mgr, err := hooks.NewManager(hooks.ManagerOptions{
+		RepoDir: repoDir,
+		UTAHome: app.GlobalHome,
+	})
+	if err != nil {
+		if errw != nil {
+			fmt.Fprintln(errw, "warn: hooks:", err)
+		}
+		return nil
+	}
+	return mgr
 }
 
 // retrospectiveConfig configures a post-session retrospective cadence check.

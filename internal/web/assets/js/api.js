@@ -170,7 +170,14 @@ export const api = {
   runsActive: () => request('/api/runs/active'),
   runStart: (payload) => request('/api/runs', { method: 'POST', body: payload }),
   runCancel: (id) => request(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: {} }),
+  runPlan: (id) => request(`/api/runs/${encodeURIComponent(id)}/plan`),
+  runPlanDecision: (id, payload) => request(`/api/runs/${encodeURIComponent(id)}/plan`, { method: 'POST', body: payload }),
+  runBreakpoint: (id) => request(`/api/runs/${encodeURIComponent(id)}/breakpoint`),
+  runBreakpointAction: (id, payload) => request(`/api/runs/${encodeURIComponent(id)}/breakpoint`, { method: 'POST', body: payload }),
   missionCheck: (payload) => request('/api/missions/check', { method: 'POST', body: payload }),
+  races: () => request('/api/races'),
+  raceDetail: (id) => request(`/api/races/${encodeURIComponent(id)}`),
+  racePick: (id, payload) => request(`/api/races/${encodeURIComponent(id)}/pick`, { method: 'POST', body: payload }),
   worktrees: () => request('/api/worktrees'),
   worktreeDiff: (id) => request(`/api/worktrees/${encodeURIComponent(id)}/diff`),
   worktreeReview: (id, payload) => request(`/api/worktrees/${encodeURIComponent(id)}/review`, { method: 'POST', body: payload }),
@@ -286,7 +293,10 @@ export class LiveStream {
         this._stopPolling();
         this.onStatus('live', 'LIVE · SSE');
       });
-      for (const evtName of ['snapshot', 'trajectory', 'sessions_updated', 'hitl_updated']) {
+      for (const evtName of [
+        'snapshot', 'trajectory', 'sessions_updated', 'hitl_updated',
+        'plan_pending', 'plan_resolved', 'breakpoint_hit', 'breakpoint_resolved',
+      ]) {
         es.addEventListener(evtName, (ev) => {
           if (ev.lastEventId) this.lastEventId = ev.lastEventId;
           let parsed = null;

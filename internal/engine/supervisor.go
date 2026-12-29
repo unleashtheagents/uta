@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/config"
 	"github.com/unleashtheagents/uta/internal/engine/capability"
 	"github.com/unleashtheagents/uta/internal/hitl"
+	"github.com/unleashtheagents/uta/internal/hooks"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
@@ -63,6 +65,13 @@ type Deps struct {
 	// calls made by this Supervisor (can also be set directly on Supervisor
 	// or overridden per run via RunRequest.FallbackWorkers / WithFallbackRouter).
 	FallbackRouter *provider.FallbackRouter
+	// Mailbox is the optional SQLite/in-memory peer mailbox used when
+	// RunRequest.EnablePeerMailbox is true. When nil, the supervisor lazily
+	// constructs whiteboard.NewMailbox(deps.Store).
+	Mailbox *whiteboard.Mailbox
+	// Hooks is the optional universal runtime lifecycle hooks manager. When
+	// nil, all lifecycle hook points are fast no-ops.
+	Hooks *hooks.Manager
 }
 
 // UsageHook is consulted around every provider call. BeforeCall returning
@@ -339,6 +348,31 @@ type RunRequest struct {
 	// proposal and before worker fan-out. Returning an error aborts the run.
 	ApprovePlan func(ctx context.Context, plan Plan) (Plan, error)
 
+	// EnablePeerMailbox, when true, starts an ephemeral loopback MCP server
+	// (uta_board) for mid-turn peer messaging & atomic task claiming, merges
+	// its config into worker RunOptions.MCPConfigPath, appends its allow
+	// patterns when AllowedTools is non-empty, and prepends a peer hint block
+	// to parallel workers' prompts. Defaults to false so unit test fixtures
+	// remain deterministic.
+	EnablePeerMailbox bool
+
+	// Hooks optionally overrides Supervisor.Hooks / Deps.Hooks for this run.
+	Hooks *hooks.Manager
+
+	// GoalLoop configures evidence-enforced completion verification (`--goal-loop`).
+	// When Enabled, Supervisor.Run evaluates EvaluateGoalStop before finalizing
+	// and runs bounded revision turns until satisfied or MaxIterations reached.
+	GoalLoop *GoalLoopPolicy
+
+	// StatePatches carries operator-supplied counterfactual overrides applied
+	// at run start to PriorOutcomes, PreSetSubtasks, and the session whiteboard.
+	StatePatches *StatePatches
+
+	// BreakpointGate, when non-nil, pauses execution right before any subtask
+	// listed in PauseBefore so Web/CLI operators can inspect state, inject
+	// counterfactual StatePatches, continue, or abort cleanly.
+	BreakpointGate *BreakpointGate
+
 	// isolated marks a copy of the request whose Workdir is a subtask's
 	// private workspace. Set by runInWorkspace, read by callProvider.
 	isolated bool
@@ -379,12 +413,149 @@ type Supervisor struct {
 	// FallbackRouter is an optional provider failover router consulted by
 	// callProvider when failing over across providers on infrastructure errors.
 	FallbackRouter *provider.FallbackRouter
+	// Hooks is the optional universal runtime lifecycle hooks manager.
+	Hooks *hooks.Manager
 }
 
 func New(deps Deps) *Supervisor {
 	return &Supervisor{
 		deps:           deps,
 		FallbackRouter: deps.FallbackRouter,
+		Hooks:          deps.Hooks,
+	}
+}
+
+func (s *Supervisor) effectiveHooks(req RunRequest) *hooks.Manager {
+	if req.Hooks != nil {
+		return req.Hooks
+	}
+	if s != nil {
+		if s.Hooks != nil {
+			return s.Hooks
+		}
+		if s.deps.Hooks != nil {
+			return s.deps.Hooks
+		}
+	}
+	return nil
+}
+
+func (s *Supervisor) peerMailbox() *whiteboard.Mailbox {
+	if s != nil && s.deps.Mailbox != nil {
+		return s.deps.Mailbox
+	}
+	if s != nil {
+		return whiteboard.NewMailbox(s.deps.Store)
+	}
+	return whiteboard.NewMailbox(nil)
+}
+
+type peerMailboxSession struct {
+	srv     *PeerMailboxServer
+	tmpDir  string
+	mcpPath string
+}
+
+func (s *Supervisor) startPeerMailboxSession(ctx context.Context, sessionID string, req RunRequest) (*peerMailboxSession, error) {
+	mb := s.peerMailbox()
+	srv, err := StartPeerMailbox(ctx, mb, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	tmpDir, err := os.MkdirTemp("", "uta-peer-mailbox-*")
+	if err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = srv.Close(closeCtx)
+		cancel()
+		return nil, err
+	}
+	mcpPath, err := srv.WriteMCPConfigFile(tmpDir, req.MCPConfigPath)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = srv.Close(closeCtx)
+		cancel()
+		return nil, err
+	}
+	return &peerMailboxSession{
+		srv:     srv,
+		tmpDir:  tmpDir,
+		mcpPath: mcpPath,
+	}, nil
+}
+
+func (p *peerMailboxSession) Close() {
+	if p == nil {
+		return
+	}
+	if p.srv != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = p.srv.Close(closeCtx)
+		cancel()
+	}
+	if p.tmpDir != "" {
+		_ = os.RemoveAll(p.tmpDir)
+	}
+}
+
+func (p *peerMailboxSession) applyToRequest(req *RunRequest) {
+	if p == nil || req == nil {
+		return
+	}
+	req.MCPConfigPath = p.mcpPath
+	patterns := PeerMailboxAllowPatterns()
+	req.PreApproveTools = appendUniqueStrings(req.PreApproveTools, patterns...)
+	if len(req.AllowedTools) > 0 {
+		req.AllowedTools = appendUniqueStrings(req.AllowedTools, patterns...)
+	}
+}
+
+func appendUniqueStrings(base []string, extra ...string) []string {
+	out := append([]string(nil), base...)
+	seen := make(map[string]bool, len(out)+len(extra))
+	for _, s := range out {
+		seen[s] = true
+	}
+	for _, s := range extra {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func (s *Supervisor) applyWhiteboardPatchKV(sessionID string, kv map[string]string) {
+	if len(kv) == 0 || s == nil {
+		return
+	}
+	wb := s.deps.Whiteboard
+	if wb == nil && s.deps.Store != nil && s.deps.Store.DB != nil {
+		wb = whiteboard.New(s.deps.Store.DB)
+	}
+	if wb == nil {
+		return
+	}
+	for _, k := range sortedMapKeys(kv) {
+		val := strings.TrimSpace(kv[k])
+		valJSON := val
+		if !json.Valid([]byte(valJSON)) {
+			b, err := json.Marshal(kv[k])
+			if err != nil {
+				continue
+			}
+			valJSON = string(b)
+		}
+		if _, err := wb.Set(whiteboard.Entry{
+			Key:           k,
+			ValueJSON:     valJSON,
+			AuthorMode:    "state_patch",
+			AuthorSession: sessionID,
+			Ts:            time.Now().UTC(),
+		}); err != nil {
+			s.dbErr(sessionID, "", "whiteboard_state_patch", err)
+		}
 	}
 }
 
@@ -686,6 +857,11 @@ func (s *Supervisor) validateRunRequest(req RunRequest) error {
 	if err := req.Isolation.Validate(); err != nil {
 		return err
 	}
+	if req.StatePatches != nil && !req.StatePatches.IsEmpty() {
+		if err := req.StatePatches.Validate(); err != nil {
+			return err
+		}
+	}
 	// Fail before a session exists when isolation was asked for on a
 	// machine that cannot provide it.
 	if req.Isolation.Enabled() || isolationNeeded(req, Plan{Subtasks: req.PreSetSubtasks}) {
@@ -880,6 +1056,62 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		})
 	}
 
+	// Counterfactual state_patches: apply overrides to PriorOutcomes,
+	// PreSetSubtasks, and session whiteboard before planning/dispatch.
+	if req.StatePatches != nil && !req.StatePatches.IsEmpty() {
+		var blobPut BlobPutFunc
+		if s.deps.Blobs != nil {
+			blobPut = s.deps.Blobs.Put
+		}
+		if len(req.StatePatches.SubtaskOutputs) > 0 {
+			patchedOutcomes, _, perr := req.StatePatches.ApplyToOutcomeSlice(req.PriorOutcomes, blobPut)
+			if perr != nil {
+				s.emit(sessionID, "", trajectory.RunFailed, map[string]any{"reason": perr.Error()})
+				s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
+				return RunResult{SessionID: sessionID, Status: "failed"}, perr
+			}
+			req.PriorOutcomes = patchedOutcomes
+		}
+		if len(req.StatePatches.SubtaskPrompts) > 0 && len(req.PreSetSubtasks) > 0 {
+			req.PreSetSubtasks = req.StatePatches.ApplyToSubtasks(req.PreSetSubtasks)
+		}
+		if len(req.StatePatches.WhiteboardKV) > 0 {
+			s.applyWhiteboardPatchKV(sessionID, req.StatePatches.WhiteboardKV)
+		}
+	}
+
+	// Universal lifecycle hook: SessionStart (nil-safe when Hooks == nil).
+	hookMgr := s.effectiveHooks(req)
+	if hookMgr != nil {
+		startRes := hookMgr.Fire(ctx, hooks.EventSessionStart, hooks.HookPayload{
+			Event:     hooks.EventSessionStart,
+			SessionID: sessionID,
+			Workdir:   req.Workdir,
+			Metadata: map[string]any{
+				"goal":     req.Goal,
+				"worker":   req.WorkerName,
+				"planner":  plannerName,
+				"mode":     req.ModeName,
+				"strategy": pickStrategy(req.Strategy, Plan{Subtasks: req.PreSetSubtasks}),
+			},
+		})
+		if startRes.Decision == hooks.DecisionDeny {
+			reason := firstNonEmpty(strings.TrimSpace(startRes.Reason), "denied by SessionStart hook")
+			s.emit(sessionID, "", trajectory.RunFailed, map[string]any{"reason": reason})
+			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
+			return RunResult{SessionID: sessionID, Status: "failed"}, fmt.Errorf("session_start hook denied: %s", reason)
+		}
+	}
+
+	// Snapshot verifyguard baseline before work begins when GoalLoop is active.
+	var goalGuard *verifyguard.Guard
+	if req.GoalLoop != nil && req.GoalLoop.Enabled && req.GateGuard != nil && strings.TrimSpace(req.Workdir) != "" {
+		g := verifyguard.New(req.GateGuard, req.Workdir)
+		if serr := g.Snapshot(); serr == nil {
+			goalGuard = g
+		}
+	}
+
 	var (
 		plan      Plan
 		outcomes  []SubtaskOutcome
@@ -964,6 +1196,12 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 			})
 		}
 
+		// Apply any remaining counterfactual SubtaskPrompts patches to the
+		// resolved plan (including dynamically planned subtasks).
+		if req.StatePatches != nil && len(req.StatePatches.SubtaskPrompts) > 0 && len(plan.Subtasks) > 0 {
+			plan.Subtasks = req.StatePatches.ApplyToSubtasks(plan.Subtasks)
+		}
+
 		// ----- Workspace isolation -----
 		// Opened once the plan is known: a run whose subtasks all share the
 		// working directory never touches git.
@@ -980,6 +1218,9 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 
 		// ----- Strategy dispatch -----
 		strategy := pickStrategy(req.Strategy, plan)
+		if strategy == "fanout" && req.Strategy == "" && req.BreakpointGate != nil {
+			strategy = "dag"
+		}
 		switch strategy {
 		case "dag":
 			outcomes, anyFailed, abortedFF, stratErr = s.runDAG(ctx, sessionID, plan, req)
@@ -999,6 +1240,13 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 			}
 			if errors.Is(stratErr, ErrHITLDenied) || errors.Is(context.Cause(ctx), ErrHITLDenied) {
 				return s.terminateHITLDenied(sessionID, stratErr)
+			}
+			if errors.Is(stratErr, ErrBreakpointAborted) {
+				s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": stratErr.Error()})
+				s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
+				subs, listErr := s.deps.Store.SubtaskListBySession(sessionID, 0, 0)
+				s.dbErr(sessionID, "", "subtask_list", listErr)
+				return RunResult{SessionID: sessionID, Status: "cancelled", Subtasks: subs}, stratErr
 			}
 			s.emit(sessionID, "", trajectory.RunFailed, map[string]any{"reason": stratErr.Error()})
 			s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
@@ -1087,6 +1335,24 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		}
 	}
 
+	// Universal Stop hooks & --goal-loop evidence gate: evaluate before
+	// finalizing and run bounded revision turns until allowed or MaxIterations.
+	if hookMgr != nil || (req.GoalLoop != nil && req.GoalLoop.Enabled) {
+		var stopErr error
+		finalText, finalRef, anyFailed, stopErr = s.runStopAndGoalLoop(ctx, sessionID, req, hookMgr, goalGuard, finalText, finalRef, anyFailed, len(plan.Subtasks))
+		if stopErr != nil {
+			if susp := suspendedFromErrOrContext(stopErr, ctx); susp != nil {
+				return s.terminateRunSuspended(sessionID, req, susp, runHITL)
+			}
+			if errors.Is(stopErr, budget.ErrBudgetExceeded) {
+				return s.terminateBudgetExhausted(sessionID, stopErr)
+			}
+			if errors.Is(stopErr, ErrHITLDenied) || errors.Is(context.Cause(ctx), ErrHITLDenied) {
+				return s.terminateHITLDenied(sessionID, stopErr)
+			}
+		}
+	}
+
 	status := "completed"
 	if anyFailed {
 		status = "partial"
@@ -1101,6 +1367,153 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		s.consolidateRunOutcome(sessionID, req, &result)
 	}
 	return result, nil
+}
+
+// runStopAndGoalLoop evaluates EventStop hooks and (when enabled) GoalLoopPolicy
+// via EvaluateGoalStop before finalizing Supervisor.Run. Whenever Continue is
+// requested and iter < maxIter, it runs a bounded revision turn with the
+// concrete FeedbackPrompt and re-evaluates until allowed or MaxIterations.
+func (s *Supervisor) runStopAndGoalLoop(
+	ctx context.Context,
+	sessionID string,
+	req RunRequest,
+	hookMgr *hooks.Manager,
+	goalGuard *verifyguard.Guard,
+	finalText, finalRef string,
+	anyFailed bool,
+	baseOrd int,
+) (string, string, bool, error) {
+	maxIter := DefaultGoalLoopMaxIterations
+	if req.GoalLoop != nil && req.GoalLoop.Enabled {
+		maxIter = req.GoalLoop.EffectiveMaxIterations()
+	}
+
+	workerProv, _ := s.deps.Registry.Get(req.WorkerName)
+	for iter := 1; ; iter++ {
+		if ctx.Err() != nil {
+			return finalText, finalRef, anyFailed, ctx.Err()
+		}
+
+		needContinue := false
+		var feedbackParts []string
+		goalLoopHandledByHook := false
+
+		if hookMgr != nil {
+			stopRes := hookMgr.Fire(ctx, hooks.EventStop, hooks.HookPayload{
+				Event:     hooks.EventStop,
+				SessionID: sessionID,
+				Workdir:   req.Workdir,
+				Summary:   finalText,
+				Iteration: iter,
+				Metadata: map[string]any{
+					"goal":       req.Goal,
+					"any_failed": anyFailed,
+				},
+			})
+			for _, o := range stopRes.Outcomes {
+				if o.EvaluatorName == "goal-loop" {
+					goalLoopHandledByHook = true
+					break
+				}
+			}
+			if stopRes.Decision == hooks.DecisionContinue && iter < maxIter {
+				needContinue = true
+				if r := strings.TrimSpace(stopRes.Reason); r != "" {
+					feedbackParts = append(feedbackParts, r)
+				}
+			}
+		}
+
+		if req.GoalLoop != nil && req.GoalLoop.Enabled && !goalLoopHandledByHook {
+			verdict := EvaluateGoalStop(ctx, GoalStopInput{
+				Goal:            req.Goal,
+				SessionID:       sessionID,
+				Workdir:         req.Workdir,
+				Env:             req.Env,
+				Iteration:       iter,
+				EvidenceSummary: finalText,
+				VerifyGuard:     goalGuard,
+				Policy:          *req.GoalLoop,
+			})
+			s.emit(sessionID, "", trajectory.SubtaskStdout, map[string]any{
+				"type":                   "goal_loop",
+				"iteration":              verdict.Iteration,
+				"max_iterations":         verdict.MaxIterations,
+				"complete":               verdict.Complete,
+				"continue":               verdict.Continue,
+				"max_iterations_reached": verdict.MaxIterationsReached,
+				"verify_ran":             verdict.VerifyRan,
+				"verify_passed":          verdict.VerifyPassed,
+				"stop_reason":            verdict.StopReason,
+			})
+			if verdict.Continue {
+				needContinue = true
+				if fb := strings.TrimSpace(verdict.FeedbackPrompt); fb != "" {
+					feedbackParts = append(feedbackParts, fb)
+				}
+			} else if verdict.Complete {
+				anyFailed = false
+			} else if verdict.MaxIterationsReached {
+				anyFailed = true
+			}
+		}
+
+		if !needContinue || iter >= maxIter || workerProv == nil {
+			return finalText, finalRef, anyFailed, nil
+		}
+
+		feedback := strings.Join(feedbackParts, "\n\n")
+		if strings.TrimSpace(feedback) == "" {
+			feedback = "Completion was blocked by a Stop hook. Fix the remaining issues and provide an updated summary."
+		}
+		revPrompt := fmt.Sprintf(
+			"Your previous attempt to complete the goal was not accepted.\n\nOriginal goal:\n%s\n\nPrevious summary:\n%s\n\nRequired fixes:\n%s\n\nApply the required fixes now and return an updated, concrete completion summary.",
+			req.Goal, Truncate(finalText, 4000), feedback,
+		)
+
+		revSpec := SubtaskSpec{
+			ID:     fmt.Sprintf("goal-loop-rev-%d", iter),
+			Title:  fmt.Sprintf("Goal-loop revision %d", iter),
+			Prompt: revPrompt,
+			Worker: req.WorkerName,
+		}
+		revSubID := uuid.NewString()
+		var promptRef string
+		if s.deps.Blobs != nil {
+			promptRef, _ = s.deps.Blobs.Put([]byte(revPrompt), "txt")
+		}
+		s.dbErr(sessionID, revSubID, "create_subtask", s.deps.Store.CreateSubtask(store.Subtask{
+			ID: revSubID, SessionID: sessionID, Ord: baseOrd + iter - 1, SpecID: revSpec.ID,
+			Title: revSpec.Title, PromptRef: promptRef, Worker: req.WorkerName, Status: "pending",
+		}))
+
+		revReq := req
+		revReq.Isolation = Isolation{}
+		revReq.EnablePeerMailbox = false
+		revReq.BreakpointGate = nil
+		revOutcome := s.runSubtask(ctx, sessionID, revSubID, revSpec, workerProv, req.WorkerName, revReq)
+		if susp := suspendedFromErrOrContext(nil, ctx); susp != nil {
+			return finalText, finalRef, anyFailed, susp
+		}
+		if runBudget := budgetFromContext(ctx); runBudget != nil {
+			if be := runBudget.CheckPreCall(); be != nil {
+				return finalText, finalRef, anyFailed, be
+			}
+		}
+		if cause := context.Cause(ctx); cause != nil && errors.Is(cause, ErrHITLDenied) {
+			return finalText, finalRef, anyFailed, cause
+		}
+		if !revOutcome.Failed && strings.TrimSpace(revOutcome.Result) != "" {
+			finalText = revOutcome.Result
+			if s.deps.Blobs != nil {
+				if ref, perr := s.deps.Blobs.Put([]byte(finalText), "txt"); perr == nil {
+					finalRef = ref
+				}
+			}
+		} else if revOutcome.Failed {
+			anyFailed = true
+		}
+	}
 }
 
 // runPlanner calls the planner and parses its output into a Plan.
@@ -1258,13 +1671,15 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 			Error:             err.Error(),
 			ErrorKind:         kind,
 		}))
-		return SubtaskOutcome{
+		outcome := SubtaskOutcome{
 			ID:     spec.ID,
 			Title:  spec.Title,
 			Worker: workerName,
 			Result: fmt.Sprintf("subtask failed (%s): %v", kind, err),
 			Failed: true,
 		}
+		s.fireTaskCompletedHook(ctx, sessionID, subtaskID, spec, workerName, req, outcome)
+		return outcome
 	}
 
 	resultRef := ""
@@ -1299,12 +1714,37 @@ func (s *Supervisor) runSubtask(ctx context.Context, sessionID, subtaskID string
 		RawOutputRef:      rawRef,
 		MetaJSON:          subtaskFullMeta(spec, result.TokensIn, result.TokensOut, result.ApproxUSDCents, result.ExactUSD, resultRef),
 	}))
-	return SubtaskOutcome{
+	outcome := SubtaskOutcome{
 		ID:     spec.ID,
 		Title:  spec.Title,
 		Worker: workerName,
 		Result: result.FinalText,
 	}
+	s.fireTaskCompletedHook(ctx, sessionID, subtaskID, spec, workerName, req, outcome)
+	return outcome
+}
+
+func (s *Supervisor) fireTaskCompletedHook(ctx context.Context, sessionID, subtaskID string, spec SubtaskSpec, workerName string, req RunRequest, outcome SubtaskOutcome) {
+	hookMgr := s.effectiveHooks(req)
+	if hookMgr == nil {
+		return
+	}
+	_ = hookMgr.Fire(ctx, hooks.EventTaskCompleted, hooks.HookPayload{
+		Event:     hooks.EventTaskCompleted,
+		SessionID: sessionID,
+		SubtaskID: subtaskID,
+		Workdir:   req.Workdir,
+		Result:    outcome.Result,
+		IsError:   outcome.Failed,
+		Summary:   Truncate(outcome.Result, 4000),
+		Metadata: map[string]any{
+			"spec_id": spec.ID,
+			"title":   spec.Title,
+			"worker":  workerName,
+			"failed":  outcome.Failed,
+			"skipped": outcome.Skipped,
+		},
+	})
 }
 
 func subtaskSpecMeta(spec SubtaskSpec) string {
@@ -1416,7 +1856,7 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 		MaxRetries:      maxRetries,
 		MCPConfigPath:   req.MCPConfigPath,
 		Role:            roleFromContext(ctx),
-		ToolGate:        scopeToolGate(req.ToolGate, sessionID, subtaskID, req.isolated),
+		ToolGate:        WrapToolGateWithHooks(req.ToolGate, s.effectiveHooks(req), sessionID, subtaskID, req.Workdir, req.isolated),
 	}
 	gate := capability.NewGate(req.AllowedTools, req.DeniedTools)
 	hState := hitlStateFromContext(ctx)
@@ -2254,6 +2694,23 @@ func (s *Supervisor) runFanout(ctx context.Context, sessionID string, plan Plan,
 	var wg sync.WaitGroup
 	anyFailed := false
 	var mu sync.Mutex
+	var bpAbortErr error
+
+	workerReq := req
+	var peerIDs []string
+	var pmSess *peerMailboxSession
+	if req.EnablePeerMailbox && len(plan.Subtasks) >= 2 {
+		pm, pmErr := s.startPeerMailboxSession(ctx, sessionID, req)
+		if pmErr == nil {
+			pmSess = pm
+			defer pmSess.Close()
+			pmSess.applyToRequest(&workerReq)
+			peerIDs = make([]string, len(plan.Subtasks))
+			for i, sp := range plan.Subtasks {
+				peerIDs[i] = sp.ID
+			}
+		}
+	}
 
 	subCtx, cancelSubs := context.WithCancelCause(ctx)
 	defer cancelSubs(nil)
@@ -2307,7 +2764,52 @@ func (s *Supervisor) runFanout(ctx context.Context, sessionID string, plan Plan,
 			}
 			defer func() { <-sem }()
 
-			outcome := s.runSubtask(subCtx, sessionID, subtaskID, spec, subtaskWorker, subtaskWorkerName, req)
+			runSpec := spec
+			if workerReq.BreakpointGate != nil && workerReq.BreakpointGate.ShouldPause(runSpec.ID) {
+				dec, berr := workerReq.BreakpointGate.WaitIfNeeded(subCtx, BreakpointSnapshot{
+					SessionID:     sessionID,
+					SpecID:        runSpec.ID,
+					Title:         runSpec.Title,
+					Worker:        subtaskWorkerName,
+					Prompt:        runSpec.Prompt,
+					PriorOutcomes: append([]SubtaskOutcome(nil), workerReq.PriorOutcomes...),
+					PausedAt:      time.Now().UTC(),
+				})
+				if berr != nil || dec.Action == BreakpointAbort {
+					abortErr := berr
+					if abortErr == nil {
+						abortErr = ErrBreakpointAborted
+					}
+					now := time.Now()
+					s.dbErr(sessionID, subtaskID, "update_subtask", s.deps.Store.UpdateSubtask(store.Subtask{
+						ID: subtaskID, Status: "cancelled", CompletedAt: &now,
+						Error: abortErr.Error(), ErrorKind: "cancelled",
+					}))
+					mu.Lock()
+					outcomes[i] = SubtaskOutcome{ID: runSpec.ID, Title: runSpec.Title, Worker: subtaskWorkerName, Result: "cancelled: " + abortErr.Error(), Failed: true}
+					anyFailed = true
+					if bpAbortErr == nil {
+						bpAbortErr = abortErr
+					}
+					mu.Unlock()
+					cancelSubs(abortErr)
+					return
+				}
+				if !dec.StatePatches.IsEmpty() {
+					if patched, ok := dec.StatePatches.SubtaskPrompts[runSpec.ID]; ok && strings.TrimSpace(patched) != "" {
+						runSpec.Prompt = patched
+					}
+					if len(dec.StatePatches.WhiteboardKV) > 0 {
+						s.applyWhiteboardPatchKV(sessionID, dec.StatePatches.WhiteboardKV)
+					}
+				}
+			}
+
+			if pmSess != nil {
+				runSpec.Prompt = PeerMailboxPromptHint(runSpec.ID, peerIDs) + "\n" + runSpec.Prompt
+			}
+
+			outcome := s.runSubtask(subCtx, sessionID, subtaskID, runSpec, subtaskWorker, subtaskWorkerName, workerReq)
 			mu.Lock()
 			outcomes[i] = outcome
 			if outcome.Failed {
@@ -2323,6 +2825,9 @@ func (s *Supervisor) runFanout(ctx context.Context, sessionID string, plan Plan,
 
 	if susp := suspendedFromErrOrContext(nil, ctx); susp != nil {
 		return outcomes, anyFailed, false, susp
+	}
+	if bpAbortErr != nil {
+		return outcomes, anyFailed, false, bpAbortErr
 	}
 	abortedByFailFast := anyFailed && req.FailFast && subCtx.Err() != nil
 	return outcomes, anyFailed, abortedByFailFast, nil

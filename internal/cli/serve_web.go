@@ -142,6 +142,26 @@ func buildWebDeps(ctx context.Context, app *App, errOut io.Writer, token string)
 		}
 		return preamble.Close, nil
 	}
+	deps.StartForkedRun = func(runCtx context.Context, opts web.ForkRunOptions) (engine.RunResult, error) {
+		req := opts.RunRequest
+		if !opts.StatePatches.IsEmpty() {
+			sp := opts.StatePatches.Clone()
+			req.StatePatches = &sp
+		}
+		if opts.BreakpointGate != nil {
+			req.BreakpointGate = opts.BreakpointGate
+		}
+		if req.Hooks == nil {
+			req.Hooks = newHooksManager(app, req.Workdir, errOut)
+		}
+		if opts.Supervisor != nil && opts.Supervisor.Hooks == nil && req.Hooks != nil {
+			opts.Supervisor.Hooks = req.Hooks
+		}
+		return opts.Supervisor.Run(runCtx, req)
+	}
+	deps.PickRaceWinner = func(pickCtx context.Context, raceID, candidateID string, cleanupLosers bool) (any, error) {
+		return engine.IntegrateRaceWinner(pickCtx, app.StateDir, raceID, candidateID, cleanupLosers)
+	}
 	deps.ResumeSuspended = func(resumeCtx context.Context, run store.SuspendedRun) error {
 		bus := trajectory.NewBus()
 		defer bus.Shutdown()
@@ -163,6 +183,7 @@ func buildWebDeps(ctx context.Context, app *App, errOut io.Writer, token string)
 			Whiteboard:     wbStore,
 			Usage:          app.Usage,
 			FallbackRouter: deps.FallbackRouter,
+			Hooks:          newHooksManager(app, workdir, errOut),
 		})
 
 		var stateMeta struct {
@@ -215,6 +236,9 @@ func buildWebDeps(ctx context.Context, app *App, errOut io.Writer, token string)
 				return err
 			}
 			defer preamble.Close()
+			if preamble.Hooks != nil {
+				sup.Hooks = preamble.Hooks
+			}
 			_, err = sup.ResumeDAG(runCtx, run.SessionID, &override)
 			return err
 		case "reflector":

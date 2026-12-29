@@ -358,10 +358,13 @@ type WaterfallSpan struct {
 	USDCents   int64            `json:"usd_cents,omitempty"`
 	Error      string           `json:"error,omitempty"`
 	ResultText string           `json:"result_text,omitempty"`
+	Prompt     string           `json:"prompt,omitempty"`
 	Events     []WaterfallEvent `json:"events"`
 }
 
-func buildSessionWaterfall(st *store.Store, sessionID string) (map[string]any, error) {
+const maxWaterfallPromptBytes = 16 * 1024
+
+func buildSessionWaterfall(st *store.Store, blobs *store.Blobs, sessionID string) (map[string]any, error) {
 	sess, err := st.GetSession(sessionID)
 	if err != nil {
 		return nil, err
@@ -474,6 +477,16 @@ func buildSessionWaterfall(st *store.Store, sessionID string) (map[string]any, e
 		if evs == nil {
 			evs = []WaterfallEvent{}
 		}
+		var promptText string
+		if blobs != nil && strings.TrimSpace(sub.PromptRef) != "" {
+			var pbuf bytes.Buffer
+			if perr := blobs.Get(sub.PromptRef, &pbuf); perr == nil && pbuf.Len() > 0 {
+				promptText = pbuf.String()
+				if len(promptText) > maxWaterfallPromptBytes {
+					promptText = promptText[:maxWaterfallPromptBytes]
+				}
+			}
+		}
 		spans = append(spans, WaterfallSpan{
 			ID:         sub.ID,
 			SpecID:     sub.SpecID,
@@ -490,6 +503,7 @@ func buildSessionWaterfall(st *store.Store, sessionID string) (map[string]any, e
 			USDCents:   usage.USDCents,
 			Error:      sub.Error,
 			ResultText: sub.ResultText,
+			Prompt:     promptText,
 			Events:     evs,
 		})
 	}
@@ -535,7 +549,7 @@ func (s *Server) handleWaterfall(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	wf, err := buildSessionWaterfall(s.deps.Store, resolvedID)
+	wf, err := buildSessionWaterfall(s.deps.Store, s.deps.Blobs, resolvedID)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -851,6 +865,10 @@ func isCompletedSubtaskStatus(status string) bool {
 }
 
 func planSessionFork(st *store.Store, blobs *store.Blobs, resolvedID, throughSpecID, goalOverride string) (sessionForkPlan, int, error) {
+	return planSessionForkWithPatches(st, blobs, resolvedID, throughSpecID, goalOverride, engine.StatePatches{})
+}
+
+func planSessionForkWithPatches(st *store.Store, blobs *store.Blobs, resolvedID, throughSpecID, goalOverride string, patches engine.StatePatches) (sessionForkPlan, int, error) {
 	var out sessionForkPlan
 	sess, err := st.GetSession(resolvedID)
 	if err != nil {
@@ -1041,9 +1059,11 @@ func planSessionFork(st *store.Store, blobs *store.Blobs, resolvedID, throughSpe
 	out.EffectiveGoal = firstNonEmptyStr(trimmedGoal, sess.Goal)
 	out.GoalChanged = trimmedGoal != "" && trimmedGoal != sess.Goal
 
-	// When keeping the original goal and remaining subtasks exist with stored
-	// prompt blobs, re-execute those exact remaining DAG nodes directly.
-	if !out.GoalChanged && blobs != nil {
+	// Keep through_spec_id + RerunSpecs intact whenever the goal is unchanged OR
+	// counterfactual state_patches are supplied (fixing the old limitation where
+	// prompt/output overrides forced a full replan).
+	preserveDAGSpecs := !out.GoalChanged || !patches.IsEmpty()
+	if preserveDAGSpecs && (blobs != nil || len(patches.SubtaskPrompts) > 0) {
 		var rerun []engine.SubtaskSpec
 		rerunSet := map[string]bool{}
 		allPromptsOK := true
@@ -1052,19 +1072,25 @@ func planSessionFork(st *store.Store, blobs *store.Blobs, resolvedID, throughSpe
 			if preservedSet[sid] {
 				continue
 			}
-			if strings.TrimSpace(sub.PromptRef) == "" {
-				allPromptsOK = false
-				break
-			}
-			var pbuf bytes.Buffer
-			if perr := blobs.Get(sub.PromptRef, &pbuf); perr != nil || strings.TrimSpace(pbuf.String()) == "" {
-				allPromptsOK = false
-				break
+			var promptText string
+			if patchedPrompt, hasPatch := patches.SubtaskPrompts[sid]; hasPatch && strings.TrimSpace(patchedPrompt) != "" {
+				promptText = patchedPrompt
+			} else {
+				if blobs == nil || strings.TrimSpace(sub.PromptRef) == "" {
+					allPromptsOK = false
+					break
+				}
+				var pbuf bytes.Buffer
+				if perr := blobs.Get(sub.PromptRef, &pbuf); perr != nil || strings.TrimSpace(pbuf.String()) == "" {
+					allPromptsOK = false
+					break
+				}
+				promptText = pbuf.String()
 			}
 			spec := engine.SubtaskSpec{
 				ID:           sid,
 				Title:        sub.Title,
-				Prompt:       pbuf.String(),
+				Prompt:       promptText,
 				Worker:       sub.Worker,
 				FilesTouched: metas[i].FilesTouched,
 				Gate:         metas[i].Gate,
@@ -1099,6 +1125,22 @@ func planSessionFork(st *store.Store, blobs *store.Blobs, resolvedID, throughSpe
 	}
 
 	return out, http.StatusOK, nil
+}
+
+func updateMetaResultRef(metaJSON, resultRef string) string {
+	if strings.TrimSpace(resultRef) == "" {
+		return metaJSON
+	}
+	m := map[string]any{}
+	if strings.TrimSpace(metaJSON) != "" {
+		_ = json.Unmarshal([]byte(metaJSON), &m)
+	}
+	m["result_ref"] = resultRef
+	b, err := json.Marshal(m)
+	if err != nil {
+		return metaJSON
+	}
+	return string(b)
 }
 
 func forkApprovePlanHook(preservedIDs []string) func(context.Context, engine.Plan) (engine.Plan, error) {
@@ -1148,17 +1190,28 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		SessionID     string `json:"session_id"`
-		SubtaskID     string `json:"subtask_id"`
-		ThroughSpecID string `json:"through_spec_id"`
-		Goal          string `json:"goal"`
-		Worker        string `json:"worker"`
-		Mode          string `json:"mode"`
-		Execute       bool   `json:"execute"`
-		DryRun        bool   `json:"dry_run"`
+		SessionID     string              `json:"session_id"`
+		SubtaskID     string              `json:"subtask_id"`
+		ThroughSpecID string              `json:"through_spec_id"`
+		Goal          string              `json:"goal"`
+		Worker        string              `json:"worker"`
+		Mode          string              `json:"mode"`
+		Execute       bool                `json:"execute"`
+		DryRun        bool                `json:"dry_run"`
+		StatePatches  engine.StatePatches `json:"state_patches"`
+		PauseBefore   []string            `json:"pause_before"`
 	}
 	if err := decodeBoundedJSON(w, r, &req); err != nil {
 		writeDecodeJSONError(w, err)
+		return
+	}
+	if err := req.StatePatches.Validate(); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pauseBefore, pbErr := engine.ValidatePauseBefore(req.PauseBefore)
+	if pbErr != nil {
+		writeJSONError(w, http.StatusBadRequest, pbErr.Error())
 		return
 	}
 	throughTarget := strings.TrimSpace(req.ThroughSpecID)
@@ -1175,7 +1228,14 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	forkPlan, statusCode, ferr := planSessionFork(s.deps.Store, s.deps.Blobs, srcID, throughTarget, req.Goal)
+	// Capture original unpatched rerun specs before applying prompt overrides so
+	// provenance hashes reflect original -> patched transitions accurately.
+	baseForkPlan, statusCode, ferr := planSessionForkWithPatches(s.deps.Store, s.deps.Blobs, srcID, throughTarget, req.Goal, engine.StatePatches{})
+	if ferr != nil {
+		writeJSONError(w, statusCode, ferr.Error())
+		return
+	}
+	forkPlan, statusCode, ferr := planSessionForkWithPatches(s.deps.Store, s.deps.Blobs, srcID, throughTarget, req.Goal, req.StatePatches)
 	if ferr != nil {
 		writeJSONError(w, statusCode, ferr.Error())
 		return
@@ -1187,7 +1247,35 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		if previewWorker == "" || previewWorker == "auto" {
 			previewWorker = firstNonEmptyStr(srcSess.Worker, "auto")
 		}
-		writeJSONRedacted(w, http.StatusOK, map[string]any{
+		var previewRecords []engine.StatePatchRecord
+		if !req.StatePatches.IsEmpty() {
+			patchedOutcomes, outRecs, perr := req.StatePatches.ApplyToOutcomeSlice(forkPlan.PriorOutcomes, nil)
+			if perr != nil {
+				writeJSONError(w, http.StatusBadRequest, perr.Error())
+				return
+			}
+			forkPlan.PriorOutcomes = patchedOutcomes
+			promptRecs, _ := req.StatePatches.BuildPromptPatchRecords(baseForkPlan.RerunSpecs, nil)
+			previewRecords = append(previewRecords, outRecs...)
+			previewRecords = append(previewRecords, promptRecs...)
+			previewRecords = append(previewRecords, req.StatePatches.BuildWhiteboardPatchRecords()...)
+			for _, item := range forkPlan.PreservedItems {
+				if sid, ok := item["spec_id"].(string); ok {
+					if patched, exists := req.StatePatches.SubtaskOutputs[sid]; exists {
+						item["result"] = patched
+						item["patched"] = true
+					}
+				}
+			}
+			for _, item := range forkPlan.RerunItems {
+				if sid, ok := item["spec_id"].(string); ok {
+					if _, exists := req.StatePatches.SubtaskPrompts[sid]; exists {
+						item["patched_prompt"] = true
+					}
+				}
+			}
+		}
+		resp := map[string]any{
 			"ok":                 true,
 			"dry_run":            true,
 			"parent_session_id":  srcID,
@@ -1200,8 +1288,72 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 			"rerun_goal":         forkPlan.EffectiveGoal,
 			"worker":             previewWorker,
 			"was_dag":            forkPlan.WasDAG,
-		})
+		}
+		if !req.StatePatches.IsEmpty() {
+			resp["state_patches"] = req.StatePatches
+			resp["patch_records"] = previewRecords
+		}
+		if len(pauseBefore) > 0 {
+			resp["pause_before"] = pauseBefore
+		}
+		writeJSONRedacted(w, http.StatusOK, resp)
 		return
+	}
+
+	// Persist counterfactual state_patches into content-addressed Blobs before
+	// dispatching or persisting the forked session.
+	var (
+		allPatchRecords   []engine.StatePatchRecord
+		patchedOutputRefs = map[string]string{}
+		patchedPromptRefs = map[string]string{}
+	)
+	if !req.StatePatches.IsEmpty() {
+		var blobPut engine.BlobPutFunc
+		if s.deps.Blobs != nil {
+			blobPut = s.deps.Blobs.Put
+		}
+		patchedOutcomes, outRecs, perr := req.StatePatches.ApplyToOutcomeSlice(forkPlan.PriorOutcomes, blobPut)
+		if perr != nil {
+			writeJSONError(w, http.StatusInternalServerError, perr.Error())
+			return
+		}
+		forkPlan.PriorOutcomes = patchedOutcomes
+		for _, rec := range outRecs {
+			if rec.PatchedRef != "" {
+				patchedOutputRefs[rec.Target] = rec.PatchedRef
+			}
+		}
+		for _, item := range forkPlan.PreservedItems {
+			if sid, ok := item["spec_id"].(string); ok {
+				if patched, exists := req.StatePatches.SubtaskOutputs[sid]; exists {
+					item["result"] = patched
+					item["patched"] = true
+				}
+			}
+		}
+		if len(forkPlan.RerunSpecs) > 0 {
+			forkPlan.RerunSpecs = req.StatePatches.ApplyToSubtasks(forkPlan.RerunSpecs)
+		}
+		promptRecs, prErr := req.StatePatches.BuildPromptPatchRecords(baseForkPlan.RerunSpecs, blobPut)
+		if prErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, prErr.Error())
+			return
+		}
+		for _, rec := range promptRecs {
+			if rec.PatchedRef != "" {
+				patchedPromptRefs[rec.Target] = rec.PatchedRef
+			}
+		}
+		for _, item := range forkPlan.RerunItems {
+			if sid, ok := item["spec_id"].(string); ok {
+				if _, exists := req.StatePatches.SubtaskPrompts[sid]; exists {
+					item["patched_prompt"] = true
+				}
+			}
+		}
+		allPatchRecords = append(allPatchRecords, outRecs...)
+		allPatchRecords = append(allPatchRecords, promptRecs...)
+		allPatchRecords = append(allPatchRecords, req.StatePatches.BuildWhiteboardPatchRecords()...)
 	}
 
 	// Resolve explicit mode (400 if unknown) or inherit parent session mode.
@@ -1299,6 +1451,10 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		if len(forkPlan.RerunSpecs) == 0 && len(forkPlan.PreservedIDs) > 0 {
 			runReq.ApprovePlan = forkApprovePlanHook(forkPlan.PreservedIDs)
 		}
+		if !req.StatePatches.IsEmpty() {
+			sp := req.StatePatches.Clone()
+			runReq.StatePatches = &sp
+		}
 
 		cleanupRun, perr := s.configureRun(runCtx, &runReq, RunConfigOptions{
 			Bus:      bus,
@@ -1327,6 +1483,24 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 			forkRunID string
 			finished  bool
 		)
+		var bpGate *engine.BreakpointGate
+		if len(pauseBefore) > 0 {
+			bpGate = engine.NewBreakpointGate(pauseBefore)
+		}
+		forkOpts := ForkRunOptions{
+			ParentSessionID: srcID,
+			ThroughSpecID:   forkPlan.ThroughSpecID,
+			RunRequest:      runReq,
+			StatePatches:    req.StatePatches.Clone(),
+			PatchRecords:    append([]engine.StatePatchRecord(nil), allPatchRecords...),
+			PauseBefore:     append([]string(nil), pauseBefore...),
+			BreakpointGate:  bpGate,
+			Bus:             bus,
+			Recorder:        rec,
+			Supervisor:      sup,
+			Mode:            selectedMode,
+			Cancel:          cancelRun,
+		}
 		sendSID := func(id string) {
 			if id == "" {
 				return
@@ -1342,9 +1516,19 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 						Goal:      forkPlan.EffectiveGoal,
 						Worker:    execWorker,
 						Mode:      effMode,
+						Status:    "running",
 						StartedAt: startedAt,
 						cancel:    cancelRun,
 					})
+					if bpGate != nil {
+						s.RegisterBreakpointGate(id, bpGate)
+					}
+				}
+				if len(req.StatePatches.WhiteboardKV) > 0 {
+					s.applyWhiteboardPatches(id, req.StatePatches.WhiteboardKV)
+				}
+				if len(allPatchRecords) > 0 {
+					s.recordStatePatchedEvent(id, rec, srcID, forkPlan.ThroughSpecID, allPatchRecords, pauseBefore)
 				}
 				sessionIDCh <- id
 			})
@@ -1364,6 +1548,7 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 				sid := forkRunID
 				stateMu.Unlock()
 				if sid != "" {
+					s.UnregisterBreakpointGate(sid)
 					s.activeRuns.Unregister(sid)
 				}
 				cleanupRun()
@@ -1372,7 +1557,18 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 				s.activeRuns.ReleaseSlot()
 				s.hub.Notify()
 			}()
-			res, rerr := sup.Run(runCtx, runReq)
+			var (
+				res  engine.RunResult
+				rerr error
+			)
+			if s.deps.StartForkedRun != nil {
+				res, rerr = s.deps.StartForkedRun(runCtx, forkOpts)
+			} else {
+				if bpGate != nil {
+					runReq.BreakpointGate = bpGate
+				}
+				res, rerr = sup.Run(runCtx, runReq)
+			}
 			if res.SessionID != "" {
 				sendSID(res.SessionID)
 			} else if rerr != nil {
@@ -1399,7 +1595,7 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		if createdID != "" {
 			resumeCmd = "uta run --resume-session " + shortID(createdID)
 		}
-		writeJSONRedacted(w, http.StatusOK, map[string]any{
+		liveResp := map[string]any{
 			"ok":                 true,
 			"accepted":           true,
 			"session_id":         createdID,
@@ -1414,7 +1610,15 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 			"worker":             execWorker,
 			"status":             "dispatched",
 			"resume_cmd":         resumeCmd,
-		})
+		}
+		if !req.StatePatches.IsEmpty() {
+			liveResp["state_patches"] = req.StatePatches
+			liveResp["patch_records"] = allPatchRecords
+		}
+		if len(pauseBefore) > 0 {
+			liveResp["pause_before"] = pauseBefore
+		}
+		writeJSONRedacted(w, http.StatusOK, liveResp)
 		return
 	}
 
@@ -1430,12 +1634,19 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 	}
 
 	forkID := uuid.NewString()
-	metaBytes, _ := json.Marshal(map[string]any{
+	metaObj := map[string]any{
 		"forked_from":          srcID,
 		"forked_subtask":       forkPlan.MatchedSubtaskID,
 		"through_spec_id":      forkPlan.ThroughSpecID,
 		"resumed_from_session": srcID,
-	})
+	}
+	if !req.StatePatches.IsEmpty() {
+		metaObj["state_patches"] = req.StatePatches
+	}
+	if len(pauseBefore) > 0 {
+		metaObj["pause_before"] = pauseBefore
+	}
+	metaBytes, _ := json.Marshal(metaObj)
 	if err := s.deps.Store.CreateSession(store.Session{
 		ID:        forkID,
 		Goal:      forkGoal,
@@ -1467,23 +1678,41 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		Payload:   goalPayload,
 	})
 
+	if len(req.StatePatches.WhiteboardKV) > 0 {
+		s.applyWhiteboardPatches(forkID, req.StatePatches.WhiteboardKV)
+	}
+	if len(allPatchRecords) > 0 {
+		s.recordStatePatchedEvent(forkID, rec, srcID, forkPlan.ThroughSpecID, allPatchRecords, pauseBefore)
+	}
+
+	outcomesByID := make(map[string]engine.SubtaskOutcome, len(forkPlan.PriorOutcomes))
+	for _, po := range forkPlan.PriorOutcomes {
+		outcomesByID[po.ID] = po
+	}
 	for i, sub := range forkPlan.PreservedSubtasks {
 		newSubID := uuid.NewString()
 		now := time.Now()
+		specID := firstNonEmptyStr(sub.SpecID, fmt.Sprintf("s%d", i+1))
 		resText := sub.ResultText
-		if i < len(forkPlan.PriorOutcomes) && forkPlan.PriorOutcomes[i].Result != "" {
+		if po, ok := outcomesByID[specID]; ok && po.Result != "" {
+			resText = po.Result
+		} else if i < len(forkPlan.PriorOutcomes) && forkPlan.PriorOutcomes[i].Result != "" {
 			resText = forkPlan.PriorOutcomes[i].Result
+		}
+		subMeta := sub.MetaJSON
+		if ref, ok := patchedOutputRefs[specID]; ok && ref != "" {
+			subMeta = updateMetaResultRef(subMeta, ref)
 		}
 		_ = s.deps.Store.CreateSubtask(store.Subtask{
 			ID:        newSubID,
 			SessionID: forkID,
 			Ord:       i,
-			SpecID:    firstNonEmptyStr(sub.SpecID, fmt.Sprintf("s%d", i+1)),
+			SpecID:    specID,
 			Title:     sub.Title,
 			PromptRef: sub.PromptRef,
 			Worker:    sub.Worker,
 			Status:    "completed",
-			MetaJSON:  sub.MetaJSON,
+			MetaJSON:  subMeta,
 		})
 		_ = s.deps.Store.UpdateSubtask(store.Subtask{
 			ID:                newSubID,
@@ -1493,19 +1722,24 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 			CompletedAt:       &now,
 			ResultText:        resText,
 			RawOutputRef:      sub.RawOutputRef,
-			MetaJSON:          sub.MetaJSON,
+			MetaJSON:          subMeta,
 		})
 	}
 
-	if !forkPlan.GoalChanged && len(forkPlan.RerunSubtasks) > 0 {
+	if (!forkPlan.GoalChanged || !req.StatePatches.IsEmpty()) && len(forkPlan.RerunSubtasks) > 0 {
 		for j, sub := range forkPlan.RerunSubtasks {
+			specID := firstNonEmptyStr(sub.SpecID, fmt.Sprintf("fork-%d", len(forkPlan.PreservedSubtasks)+j+1))
+			promptRef := sub.PromptRef
+			if ref, ok := patchedPromptRefs[specID]; ok && ref != "" {
+				promptRef = ref
+			}
 			_ = s.deps.Store.CreateSubtask(store.Subtask{
 				ID:        uuid.NewString(),
 				SessionID: forkID,
 				Ord:       len(forkPlan.PreservedSubtasks) + j,
-				SpecID:    firstNonEmptyStr(sub.SpecID, fmt.Sprintf("fork-%d", len(forkPlan.PreservedSubtasks)+j+1)),
+				SpecID:    specID,
 				Title:     sub.Title,
-				PromptRef: sub.PromptRef,
+				PromptRef: promptRef,
 				Worker:    firstNonEmptyStr(sub.Worker, worker),
 				Status:    "pending",
 				MetaJSON:  sub.MetaJSON,
@@ -1529,7 +1763,7 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.hub.Notify()
-	writeJSONRedacted(w, http.StatusOK, map[string]any{
+	staticResp := map[string]any{
 		"ok":                 true,
 		"session_id":         forkID,
 		"parent_session_id":  srcID,
@@ -1543,5 +1777,13 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		"worker":             worker,
 		"status":             "pending",
 		"resume_cmd":         "uta run --resume-session " + shortID(forkID),
-	})
+	}
+	if !req.StatePatches.IsEmpty() {
+		staticResp["state_patches"] = req.StatePatches
+		staticResp["patch_records"] = allPatchRecords
+	}
+	if len(pauseBefore) > 0 {
+		staticResp["pause_before"] = pauseBefore
+	}
+	writeJSONRedacted(w, http.StatusOK, staticResp)
 }

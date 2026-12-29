@@ -81,6 +81,24 @@ type RunConfigOptions struct {
 	ErrOut   io.Writer
 }
 
+// ForkRunOptions carries counterfactual fork state (StatePatches, PauseBefore
+// node breakpoints, attached BreakpointGate, and configured RunRequest) into
+// Deps.StartForkedRun for Wave 2 engine integration.
+type ForkRunOptions struct {
+	ParentSessionID string
+	ThroughSpecID   string
+	RunRequest      engine.RunRequest
+	StatePatches    engine.StatePatches
+	PatchRecords    []engine.StatePatchRecord
+	PauseBefore     []string
+	BreakpointGate  *engine.BreakpointGate
+	Bus             *trajectory.Bus
+	Recorder        *trajectory.Recorder
+	Supervisor      *engine.Supervisor
+	Mode            *profile.MissionProfile
+	Cancel          context.CancelFunc
+}
+
 // DashData carries pre-collected dashboard sections and rendered mode panes
 // for GET /api/dash, avoiding duplicate SQLite queries when a host (such as
 // internal/cli) builds mode panes from the same snapshot.
@@ -138,6 +156,8 @@ type Deps struct {
 	NebiusStatus     func() any
 	ACPConfig        func(client string) (string, bool)
 	ConfigureRun     func(ctx context.Context, req *engine.RunRequest, opts RunConfigOptions) (func(), error)
+	StartForkedRun   func(ctx context.Context, opts ForkRunOptions) (engine.RunResult, error)
+	PickRaceWinner   func(ctx context.Context, raceID, candidateID string, cleanupLosers bool) (any, error)
 	ResumeSuspended  func(ctx context.Context, run store.SuspendedRun) error
 	DefaultWorker    func(avail []string) string
 	ResolveProvider  func(name string) (provider.AgentProvider, bool)
@@ -156,9 +176,11 @@ type Server struct {
 	deps        Deps
 	ctx         context.Context
 	hub         *NotifyHub
-	activeRuns  *ActiveRunRegistry
-	ledgerCache *LedgerCache
-	hitlNonces  *hitl.NonceCache
+	activeRuns   *ActiveRunRegistry
+	ledgerCache  *LedgerCache
+	pendingPlans *pendingPlanRegistry
+	breakpoints  *breakpointRegistry
+	hitlNonces   *hitl.NonceCache
 	a2aTasks    *a2aTaskRegistry
 	provCache   providerCache
 
@@ -195,14 +217,16 @@ func NewServer(deps Deps) *Server {
 	}
 
 	s := &Server{
-		deps:        deps,
-		ctx:         ctx,
-		hub:         hub,
-		activeRuns:  activeRuns,
-		ledgerCache: ledgerCache,
-		hitlNonces:  hitl.NewNonceCache(hitl.DefaultMaxNonces),
-		a2aTasks:    newA2ATaskRegistry(defaultMaxA2ATasks),
-		resuming:    make(map[string]struct{}),
+		deps:         deps,
+		ctx:          ctx,
+		hub:          hub,
+		activeRuns:   activeRuns,
+		ledgerCache:  ledgerCache,
+		pendingPlans: newPendingPlanRegistry(),
+		breakpoints:  newBreakpointRegistry(),
+		hitlNonces:   hitl.NewNonceCache(hitl.DefaultMaxNonces),
+		a2aTasks:     newA2ATaskRegistry(defaultMaxA2ATasks),
+		resuming:     make(map[string]struct{}),
 	}
 	if deps.Store != nil {
 		s.SetA2ATaskStore(NewSQLiteA2ATaskStore(deps.Store))
@@ -213,7 +237,9 @@ func NewServer(deps Deps) *Server {
 	s.registerSessionRoutes(mux)
 	s.registerSSERoutes(mux)
 	s.registerRunRoutes(mux)
+	s.registerPlanStudioRoutes(mux)
 	s.registerWorktreeRoutes(mux)
+	s.registerRaceRoutes(mux)
 	s.registerPRRoutes(mux)
 	s.registerProtocolRoutes(mux)
 	s.registerSearchRoutes(mux)

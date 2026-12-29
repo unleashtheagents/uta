@@ -60,19 +60,23 @@ func newRunCmd() *cobra.Command {
 		preApprove      []string
 		fallbackWorkers []string
 		workdir         string
-		workflowFile   string
-		strategyFlag   string
-		maxWallSeconds int
-		resumeSession  string
-		verifyCmd      string
-		verifyRetries  int
-		budgetUSD      float64
-		budgetTokens   int64
-		plannerScout   bool
-		heterogeneous  bool
-		planStudio     bool
-		guardFlags     verifyGuardFlags
-		isoFlags       isolationFlags
+		workflowFile    string
+		planFile        string
+		strategyFlag    string
+		maxWallSeconds  int
+		resumeSession   string
+		verifyCmd       string
+		verifyRetries   int
+		goalLoop        bool
+		goalMaxIter     int
+		peerMailbox     bool
+		budgetUSD       float64
+		budgetTokens    int64
+		plannerScout    bool
+		heterogeneous   bool
+		planStudio      bool
+		guardFlags      verifyGuardFlags
+		isoFlags        isolationFlags
 	)
 
 	cmd := &cobra.Command{
@@ -96,10 +100,29 @@ func newRunCmd() *cobra.Command {
 			var preSet []engine.SubtaskSpec
 			var skipSynth bool
 			var workflowGoal string
+			var planGoal string
+			var planVerifyCmds []string
 			var workflowEnv []string
 			var workflowIsolation *config.WorkflowIsolation
 			var workflowFallback config.FallbackConfig
 			var workflowRedactPII bool
+
+			if workflowFile != "" && strings.TrimSpace(planFile) != "" {
+				return errors.New("--plan-file cannot be combined with -f/--file")
+			}
+
+			if strings.TrimSpace(planFile) != "" {
+				art, err := engine.LoadPlanArtifact(strings.TrimSpace(planFile))
+				if err != nil {
+					return fmt.Errorf("load plan file %q: %w", planFile, err)
+				}
+				planGoal = engine.PlanArtifactToRunGoal(art)
+				preSet = engine.CloneSubtaskSpecs(art.Subtasks)
+				planVerifyCmds = append([]string(nil), art.VerifyCommands...)
+				if !cmd.Flags().Changed("verify") && strings.TrimSpace(verifyCmd) == "" && len(planVerifyCmds) > 0 {
+					verifyCmd = joinVerifyCommands(planVerifyCmds)
+				}
+			}
 
 			if workflowFile != "" {
 				wf, err := config.LoadWorkflow(workflowFile)
@@ -194,11 +217,17 @@ func newRunCmd() *cobra.Command {
 			if strings.TrimSpace(goal) == "" {
 				goal = workflowGoal
 			}
-			if strings.TrimSpace(goal) == "" && resumeSession == "" {
-				return errors.New("--goal/-g is required (or pass via -f workflow.yaml, as positional args, or use --resume-session)")
+			if strings.TrimSpace(goal) == "" {
+				goal = planGoal
 			}
-			if resumeSession != "" && (goal != "" || workflowFile != "") {
-				return errors.New("--resume-session recovers the prior session's goal and plan; don't combine it with --goal or -f")
+			if strings.TrimSpace(goal) == "" && resumeSession == "" {
+				return errors.New("--goal/-g is required (or pass via -f workflow.yaml, --plan-file, as positional args, or use --resume-session)")
+			}
+			if resumeSession != "" && (goal != "" || workflowFile != "" || strings.TrimSpace(planFile) != "") {
+				return errors.New("--resume-session recovers the prior session's goal and plan; don't combine it with --goal, -f, or --plan-file")
+			}
+			if cmd.Flags().Changed("goal-max-iterations") && goalMaxIter <= 0 {
+				return errors.New("--goal-max-iterations must be >= 1")
 			}
 
 			app, err := newApp(cmd.Context())
@@ -311,6 +340,9 @@ func newRunCmd() *cobra.Command {
 				renderDone = rdr.Subscribe(bus)
 			}
 
+			if app.InProject() && workdir == "" {
+				workdir = app.ProjectRoot
+			}
 			recorder := trajectory.NewRecorder(app.Store)
 			deps := engine.Deps{
 				Store:          app.Store,
@@ -322,12 +354,10 @@ func newRunCmd() *cobra.Command {
 				FallbackRouter: fallbackRouter,
 				Memory:         memory.NewFromEnv(app.Store.DB),
 				Whiteboard:     whiteboard.New(app.Store.DB),
+				Hooks:          newHooksManager(app, workdir, cmd.ErrOrStderr()),
 			}
 			sup := engine.New(deps)
 
-			if app.InProject() && workdir == "" {
-				workdir = app.ProjectRoot
-			}
 			refDir := workdir
 			if refDir == "" {
 				refDir, _ = os.Getwd()
@@ -377,6 +407,23 @@ func newRunCmd() *cobra.Command {
 				PlannerScout:         plannerScout,
 				AvailableSpecialists: specialists,
 				Isolation:            isoFlags.resolve(cmd, app, workflowIsolation),
+				EnablePeerMailbox:    peerMailbox,
+			}
+			if goalLoop {
+				var evidencePaths []string
+				for _, sp := range preSet {
+					for _, f := range sp.FilesTouched {
+						if f = strings.TrimSpace(f); f != "" {
+							evidencePaths = append(evidencePaths, f)
+						}
+					}
+				}
+				req.GoalLoop = &engine.GoalLoopPolicy{
+					Enabled:              true,
+					MaxIterations:        goalMaxIter,
+					RequireVerifyCmd:     strings.TrimSpace(verifyCmd),
+					RequireEvidencePaths: dedupeCLIPlanStrings(evidencePaths),
+				}
 			}
 			if planStudio && !yes && !direct {
 				req.ApprovePlan = func(ctx context.Context, p engine.Plan) (engine.Plan, error) {
@@ -385,7 +432,7 @@ func newRunCmd() *cobra.Command {
 			}
 			if direct {
 				if len(preSet) > 0 {
-					return errors.New("--direct cannot be combined with a workflow file that defines subtasks")
+					return errors.New("--direct cannot be combined with a workflow file or --plan-file that defines subtasks")
 				}
 				applyDirectMode(&req)
 				if req.Isolation.Enabled() {
@@ -408,6 +455,9 @@ func newRunCmd() *cobra.Command {
 				return err
 			}
 			defer preamble.Close()
+			if preamble.Hooks != nil {
+				sup.Hooks = preamble.Hooks
+			}
 			mode := preamble.Mode
 
 			if budgetUSD > 0 {
@@ -531,7 +581,7 @@ func newRunCmd() *cobra.Command {
 			// repair loop. Test-in-the-loop is the biggest quality
 			// equalizer for weaker local models — ground truth compensates
 			// for what the model guesses wrong.
-			if strings.TrimSpace(verifyCmd) != "" {
+			if strings.TrimSpace(verifyCmd) != "" && !goalLoop {
 				guard, gerr := guardFlags.build(app, workdir)
 				if gerr != nil {
 					return gerr
@@ -587,14 +637,44 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&fallbackWorkers, "fallback", nil, "comma-separated fallback worker chain on auth/quota/transport/429/5xx errors (overrides UTA_FALLBACK_WORKERS)")
 	cmd.Flags().StringVar(&workdir, "workdir", "", "working directory exposed to the worker (defaults to CWD)")
 	cmd.Flags().StringVarP(&workflowFile, "file", "f", "", "load a uta.yaml workflow file (flags can still override its fields)")
+	cmd.Flags().StringVar(&planFile, "plan-file", "", "load a saved .uta/plans/<slug>.md plan artifact (goal, subtasks, and default --verify)")
 	cmd.Flags().StringVar(&strategyFlag, "strategy", "", "orchestration strategy: fanout (parallel, default) or dag (with needs+gates). Auto-detected from workflow YAML if unset.")
 	cmd.Flags().StringVar(&resumeSession, "resume-session", "", "re-enter a crashed/cancelled session: completed subtasks are recovered (not re-paid), the remainder re-runs, synthesis covers the whole plan")
 	cmd.Flags().StringVar(&verifyCmd, "verify", "", "after the run, execute this shell command in the workdir; on non-zero exit, feed its output back to the worker and retry the fix. Put your tests/build here — the single biggest quality lever for local models.")
 	cmd.Flags().IntVar(&verifyRetries, "verify-retries", 2, "max repair attempts when --verify keeps failing")
+	cmd.Flags().BoolVar(&goalLoop, "goal-loop", false, "enforce completion evidence (--verify, deliverables, and summary) with bounded revision turns before stopping")
+	cmd.Flags().IntVar(&goalMaxIter, "goal-max-iterations", engine.DefaultGoalLoopMaxIterations, "maximum stop/revision iterations for --goal-loop")
+	cmd.Flags().BoolVar(&peerMailbox, "peer-mailbox", false, "enable ephemeral loopback MCP peer mailbox (uta_board) for mid-turn worker coordination")
 	guardFlags.register(cmd)
 	isoFlags.register(cmd)
 
 	return cmd
+}
+
+func joinVerifyCommands(cmds []string) string {
+	var parts []string
+	for _, c := range cmds {
+		if t := strings.TrimSpace(c); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	return strings.Join(parts, " && ")
+}
+
+func dedupeCLIPlanStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 // printRecoveryHint tells the user how to pick a stopped run back up.
