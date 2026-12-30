@@ -19,6 +19,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/engine"
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/principal"
+	"github.com/unleashtheagents/uta/internal/privacy"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/redact"
@@ -48,41 +49,43 @@ var runRunnerRegistry = sandbox.DefaultRunnerRegistry
 
 func newRunCmd() *cobra.Command {
 	var (
-		goal           string
-		workerName     string
-		plannerName    string
-		synthName      string
-		runnerName     string
-		compactOver    int
-		maxParallel    int
-		maxSubtasks    int
-		subtaskTimeout time.Duration
-		runTimeout     time.Duration
-		failFast       bool
-		yes            bool
-		direct         bool
-		printAnswer    bool
-		printJSONL      bool
-		preApprove      []string
-		fallbackWorkers []string
-		workdir         string
-		workflowFile    string
-		planFile        string
-		strategyFlag    string
-		maxWallSeconds  int
-		resumeSession   string
-		verifyCmd       string
-		verifyRetries   int
-		goalLoop        bool
-		goalMaxIter     int
-		peerMailbox     bool
-		budgetUSD       float64
-		budgetTokens    int64
-		plannerScout    bool
-		heterogeneous   bool
-		planStudio      bool
-		guardFlags      verifyGuardFlags
-		isoFlags        isolationFlags
+		goal                string
+		workerName          string
+		plannerName         string
+		synthName           string
+		runnerName          string
+		compactOver         int
+		maxParallel         int
+		maxSubtasks         int
+		subtaskTimeout      time.Duration
+		runTimeout          time.Duration
+		failFast            bool
+		yes                 bool
+		direct              bool
+		printAnswer         bool
+		printJSONL          bool
+		preApprove          []string
+		fallbackWorkers     []string
+		workdir             string
+		workflowFile        string
+		planFile            string
+		strategyFlag        string
+		maxWallSeconds      int
+		resumeSession       string
+		verifyCmd           string
+		verifyRetries       int
+		goalLoop            bool
+		goalMaxIter         int
+		peerMailbox         bool
+		budgetUSD           float64
+		budgetTokens        int64
+		plannerScout        bool
+		heterogeneous       bool
+		planStudio          bool
+		privacyShield       string
+		privacyAutoDownload bool
+		guardFlags          verifyGuardFlags
+		isoFlags            isolationFlags
 	)
 
 	cmd := &cobra.Command{
@@ -234,6 +237,11 @@ func newRunCmd() *cobra.Command {
 			}
 			if cmd.Flags().Changed("goal-max-iterations") && goalMaxIter <= 0 {
 				return errors.New("--goal-max-iterations must be >= 1")
+			}
+			if strings.TrimSpace(privacyShield) != "" {
+				if _, perr := privacy.ParseMode(privacyShield); perr != nil {
+					return fmt.Errorf("invalid --privacy-shield %q: %w", privacyShield, perr)
+				}
 			}
 
 			selectedRunnerKey := strings.ToLower(strings.TrimSpace(runnerName))
@@ -441,6 +449,8 @@ func newRunCmd() *cobra.Command {
 				AvailableSpecialists: specialists,
 				Isolation:            isoFlags.resolve(cmd, app, workflowIsolation),
 				EnablePeerMailbox:    peerMailbox,
+				PrivacyShield:        strings.TrimSpace(privacyShield),
+				PrivacyAutoDownload:  privacyAutoDownload,
 			}
 			if goalLoop {
 				var evidencePaths []string
@@ -679,6 +689,8 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&goalLoop, "goal-loop", false, "enforce completion evidence (--verify, deliverables, and summary) with bounded revision turns before stopping")
 	cmd.Flags().IntVar(&goalMaxIter, "goal-max-iterations", engine.DefaultGoalLoopMaxIterations, "maximum stop/revision iterations for --goal-loop")
 	cmd.Flags().BoolVar(&peerMailbox, "peer-mailbox", false, "enable ephemeral loopback MCP peer mailbox (uta_board) for mid-turn worker coordination")
+	cmd.Flags().StringVar(&privacyShield, "privacy-shield", "", "local privacy shield mode: off|deterministic|hybrid (overrides .uta/privacy.yaml and UTA_PRIVACY_SHIELD)")
+	cmd.Flags().BoolVar(&privacyAutoDownload, "privacy-auto-download", false, "allow hybrid privacy shield to download missing SHA-256-verified Hugging Face GGUF models automatically")
 	guardFlags.register(cmd)
 	isoFlags.register(cmd)
 

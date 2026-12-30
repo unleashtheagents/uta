@@ -79,13 +79,26 @@ func (s *Server) resolveUsageGuard() engine.UsageHook {
 
 // ActiveRun describes an in-flight supervisor run managed by this server.
 type ActiveRun struct {
-	SessionID string    `json:"session_id"`
-	Goal      string    `json:"goal"`
-	Worker    string    `json:"worker"`
-	Mode      string    `json:"mode,omitempty"`
-	Status    string    `json:"status,omitempty"`
-	StartedAt time.Time `json:"started_at"`
-	cancel    context.CancelFunc
+	SessionID     string    `json:"session_id"`
+	Goal          string    `json:"goal"`
+	Worker        string    `json:"worker"`
+	Mode          string    `json:"mode,omitempty"`
+	PrivacyShield string    `json:"privacy_shield,omitempty"`
+	Status        string    `json:"status,omitempty"`
+	StartedAt     time.Time `json:"started_at"`
+	cancel        context.CancelFunc
+}
+
+// RunLaunchRequest is the JSON payload accepted by POST /api/runs.
+type RunLaunchRequest struct {
+	Goal          string   `json:"goal"`
+	Mode          string   `json:"mode"`
+	Worker        string   `json:"worker"`
+	MaxSubtasks   int      `json:"max_subtasks"`
+	Isolate       bool     `json:"isolate"`
+	ReviewPlan    bool     `json:"review_plan"`
+	PauseBefore   []string `json:"pause_before"`
+	PrivacyShield string   `json:"privacy_shield"`
 }
 
 // ActiveRunRegistry tracks active runs and enforces a concurrency semaphore cap.
@@ -199,12 +212,13 @@ func (reg *ActiveRunRegistry) List() []ActiveRun {
 			continue
 		}
 		out = append(out, ActiveRun{
-			SessionID: r.SessionID,
-			Goal:      r.Goal,
-			Worker:    r.Worker,
-			Mode:      r.Mode,
-			Status:    r.Status,
-			StartedAt: r.StartedAt,
+			SessionID:     r.SessionID,
+			Goal:          r.Goal,
+			Worker:        r.Worker,
+			Mode:          r.Mode,
+			PrivacyShield: r.PrivacyShield,
+			Status:        r.Status,
+			StartedAt:     r.StartedAt,
 		})
 	}
 	reg.mu.Unlock()
@@ -225,15 +239,7 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
-	var req struct {
-		Goal        string   `json:"goal"`
-		Mode        string   `json:"mode"`
-		Worker      string   `json:"worker"`
-		MaxSubtasks int      `json:"max_subtasks"`
-		Isolate     bool     `json:"isolate"`
-		ReviewPlan  bool     `json:"review_plan"`
-		PauseBefore []string `json:"pause_before"`
-	}
+	var req RunLaunchRequest
 	if err := decodeBoundedJSON(w, r, &req); err != nil {
 		writeDecodeJSONError(w, err)
 		return
@@ -245,6 +251,11 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.MaxSubtasks < 0 || req.MaxSubtasks > maxRunSubtasks {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("max_subtasks must be between 0 and %d", maxRunSubtasks))
+		return
+	}
+	privacyShield, ok := normalizePrivacyShieldMode(req.PrivacyShield)
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid privacy_shield %q: must be off, deterministic, or hybrid", req.PrivacyShield))
 		return
 	}
 	pauseBefore, perr := engine.ValidatePauseBefore(req.PauseBefore)
@@ -327,13 +338,14 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cleanupRun, err := s.configureRun(runCtx, &runReq, RunConfigOptions{
-		Bus:      bus,
-		Recorder: rec,
-		Cancel:   cancelRun,
-		Workdir:  workdir,
-		Mode:     modeProf,
-		HITL:     runReq.HITL,
-		ErrOut:   s.errOut(),
+		Bus:           bus,
+		Recorder:      rec,
+		Cancel:        cancelRun,
+		Workdir:       workdir,
+		Mode:          modeProf,
+		HITL:          runReq.HITL,
+		ErrOut:        s.errOut(),
+		PrivacyShield: privacyShield,
 	})
 	if err != nil {
 		cancelRun()
@@ -375,13 +387,14 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 			stateMu.Unlock()
 			if stillRunning {
 				s.activeRuns.Register(&ActiveRun{
-					SessionID: id,
-					Goal:      goal,
-					Worker:    worker,
-					Mode:      effMode,
-					Status:    "running",
-					StartedAt: startedAt,
-					cancel:    cancelRun,
+					SessionID:     id,
+					Goal:          goal,
+					Worker:        worker,
+					Mode:          effMode,
+					PrivacyShield: privacyShield,
+					Status:        "running",
+					StartedAt:     startedAt,
+					cancel:        cancelRun,
 				})
 				if bpGate != nil {
 					s.RegisterBreakpointGate(id, bpGate)
@@ -464,6 +477,9 @@ func (s *Server) handleRunLaunch(w http.ResponseWriter, r *http.Request) {
 			"mode":        effMode,
 			"worker":      worker,
 			"review_plan": req.ReviewPlan,
+		}
+		if privacyShield != "" {
+			resp["privacy_shield"] = privacyShield
 		}
 		if len(pauseBefore) > 0 {
 			resp["pause_before"] = pauseBefore

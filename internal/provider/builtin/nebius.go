@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/unleashtheagents/uta/internal/engine/capability"
+	"github.com/unleashtheagents/uta/internal/privacy"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/skills"
 )
@@ -332,7 +333,7 @@ func (m *nebiusChatMessage) UnmarshalJSON(data []byte) error {
 
 // thinking returns whichever reasoning field the server populated.
 func (m nebiusChatMessage) thinking() string {
-	if strings.TrimSpace(m.ReasoningContent) != "" {
+	if m.ReasoningContent != "" {
 		return m.ReasoningContent
 	}
 	return m.Reasoning
@@ -764,6 +765,7 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 	}
 	var totalReasoningTokens, totalCachedTokens, totalCacheWriteTokens int64
 	reasoningRetried := false
+	shield := n.activePrivacyShield(opts)
 
 	maxRounds := p.toolRounds(opts.Env)
 	closingTurn := false
@@ -790,6 +792,13 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			chatReq.StreamOptions = &nebiusStreamOpts{IncludeUsage: true}
 		}
 		p.applyRequestOptions(&chatReq, opts.Env, baseURL, model)
+		if shield != nil {
+			maskedMsgs, merr := maskOutboundMessages(ctx, shield, chatReq.Messages)
+			if merr != nil {
+				return provider.RunResult{ExitCode: 1}, fmt.Errorf("%s privacy shield mask: %w", name, merr)
+			}
+			chatReq.Messages = maskedMsgs
+		}
 		reqBody, err := json.Marshal(chatReq)
 		if err != nil {
 			return provider.RunResult{ExitCode: 1}, fmt.Errorf("%s marshal request: %w", name, err)
@@ -853,7 +862,12 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 			if isSSE {
 				// Incremental: deltas reach the listener as they arrive.
 				var sseReason int64
-				sseText, sseThink, sseIn, sseOut, sseCacheRead, sseCacheWrite, rawBytes, sseReason, sseCalls = parseNebiusSSEStream(resp.Body, model, events)
+				var textRestorer, thinkRestorer *privacy.StreamRestorer
+				if shield != nil {
+					textRestorer = shield.NewStreamRestorer()
+					thinkRestorer = shield.NewStreamRestorer()
+				}
+				sseText, sseThink, sseIn, sseOut, sseCacheRead, sseCacheWrite, rawBytes, sseReason, sseCalls = parseNebiusSSEStream(resp.Body, model, events, textRestorer, thinkRestorer)
 				totalReasoningTokens += sseReason
 				_ = resp.Body.Close()
 				streamed = true
@@ -918,6 +932,38 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 		}
 		if assistantMsg.Role == "" {
 			assistantMsg.Role = "assistant"
+		}
+		if shield != nil {
+			if !streamed {
+				if assistantMsg.Content != "" {
+					assistantMsg.Content, _ = shield.Deanonymize(assistantMsg.Content)
+				}
+				if assistantMsg.ReasoningContent != "" {
+					assistantMsg.ReasoningContent, _ = shield.Deanonymize(assistantMsg.ReasoningContent)
+				}
+				if assistantMsg.Reasoning != "" {
+					assistantMsg.Reasoning, _ = shield.Deanonymize(assistantMsg.Reasoning)
+				}
+			}
+			for i := range assistantMsg.ToolCalls {
+				if assistantMsg.ToolCalls[i].Function.Arguments != "" {
+					restoredArgs, _, rerr := shield.DeanonymizeJSON(assistantMsg.ToolCalls[i].Function.Arguments)
+					if rerr == nil {
+						assistantMsg.ToolCalls[i].Function.Arguments = restoredArgs
+					}
+					if drifted := shield.DetectDrift(assistantMsg.ToolCalls[i].Function.Arguments); len(drifted) > 0 {
+						emitPrivacyDriftWarning(events, name, model, "tool_arguments", drifted)
+					}
+				}
+			}
+			if drifted := shield.DetectDrift(assistantMsg.Content); len(drifted) > 0 {
+				emitPrivacyDriftWarning(events, name, model, "assistant_text", drifted)
+			}
+			if th := assistantMsg.thinking(); th != "" {
+				if drifted := shield.DetectDrift(th); len(drifted) > 0 {
+					emitPrivacyDriftWarning(events, name, model, "reasoning", drifted)
+				}
+			}
 		}
 		assistantMsg.Content = stripThinkTags(assistantMsg.Content)
 		if len(assistantMsg.ToolCalls) == 0 && len(roundTools) > 0 && p.textToolCalls(opts.Env) {
@@ -1057,7 +1103,25 @@ func (n *Nebius) runTurn(ctx context.Context, sessionID, prompt string, opts pro
 				}
 			}
 			if !gated {
-				verdict = n.sentinelCheck(ctx, client, apiKey, baseURL, tc, opts)
+				sentinelTC := tc
+				sentinelOpts := opts
+				if shield != nil && sentinelGuardedTools[tc.Function.Name] && p.sentinelEnabled(opts.Env) {
+					if sentinelTC.Function.Arguments != "" {
+						maskedArgs, merr := maskToolArgumentsJSON(ctx, shield, sentinelTC.Function.Arguments)
+						if merr != nil {
+							return provider.RunResult{ExitCode: 1}, fmt.Errorf("%s privacy shield sentinel mask: %w", name, merr)
+						}
+						sentinelTC.Function.Arguments = maskedArgs
+					}
+					if sentinelOpts.Workdir != "" {
+						maskedWorkdir, _, merr := shield.Anonymize(ctx, sentinelOpts.Workdir)
+						if merr != nil {
+							return provider.RunResult{ExitCode: 1}, fmt.Errorf("%s privacy shield sentinel mask: %w", name, merr)
+						}
+						sentinelOpts.Workdir = maskedWorkdir
+					}
+				}
+				verdict = n.sentinelCheck(ctx, client, apiKey, baseURL, sentinelTC, sentinelOpts)
 				if verdict.Blocked && !p.sentinelStrict(opts.Env) &&
 					(tc.Function.Name == "write_file" || tc.Function.Name == "edit_file") {
 					// File tools are path-confined and every write is
@@ -1304,8 +1368,17 @@ func (n *OpenAICompatible) saveSessionHistory(sessionID string, history []nebius
 // the moment it arrives. Reasoning deltas are collected separately and
 // returned as thinking; usage arrives on the final chunk when the request
 // asked for stream_options.include_usage. raw holds every byte read so the
-// caller can persist the exchange.
-func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Event) (finalText, thinking string, tokensIn, tokensOut, cacheReadTokens, cacheWriteTokens int64, raw []byte, reasoningTokens int64, calls []nebiusToolCall) {
+// caller can persist the exchange. Optional restorers (textRestorer, and
+// optionally thinkRestorer) restore split privacy placeholders incrementally
+// before deltas are emitted or accumulated.
+func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Event, restorers ...*privacy.StreamRestorer) (finalText, thinking string, tokensIn, tokensOut, cacheReadTokens, cacheWriteTokens int64, raw []byte, reasoningTokens int64, calls []nebiusToolCall) {
+	var textRestorer, thinkRestorer *privacy.StreamRestorer
+	if len(restorers) > 0 {
+		textRestorer = restorers[0]
+	}
+	if len(restorers) > 1 {
+		thinkRestorer = restorers[1]
+	}
 	var buf, think, rawBuf, pending strings.Builder
 	// Tool-call deltas arrive keyed by index: the first carries id, type and
 	// the function name, later ones append argument fragments.
@@ -1329,6 +1402,19 @@ func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Even
 		pending.Reset()
 		lastFlush = time.Now()
 	}
+	flushRestorers := func() {
+		if textRestorer != nil {
+			if tail := textRestorer.Flush(); tail != "" {
+				buf.WriteString(tail)
+				pending.WriteString(tail)
+			}
+		}
+		if thinkRestorer != nil {
+			if tail := thinkRestorer.Flush(); tail != "" {
+				think.WriteString(tail)
+			}
+		}
+	}
 	defer flush()
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
@@ -1341,7 +1427,12 @@ func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Even
 			continue
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
+		if payload == "" {
+			continue
+		}
+		if payload == "[DONE]" {
+			flushRestorers()
+			flush()
 			continue
 		}
 		var chunk nebiusChatResponse
@@ -1389,36 +1480,49 @@ func parseNebiusSSEStream(r io.Reader, model string, events chan<- provider.Even
 				}
 				cur.Function.Arguments += tc.Function.Arguments
 			}
-			if t := c.Delta.thinking(); t != "" {
-				think.WriteString(t)
-			} else if t := c.Message.thinking(); t != "" {
-				think.WriteString(t)
+			t := c.Delta.thinking()
+			if t == "" {
+				t = c.Message.thinking()
+			}
+			if t != "" {
+				if thinkRestorer != nil {
+					t = thinkRestorer.Push(t)
+				}
+				if t != "" {
+					think.WriteString(t)
+				}
 			}
 			delta := c.Delta.Content
 			if delta == "" {
 				delta = c.Message.Content
 			}
 			if delta != "" {
-				buf.WriteString(delta)
-				pending.WriteString(delta)
-				switch {
-				case strings.Contains(delta, "\n") || pending.Len() >= 80:
-					flush()
-				case time.Since(lastFlush) >= 60*time.Millisecond:
-					// Time-based flush: stop at the last space so a word is
-					// never split across two lines of the progress view.
-					if cut := strings.LastIndexByte(pending.String(), ' '); cut > 0 {
-						rest := pending.String()[cut+1:]
-						head := pending.String()[:cut+1]
-						pending.Reset()
-						pending.WriteString(head)
+				if textRestorer != nil {
+					delta = textRestorer.Push(delta)
+				}
+				if delta != "" {
+					buf.WriteString(delta)
+					pending.WriteString(delta)
+					switch {
+					case strings.Contains(delta, "\n") || pending.Len() >= 80:
 						flush()
-						pending.WriteString(rest)
+					case time.Since(lastFlush) >= 60*time.Millisecond:
+						// Time-based flush: stop at the last space so a word is
+						// never split across two lines of the progress view.
+						if cut := strings.LastIndexByte(pending.String(), ' '); cut > 0 {
+							rest := pending.String()[cut+1:]
+							head := pending.String()[:cut+1]
+							pending.Reset()
+							pending.WriteString(head)
+							flush()
+							pending.WriteString(rest)
+						}
 					}
 				}
 			}
 		}
 	}
+	flushRestorers()
 	flush()
 	for _, idx := range callOrder {
 		c := *callByIndex[idx]

@@ -1,7 +1,9 @@
 package builtin
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/privacy"
 	"github.com/unleashtheagents/uta/internal/provider"
 )
 
@@ -625,4 +628,151 @@ func (n *OpenAICompatible) reachable(ctx context.Context, baseURL string) error 
 	}
 	_ = resp.Body.Close()
 	return nil
+}
+
+// isLocalPrivacyBypassProvider reports whether providerName is a local-only
+// inference backend whose traffic never leaves the machine and therefore skips
+// wire-boundary privacy masking.
+func isLocalPrivacyBypassProvider(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "ollama", "lmstudio":
+		return true
+	}
+	return false
+}
+
+// activePrivacyShield returns opts.PrivacyShield when privacy shielding is
+// enabled and this provider is not a local-only backend (ollama/lmstudio).
+func (n *OpenAICompatible) activePrivacyShield(opts provider.RunOptions) *privacy.Shield {
+	if opts.PrivacyShield == nil {
+		return nil
+	}
+	if !opts.PrivacyShield.Config().Mode.Enabled() {
+		return nil
+	}
+	if isLocalPrivacyBypassProvider(n.Name()) {
+		return nil
+	}
+	return opts.PrivacyShield
+}
+
+// maskOutboundMessages deep-clones msgs and anonymizes every outbound text and
+// tool-call argument string right before JSON wire serialization, keeping the
+// caller's local conversation history 100% unmasked. Any anonymization error
+// fails closed.
+func maskOutboundMessages(ctx context.Context, shield *privacy.Shield, msgs []nebiusChatMessage) ([]nebiusChatMessage, error) {
+	if shield == nil || len(msgs) == 0 {
+		return msgs, nil
+	}
+	cloned := make([]nebiusChatMessage, len(msgs))
+	copy(cloned, msgs)
+	for i := range cloned {
+		if cloned[i].Content != "" {
+			masked, _, err := shield.Anonymize(ctx, cloned[i].Content)
+			if err != nil {
+				return nil, err
+			}
+			cloned[i].Content = masked
+		}
+		if len(cloned[i].ToolCalls) > 0 {
+			tcs := make([]nebiusToolCall, len(cloned[i].ToolCalls))
+			copy(tcs, cloned[i].ToolCalls)
+			for j := range tcs {
+				if tcs[j].Function.Arguments != "" {
+					maskedArgs, err := maskToolArgumentsJSON(ctx, shield, tcs[j].Function.Arguments)
+					if err != nil {
+						return nil, err
+					}
+					tcs[j].Function.Arguments = maskedArgs
+				}
+			}
+			cloned[i].ToolCalls = tcs
+		}
+	}
+	return cloned, nil
+}
+
+// maskToolArgumentsJSON masks string values inside a JSON-encoded tool argument
+// payload without corrupting JSON escaping or structure. Non-JSON strings fall
+// back to plain shield.Anonymize.
+func maskToolArgumentsJSON(ctx context.Context, shield *privacy.Shield, raw string) (string, error) {
+	if shield == nil || strings.TrimSpace(raw) == "" {
+		return raw, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		masked, _, aerr := shield.Anonymize(ctx, raw)
+		return masked, aerr
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err == nil {
+		masked, _, aerr := shield.Anonymize(ctx, raw)
+		return masked, aerr
+	}
+	maskedVal, err := maskJSONValue(ctx, shield, parsed)
+	if err != nil {
+		return "", err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(maskedVal); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+func maskJSONValue(ctx context.Context, shield *privacy.Shield, v any) (any, error) {
+	switch x := v.(type) {
+	case string:
+		masked, _, err := shield.Anonymize(ctx, x)
+		return masked, err
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			m, err := maskJSONValue(ctx, shield, elem)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = m
+		}
+		return out, nil
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, elem := range x {
+			mk, _, err := shield.Anonymize(ctx, k)
+			if err != nil {
+				return nil, err
+			}
+			mv, err := maskJSONValue(ctx, shield, elem)
+			if err != nil {
+				return nil, err
+			}
+			out[mk] = mv
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
+}
+
+func emitPrivacyDriftWarning(events chan<- provider.Event, providerName, model, field string, drifted []string) {
+	if events == nil || len(drifted) == 0 {
+		return
+	}
+	pl, _ := json.Marshal(map[string]any{
+		"type":     "privacy_drift_warning",
+		"provider": providerName,
+		"model":    model,
+		"field":    field,
+		"tokens":   drifted,
+		"text":     fmt.Sprintf("[%s privacy] warning: possible placeholder drift in %s (%s)", providerName, field, strings.Join(drifted, ", ")),
+	})
+	events <- provider.Event{
+		Kind:      provider.EventStdoutChunk,
+		Timestamp: time.Now(),
+		Payload:   pl,
+	}
 }

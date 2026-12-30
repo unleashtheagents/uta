@@ -72,13 +72,14 @@ type ProviderInfo struct {
 // RunConfigOptions carries runtime handles supplied to Deps.ConfigureRun when
 // launching a supervisor run or live session fork from the web control plane.
 type RunConfigOptions struct {
-	Bus      *trajectory.Bus
-	Recorder *trajectory.Recorder
-	Cancel   context.CancelFunc
-	Workdir  string
-	Mode     *profile.MissionProfile
-	HITL     hitl.Approver
-	ErrOut   io.Writer
+	Bus           *trajectory.Bus
+	Recorder      *trajectory.Recorder
+	Cancel        context.CancelFunc
+	Workdir       string
+	Mode          *profile.MissionProfile
+	HITL          hitl.Approver
+	ErrOut        io.Writer
+	PrivacyShield string
 }
 
 // ForkRunOptions carries counterfactual fork state (StatePatches, PauseBefore
@@ -149,10 +150,11 @@ type Deps struct {
 	Hub         *NotifyHub
 	LedgerCache *LedgerCache
 
-	// Optional Sprint S6 daily-driver hooks (wired by Wave 2 in serve_web.go).
+	// Optional Sprint S6/S7 cockpit controller hooks (wired by Wave 2 in serve_web.go).
 	PairManager       *PairManager
 	DevServer         DevServerController
 	Daemon            DaemonController
+	Privacy           PrivacyController
 	OnWorktreeCleanup func(ctx context.Context, wtID, workdir string)
 
 	// Host-provided callbacks.
@@ -256,6 +258,7 @@ func NewServer(deps Deps) *Server {
 	s.registerPRRoutes(mux)
 	s.registerProtocolRoutes(mux)
 	s.registerSearchRoutes(mux)
+	s.registerPrivacyRoutes(mux)
 
 	rootHandler := s.newRootHandler(mux)
 	s.handler = WrapMiddlewareWithPairing(s.deps.Token, s.deps.PairManager, rootHandler)

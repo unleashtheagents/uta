@@ -207,6 +207,11 @@ export const api = {
   daemonHosts: () => request('/api/daemon/hosts'),
   daemonHostInput: (id, input) => request(`/api/daemon/hosts/${encodeURIComponent(id)}/input`, { method: 'POST', body: { input } }),
   daemonHostStop: (id) => request(`/api/daemon/hosts/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} }),
+  // Sprint S7 Local Privacy Shield endpoints
+  privacyStatus: () => request('/api/privacy/status'),
+  privacyModels: () => request('/api/privacy/models'),
+  privacyTest: (body) => request('/api/privacy/test', { method: 'POST', body }),
+  privacySetup: (body) => request('/api/privacy/setup', { method: 'POST', body }),
 };
 
 // Opens a fetch-based SSE stream for a detached daemon host so Bearer auth

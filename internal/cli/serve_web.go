@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -21,8 +22,10 @@ import (
 	"github.com/unleashtheagents/uta/internal/memory"
 	"github.com/unleashtheagents/uta/internal/otel"
 	"github.com/unleashtheagents/uta/internal/principal"
+	"github.com/unleashtheagents/uta/internal/privacy"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
+	"github.com/unleashtheagents/uta/internal/redact"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
 	"github.com/unleashtheagents/uta/internal/version"
@@ -92,6 +95,11 @@ func buildWebDepsWithCleanup(ctx context.Context, app *App, errOut io.Writer, to
 
 	daemonAdapter := newWebDaemonAdapter(app.StateDir)
 	deps.Daemon = daemonAdapter
+
+	deps.Privacy = &webPrivacyAdapter{
+		repoDir: repoDir,
+		utaHome: app.GlobalHome,
+	}
 
 	deps.OnWorktreeCleanup = func(cleanCtx context.Context, wtID, wtWorkdir string) {
 		if err := devMgr.Stop(wtID); err != nil {
@@ -174,6 +182,9 @@ func buildWebDepsWithCleanup(ctx context.Context, app *App, errOut io.Writer, to
 		return app.Registry.Get(name)
 	}
 	deps.ConfigureRun = func(runCtx context.Context, req *engine.RunRequest, opts web.RunConfigOptions) (func(), error) {
+		if ps := strings.TrimSpace(opts.PrivacyShield); ps != "" {
+			req.PrivacyShield = ps
+		}
 		preamble, err := applyOrchestrationPreamble(runCtx, orchestrationPreambleConfig{
 			App:           app,
 			Bus:           opts.Bus,
@@ -184,6 +195,7 @@ func buildWebDepsWithCleanup(ctx context.Context, app *App, errOut io.Writer, to
 			ModePreloaded: true,
 			HITL:          opts.HITL,
 			ErrOut:        opts.ErrOut,
+			PrivacyShield: opts.PrivacyShield,
 		}, forRunRequest(req))
 		if err != nil {
 			return nil, err
@@ -573,4 +585,234 @@ func (a *webDaemonAdapter) StopHost(ctx context.Context, hostID string) error {
 func newWebServerHandler(ctx context.Context, app *App, errOut io.Writer, token string) (http.Handler, *web.NotifyHub, *web.LedgerCache) {
 	srv := web.NewServer(buildWebDeps(ctx, app, errOut, token))
 	return srv.Handler(), srv.Hub(), srv.LedgerCache()
+}
+
+type webPrivacyAdapter struct {
+	repoDir   string
+	utaHome   string
+	ollamaURL string
+	hfBaseURL string
+}
+
+func (a *webPrivacyAdapter) Status(ctx context.Context) (*web.PrivacyStatusView, error) {
+	cfg, sources, err := privacy.LoadConfig(a.repoDir, a.utaHome)
+	if err != nil {
+		return nil, err
+	}
+	if sources == nil {
+		sources = []string{}
+	}
+	rt := privacy.DetectRuntimeStatus(ctx, a.utaHome, a.ollamaURL)
+	installedIDs := make([]string, 0, len(rt.InstalledModels))
+	for _, im := range rt.InstalledModels {
+		if im.Verified {
+			installedIDs = append(installedIDs, im.ID)
+		}
+	}
+	return &web.PrivacyStatusView{
+		Available:        true,
+		Mode:             string(cfg.Mode),
+		VaultMode:        cfg.EffectiveVaultMode(),
+		FailClosed:       cfg.IsFailClosed(),
+		ModelPreset:      cfg.EffectiveModelPreset(),
+		Runtime:          cfg.EffectiveRuntime(),
+		OllamaAvailable:  rt.OllamaAvailable,
+		LlamaServerPath:  rt.LlamaServerPath,
+		InstalledModels:  installedIDs,
+		CustomTermsCount: len(cfg.CustomTerms),
+		ConfigSources:    sources,
+	}, nil
+}
+
+func (a *webPrivacyAdapter) Models(_ context.Context) ([]web.PrivacyModelView, error) {
+	curated := privacy.CuratedModels()
+	installed, err := privacy.ListInstalledModels(a.utaHome)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]privacy.InstalledModel, len(installed))
+	for _, im := range installed {
+		byID[im.ID] = im
+	}
+	out := make([]web.PrivacyModelView, 0, len(curated))
+	for _, m := range curated {
+		view := web.PrivacyModelView{
+			ID:          m.ID,
+			Name:        m.Name,
+			RepoID:      m.RepoID,
+			Revision:    m.Revision,
+			Filename:    m.Filename,
+			License:     m.License,
+			SizeBytes:   m.SizeBytes,
+			Default:     m.Default,
+			Description: m.Description,
+		}
+		if im, ok := byID[m.ID]; ok && im.Verified {
+			view.Installed = true
+			view.VerifiedSHA256 = im.SHA256
+		}
+		out = append(out, view)
+	}
+	return out, nil
+}
+
+func (a *webPrivacyAdapter) TestMask(ctx context.Context, text, mode string) (*web.PrivacyTestView, error) {
+	cfg, _, err := privacy.LoadConfig(a.repoDir, a.utaHome)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(mode) != "" {
+		parsed, perr := privacy.ParseMode(mode)
+		if perr != nil {
+			return nil, perr
+		}
+		cfg.Mode = parsed
+	} else if !cfg.Mode.Enabled() {
+		cfg.Mode = privacy.ModeDeterministic
+	}
+	cfg.VaultMode = privacy.VaultModeEphemeral
+
+	var localExtractor privacy.SpanExtractor
+	if cfg.Mode == privacy.ModeHybrid {
+		ep := strings.TrimSpace(a.ollamaURL)
+		if ep == "" {
+			ep = strings.TrimSpace(cfg.Endpoint)
+		}
+		if ep == "" {
+			ep = privacy.ResolveOllamaBaseURL("")
+		}
+		_, ollamaModels := privacy.ProbeOllama(ctx, ep)
+		modelName := privacy.ResolveOllamaModelName(a.utaHome, cfg.EffectiveModelPreset(), ollamaModels)
+		disableThinking := true
+		if spec, ok := privacy.LookupModel(cfg.EffectiveModelPreset()); ok {
+			disableThinking = spec.DisableThinking
+		}
+		localExtractor = privacy.NewLocalSLMExtractor(privacy.LocalSLMOptions{
+			Endpoint:        ep,
+			Model:           modelName,
+			DisableThinking: privacy.BoolPtr(disableThinking),
+		})
+	}
+
+	shield, err := privacy.NewShield("web-privacy-test", cfg, localExtractor)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = shield.Close() }()
+
+	masked, anonStats, err := shield.Anonymize(ctx, text)
+	if err != nil {
+		return nil, err
+	}
+	restored, _ := shield.Deanonymize(masked)
+	summary := shield.AuditSummary()
+	counts := summary.CategoryCounts
+	if counts == nil {
+		counts = map[string]int{}
+	}
+
+	baseline := text
+	if cfg.Mode.Enabled() && cfg.PreserveSecrets() {
+		baseline, _ = redact.String(text)
+	}
+	warnings := append([]string(nil), anonStats.Warnings...)
+	if drifted := shield.DetectDrift(restored); len(drifted) > 0 {
+		warnings = append(warnings, fmt.Sprintf("detected placeholder drift: %s", strings.Join(drifted, ", ")))
+	}
+	if warnings == nil {
+		warnings = []string{}
+	}
+
+	return &web.PrivacyTestView{
+		Mode:           string(cfg.Mode),
+		Masked:         masked,
+		Restored:       restored,
+		RoundTripOK:    restored == baseline,
+		CategoryCounts: counts,
+		Warnings:       warnings,
+	}, nil
+}
+
+func (a *webPrivacyAdapter) SetupModel(ctx context.Context, modelID, runtime string) (*web.PrivacySetupView, error) {
+	spec, ok := privacyLookupModelFn(modelID)
+	if !ok {
+		return nil, fmt.Errorf("unknown model preset %q", modelID)
+	}
+	if !privacy.IsPermissiveLicense(spec.License) {
+		return nil, fmt.Errorf("unsupported license %q for model %q", spec.License, spec.ID)
+	}
+
+	runtimeChoice := strings.ToLower(strings.TrimSpace(runtime))
+	if runtimeChoice == "" {
+		runtimeChoice = privacy.RuntimeAuto
+	}
+	switch runtimeChoice {
+	case privacy.RuntimeAuto, privacy.RuntimeOllama, privacy.RuntimeLlamaServer:
+	default:
+		return nil, fmt.Errorf("invalid runtime %q: expected auto, ollama, or llama-server", runtime)
+	}
+
+	dl := privacy.NewHFDownloader()
+	if strings.TrimSpace(a.hfBaseURL) != "" {
+		dl.BaseURL = strings.TrimSpace(a.hfBaseURL)
+	}
+	dlRes, err := dl.Download(ctx, spec, a.utaHome, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		ollamaRegistered bool
+		llamaPath        string
+		effectiveRuntime = runtimeChoice
+		effectiveMode    = privacy.ModeHybrid
+		endpoint         string
+	)
+	resolvedOllamaURL := privacy.ResolveOllamaBaseURL(a.ollamaURL)
+	if runtimeChoice == privacy.RuntimeAuto || runtimeChoice == privacy.RuntimeOllama {
+		if ok, _ := privacy.ProbeOllama(ctx, resolvedOllamaURL); ok {
+			tag := privacy.OllamaModelTag(spec)
+			if ierr := privacy.ImportGGUFToOllama(ctx, resolvedOllamaURL, tag, dlRes.LocalPath, dlRes.SHA256, spec.DisableThinking); ierr == nil {
+				ollamaRegistered = true
+				effectiveRuntime = privacy.RuntimeOllama
+				endpoint = resolvedOllamaURL + "/v1"
+				_ = privacy.UpdateManifestOllamaModel(a.utaHome, spec.ID, tag)
+			}
+		}
+	}
+	if !ollamaRegistered && (runtimeChoice == privacy.RuntimeAuto || runtimeChoice == privacy.RuntimeLlamaServer) {
+		if p, found := privacy.FindLlamaServer(a.utaHome); found {
+			llamaPath = p
+			effectiveRuntime = privacy.RuntimeLlamaServer
+		}
+	}
+	if !ollamaRegistered && llamaPath == "" {
+		effectiveMode = privacy.ModeDeterministic
+	}
+
+	cfg, _, loadErr := privacy.LoadConfig("", a.utaHome)
+	if loadErr != nil {
+		cfg = privacy.DefaultConfig()
+	}
+	cfg.Mode = effectiveMode
+	cfg.ModelPreset = spec.ID
+	cfg.Runtime = effectiveRuntime
+	if endpoint != "" {
+		cfg.Endpoint = endpoint
+	}
+	cfgPath := filepath.Join(a.utaHome, "privacy.yaml")
+	if err := privacy.SaveConfig(cfgPath, cfg); err != nil {
+		return nil, fmt.Errorf("write %s: %w", cfgPath, err)
+	}
+
+	return &web.PrivacySetupView{
+		ModelID:          spec.ID,
+		RepoID:           dlRes.RepoID,
+		Revision:         dlRes.Revision,
+		LocalPath:        dlRes.LocalPath,
+		SHA256:           dlRes.SHA256,
+		BytesDownloaded:  dlRes.BytesDownloaded,
+		OllamaRegistered: ollamaRegistered,
+		Runtime:          effectiveRuntime,
+	}, nil
 }

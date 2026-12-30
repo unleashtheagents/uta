@@ -31,13 +31,16 @@ UTA_WEB_TOKEN="$(openssl rand -hex 24)" uta serve --web --port 9090
 uta serve --web --pair --port 8080
 uta serve --web --pair --pair-ttl 10m --pair-url https://devbox.tailnet.ts.net:8080 --port 8080
 
-# Companion CLI workflows surfaced live in the cockpit (Terminal VT drawer, #/board queue, CDP preview check)
+# Companion CLI workflows surfaced live in the cockpit (Terminal VT drawer, #/board queue, CDP preview check, Local Privacy Shield)
 uta daemon start
 uta daemon status
 uta daemon ps
 uta automations list
 uta automations queue
 uta browser check http://127.0.0.1:8080 --assert-selector "#app-shell" --fail-on-console
+uta privacy status
+uta privacy models
+uta privacy test --mode deterministic
 ```
 
 When launched inside a project directory (`.uta/project.yaml` or git root), the
@@ -95,6 +98,11 @@ worktrees, and PRs to that workspace.
   - `governance.go` & `protocols.go` — dashboard snapshot, providers, HITL
     queue/callbacks, cost, bi-temporal memory, whiteboard, ideas, skills,
     co-hosted `/mcp`, interactive MCP tester, ACP snippets, and A2A JSON-RPC.
+  - `privacy.go` — `PrivacyController` host hook (`Deps.Privacy`) and endpoints
+    for Local Privacy Shield readiness (`GET /api/privacy/status`), curated
+    SHA-256-pinned Hugging Face presets (`GET /api/privacy/models`), interactive
+    local dry-run anonymization (`POST /api/privacy/test`), and explicit
+    user-triggered model setup (`POST /api/privacy/setup`).
   - `internal/web/assets/` (`embed.go` exporting `var Assets embed.FS`) — all
     HTML, CSS, SVG, fonts (`Fraunces`, `Geist`, `IBM Plex Mono`), PWA manifest
     & service worker (`manifest.webmanifest`, `sw.js`), Web Terminal drawer
@@ -130,9 +138,9 @@ worktrees, and PRs to that workspace.
 
 Hash-routed persistent shell with a collapsible `01`–`11` left navigation rail,
 topbar **`>_ Terminal`** button (`T`) opening the detached daemon VT drawer,
-top **`[+ New Run]`** modal (supporting orchestrated runs with **Review Plan
-in Plan Studio** / `review_plan` and optional `pause_before` node breakpoints,
-plus live `.steer` static checks), and `Cmd+K` / `Ctrl+K` focus-trapped command
+top **`[+ New Run]`** modal (supporting orchestrated runs with **Local Privacy
+Shield** / `privacy_shield`, **Review Plan in Plan Studio** / `review_plan`, and
+optional `pause_before` node breakpoints, plus live `.steer` static checks), and `Cmd+K` / `Ctrl+K` focus-trapped command
 palette backed by unified backend search (`GET /api/search`):
 
 | # | Route | View | Key Capabilities |
@@ -144,7 +152,7 @@ palette backed by unified backend search (`GET /api/search`):
 | `05` | `#/memory` | **Memory & Whiteboard** | Bi-temporal institutional facts with Active / Historical / `As-Of` filters and search, inline Supersede modal + Forget action; Whiteboard key table with live JSON editor. |
 | `06` | `#/ledger` | **Ledger & Sentinel** | Hash-chain verification table sorting `broken`/`warning` sessions first, expandable `problems[]` drill-down, principal / per-session surface / Ed25519 signature details, and Sentinel alerts. |
 | `07` | `#/modes` | **Modes & Ideas** | Dynamic trait-dispatched MissionProfile panes rendered from `/api/dash` plus the project Ideas backlog. |
-| `08` | `#/providers` | **Providers & Skills** | Detected CLI, `kind: openai`, and `kind: acp` provider cards, Nebius × Nemotron 5-tier routing map, and discovered `AGENTS.md` / `SKILL.md` / hooks catalog. |
+| `08` | `#/providers` | **Providers & Skills** | Detected CLI, `kind: openai`, and `kind: acp` provider cards, **Local Privacy Shield & Hugging Face Models** card (status badges, 4 curated SHA-256-pinned HF model setup cards with confirmation modal, and side-by-side **Dry-Run Anonymizer Tester**), Nebius × Nemotron 5-tier routing map, and discovered `AGENTS.md` / `SKILL.md` / hooks catalog. |
 | `09` | `#/protocols` | **Protocols (MCP / ACP / A2A)** | **Interactive MCP Tool Tester** (`POST /api/mcp/invoke` using MCP `ToolAnnotations` for `confirm: true` guards), **Interactive MCP Resource Reader** (`GET /api/mcp/resource`), MCP schema & SEP-1686 async `tasks/*` browser, copyable Zed / JetBrains / Neovim ACP config snippets, A2A Agent Card viewer (including `securitySchemes` when `UTA_WEB_TOKEN` is set), and **Interactive A2A JSON-RPC Tester** (`POST /api/a2a/rpc` with `message/send`, `message/stream` SSE, `tasks/get`, `tasks/resubscribe`, `tasks/cancel`). |
 | `10` | `#/worktrees` | **Worktrees & PRs** | Isolated worktree cards (branch, head, clean/dirty, file/± stats), **1-click IDE deep-links** (`VS Code`, `Cursor`, `Zed`) + **`Copy ACP`**, **Dev Server & Live Preview** panel (`/preview/{id}/` sandboxed iframe, live logs, **Visual DOM Review** → OWASP ASI01 `POST /api/worktrees/{id}/review`), client-side **Unified / Split** diff viewer with inline diff line comments, **Integrate** & **Discard** confirm drawers (auto-stopping dev servers & running trusted `.uta/workspace.yaml` teardown), **Races (Best-of-N)** side-by-side candidate diff picker with `verifyguard` `TAMPERED` alerts and 1-click **Pick & Integrate** (`GET /api/races`, `POST /api/races/{id}/pick`), plus GitHub PR list, thread viewer, and reply composer. |
 | `11` | `#/board` | **Mission Board (Kanban & Queue)** | Unified 4-column Kanban board (**Queued**, **In Progress**, **In Review**, **Done**) aggregating `<stateDir>/automations/queue.json`, active/stored sessions, linked worktrees, Best-of-N races, and backlog ideas with kind/search filters, 1-click **Mark Merged** / **Requeue** / **Dismiss** queue actions, and direct jumps to Sessions, Worktrees, Races, and the Daemon Terminal drawer. |
@@ -565,6 +573,45 @@ from a phone or tablet over LAN or Tailscale:
   - **`GET /api/pair/status`** reports active redacted token IDs, expiry times,
     and pending invite counts without exposing secret token values.
 
+### 14. Local Privacy Shield, HF Model Setup & Dry-Run Anonymizer Tester (`#/providers`, `[+ New Run]`)
+
+The cockpit exposes first-class controls for `uta`'s **Local Privacy Shield**
+(see [`docs/privacy-shield.md`](privacy-shield.md)) wired through
+`Deps.Privacy` (`web.PrivacyController`):
+
+- **`New Run` modal (`privacy_shield` selector):** The **`[+ New Run]`** modal
+  (`N`) includes a **Local Privacy Shield** selector (`off`, `deterministic`, or
+  `hybrid`) automatically initialized from `GET /api/privacy/status`. Submitting
+  a run sends `"privacy_shield"` to `POST /api/runs` (validated strictly against
+  `"" | "off" | "deterministic" | "hybrid"`, returning `400` on invalid values),
+  forwards it onto `engine.RunRequest.PrivacyShield`, records it on
+  `web.ActiveRun`, and renders a `shield: <mode>` badge on the launch banner.
+- **`#/providers` Local Privacy Shield & Hugging Face Models card:**
+  - **Status header (`GET /api/privacy/status`):** Displays active `mode`,
+    `ollama_available`, `llama_server_path`, `fail_closed`, `vault_mode`,
+    `model_preset`, `runtime`, `custom_terms_count`, `installed_models`, and
+    `config_sources` (never exposing raw vaulted values or secrets; degrades
+    gracefully to `200` with `available: false` when `Deps.Privacy == nil`).
+  - **Curated Hugging Face Models (`GET /api/privacy/models`,
+    `POST /api/privacy/setup`):** Renders the 4 curated Apache-2.0 / MIT
+    commit-pinned presets (`osmosis-0.6b` default, `qwen3-0.6b`,
+    `nuextract-tiny`, `qwen3-1.7b`) with repo ID, pinned commit, filename,
+    exact size, license, install status, and copyable verified SHA-256 digest,
+    plus a runtime selector (`auto` / `ollama` / `llama-server`). Clicking
+    **Download & Verify SHA-256** opens an explicit confirmation modal detailing
+    exact bytes, commit SHA, and SPDX license before calling
+    `POST /api/privacy/setup` (same-origin CSRF protected, `Cache-Control:
+    no-store`, triggers SSE `hub.Notify()`, returns `501` when unwired).
+  - **Dry-Run Anonymizer Tester (`POST /api/privacy/test`):** Runs a 100%
+    local anonymize → restore round-trip with zero cloud calls across `off`,
+    `deterministic`, or `hybrid` mode (plus an **Insert Sample** helper and live
+    byte counter), rendering **Outbound Masked Payload** and **Locally Restored
+    Output** side-by-side with `round_trip_ok` status, per-category count pills,
+    and any drift/degradation warnings. Enforces same-origin CSRF, a 64 KiB
+    input cap (`MaxPrivacyTestTextBytes`, `413` if exceeded), mode validation
+    (`400`), `Cache-Control: no-store`, secret-only redaction (so round-tripped
+    sample PII remains visible to the local operator), and `501` when unwired.
+
 ---
 
 ## HTTP Endpoint Reference
@@ -591,7 +638,7 @@ from a phone or tablet over LAN or Tailscale:
 | `POST /api/sessions/steer` | Live Director Steer (`{session_id, note, pause_after_wave}`) |
 | `POST /api/sessions/fork` | Counterfactual DAG fork (`{session_id, through_spec_id\|subtask_id, goal, worker, mode, state_patches, pause_before, dry_run, execute}`) with hash-chained `state_patched` provenance |
 | `GET /api/runs/active` | Currently running browser-launched sessions (including `awaiting_plan_approval` and `awaiting_breakpoint` states) |
-| `POST /api/runs` | Launch an asynchronous governed run or direct turn (supports `review_plan: bool` and `pause_before: []string`) |
+| `POST /api/runs` | Launch an asynchronous governed run or direct turn (supports `privacy_shield: "off"\|"deterministic"\|"hybrid"`, `review_plan: bool`, and `pause_before: []string`) |
 | `GET /api/runs/{id}/plan` | Fetch pending DAG plan awaiting approval in Web Plan Studio (`awaiting_plan_approval`) |
 | `POST /api/runs/{id}/plan` | Approve (with edited subtasks & ASI01-fenced inline comments) or cancel a pending Plan Studio plan |
 | `GET /api/runs/{id}/breakpoint` | Inspect active node breakpoint snapshot (`awaiting_breakpoint`) and configured `pause_before` spec IDs |
@@ -610,6 +657,10 @@ from a phone or tablet over LAN or Tailscale:
 | `PUT /api/whiteboard/{key}` | Update a whiteboard key's JSON value |
 | `GET /api/ideas` | Project improvement backlog |
 | `GET /api/providers` | Detected CLI, `kind: openai`, and `kind: acp` providers (cached) |
+| `GET /api/privacy/status` | Local Privacy Shield active mode, vault mode, fail-closed status, Ollama / `llama-server` availability, installed models, custom term count, and config sources (zero raw values) |
+| `GET /api/privacy/models` | Curated SHA-256-pinned Hugging Face GGUF presets (`{available, models, count}`) with install and verification status |
+| `POST /api/privacy/test` | 100% local dry-run anonymize → restore round-trip (`{text, mode}`, max 64 KiB, same-origin CSRF, `Cache-Control: no-store`, zero cloud calls) |
+| `POST /api/privacy/setup` | Explicit user-triggered SHA-256-verified Hugging Face GGUF download & Ollama/`llama-server` registration (`{model, runtime}`, same-origin CSRF, `Cache-Control: no-store`) |
 | `GET /api/nebius` | Nebius Token Factory × NVIDIA Nemotron 5-tier routing & catalog |
 | `GET /api/skills` | Discovered workspace rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), `SKILL.md` skills & hooks |
 | `GET /api/worktrees` | Active/kept git worktrees and status |

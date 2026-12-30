@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -26,6 +28,8 @@ import (
 	"github.com/unleashtheagents/uta/internal/hitl"
 	"github.com/unleashtheagents/uta/internal/hooks"
 	"github.com/unleashtheagents/uta/internal/memory"
+	"github.com/unleashtheagents/uta/internal/paths"
+	"github.com/unleashtheagents/uta/internal/privacy"
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/store"
@@ -373,6 +377,20 @@ type RunRequest struct {
 	// counterfactual StatePatches, continue, or abort cleanly.
 	BreakpointGate *BreakpointGate
 
+	// PrivacyShield overrides the local privacy shield mode for this run
+	// ("" inherits ~/.uta/privacy.yaml / .uta/privacy.yaml / UTA_PRIVACY_SHIELD;
+	// explicit values: "off", "deterministic", or "hybrid").
+	PrivacyShield string
+
+	// PrivacyAutoDownload, when true in hybrid mode, allows downloading a
+	// missing curated SHA-256-verified Hugging Face GGUF model automatically.
+	PrivacyAutoDownload bool
+
+	// PrivacyShieldInstance optionally supplies a pre-built *privacy.Shield
+	// for this run (primarily for tests or custom local extractors). When set,
+	// Supervisor.Run uses it directly without closing it (caller owns lifecycle).
+	PrivacyShieldInstance *privacy.Shield
+
 	// isolated marks a copy of the request whose Workdir is a subtask's
 	// private workspace. Set by runInWorkspace, read by callProvider.
 	isolated bool
@@ -650,6 +668,322 @@ func withRole(ctx context.Context, r provider.Role) context.Context {
 	return context.WithValue(ctx, roleCtxKey{}, r)
 }
 
+type privacyShieldCtxKey struct{}
+
+func withPrivacyShield(ctx context.Context, sh *privacy.Shield) context.Context {
+	if sh == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, privacyShieldCtxKey{}, sh)
+}
+
+func privacyShieldFromContext(ctx context.Context) *privacy.Shield {
+	if ctx == nil {
+		return nil
+	}
+	if sh, ok := ctx.Value(privacyShieldCtxKey{}).(*privacy.Shield); ok {
+		return sh
+	}
+	return nil
+}
+
+func isPrivacyFailClosedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, privacy.ErrPrivacyCLIUnsupported) || errors.Is(err, privacy.ErrLocalExtractorUnavailable)
+}
+
+func privacyFailClosedFromErrOrContext(err error, ctx context.Context) error {
+	if isPrivacyFailClosedErr(err) {
+		return err
+	}
+	if ctx != nil {
+		if cause := context.Cause(ctx); isPrivacyFailClosedErr(cause) {
+			return cause
+		}
+	}
+	return nil
+}
+
+type unavailableLocalExtractor struct {
+	reason string
+}
+
+func (u unavailableLocalExtractor) ExtractSpans(_ context.Context, _ string) ([]privacy.Span, error) {
+	return nil, fmt.Errorf("%w: %s", privacy.ErrLocalExtractorUnavailable, u.reason)
+}
+
+func envLookupLast(env []string, key string) (string, bool) {
+	var val string
+	found := false
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && k == key {
+			val = v
+			found = true
+		}
+	}
+	return val, found
+}
+
+func withEnvOverride(env []string, kv string) []string {
+	key, _, ok := strings.Cut(kv, "=")
+	if !ok {
+		return append(append([]string(nil), env...), kv)
+	}
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, entry := range env {
+		k, _, hasEq := strings.Cut(entry, "=")
+		if hasEq && k == key {
+			if !replaced {
+				out = append(out, kv)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !replaced {
+		out = append(out, kv)
+	}
+	return out
+}
+
+func stripOpenAIEndpointSuffix(endpoint string) string {
+	s := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	s = strings.TrimSuffix(s, "/chat/completions")
+	s = strings.TrimSuffix(s, "/v1")
+	return strings.TrimRight(s, "/")
+}
+
+func privacyEndpointReachable(ctx context.Context, endpoint string) bool {
+	target := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	if target == "" {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target, nil)
+	if err != nil {
+		return false
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return true
+}
+
+func setupSessionPrivacyShield(ctx context.Context, sessionID string, req RunRequest) (*privacy.Shield, *privacy.ManagedLlamaServer, bool, error) {
+	if req.PrivacyShieldInstance != nil {
+		return req.PrivacyShieldInstance, nil, false, nil
+	}
+
+	utaHome, _ := envLookupLast(req.Env, "UTA_HOME")
+	utaHome = strings.TrimSpace(utaHome)
+	if utaHome == "" {
+		if h, err := paths.Home(); err == nil {
+			utaHome = h
+		}
+	}
+
+	cfg, _, err := privacy.LoadConfig(req.Workdir, utaHome)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("load privacy config: %w", err)
+	}
+	if v, ok := envLookupLast(req.Env, privacy.EnvPrivacyShield); ok && strings.TrimSpace(v) != "" {
+		m, merr := privacy.ParseMode(v)
+		if merr != nil {
+			return nil, nil, false, fmt.Errorf("%s: %w", privacy.EnvPrivacyShield, merr)
+		}
+		cfg.Mode = m
+	}
+	if v, ok := envLookupLast(req.Env, privacy.EnvPrivacyModel); ok && strings.TrimSpace(v) != "" {
+		cfg.ModelPreset = strings.TrimSpace(v)
+	}
+	if v, ok := envLookupLast(req.Env, privacy.EnvPrivacyEndpoint); ok && strings.TrimSpace(v) != "" {
+		cfg.Endpoint = strings.TrimSpace(v)
+	}
+	if strings.TrimSpace(req.PrivacyShield) != "" {
+		m, merr := privacy.ParseMode(req.PrivacyShield)
+		if merr != nil {
+			return nil, nil, false, merr
+		}
+		cfg.Mode = m
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		return nil, nil, false, fmt.Errorf("validate privacy config: %w", err)
+	}
+	if !cfg.Mode.Enabled() {
+		return nil, nil, false, nil
+	}
+
+	if cfg.Mode == privacy.ModeDeterministic {
+		sh, serr := privacy.NewShield(sessionID, cfg, nil)
+		if serr != nil {
+			return nil, nil, false, serr
+		}
+		return sh, nil, true, nil
+	}
+
+	// ModeHybrid: resolve a local OpenAI-compatible SLM extractor (explicit
+	// cfg.Endpoint -> Ollama -> managed llama-server on cached verified GGUF,
+	// optionally auto-downloading from Hugging Face Hub if requested).
+	preset := cfg.EffectiveModelPreset()
+	spec, hasCurated := privacy.LookupModel(preset)
+	disableThinking := true
+	if hasCurated {
+		disableThinking = spec.DisableThinking
+	}
+
+	if ep := strings.TrimSpace(cfg.Endpoint); ep != "" {
+		ollamaBase := stripOpenAIEndpointSuffix(ep)
+		ollamaOK, ollamaModels := privacy.ProbeOllama(ctx, ollamaBase)
+		if ollamaOK || privacyEndpointReachable(ctx, ep) {
+			modelName := preset
+			if ollamaOK {
+				modelName = privacy.ResolveOllamaModelName(utaHome, preset, ollamaModels)
+			}
+			localExt := privacy.NewLocalSLMExtractor(privacy.LocalSLMOptions{
+				Endpoint:        ep,
+				Model:           modelName,
+				DisableThinking: privacy.BoolPtr(disableThinking),
+			})
+			sh, serr := privacy.NewShield(sessionID, cfg, localExt)
+			if serr != nil {
+				return nil, nil, false, serr
+			}
+			return sh, nil, true, nil
+		}
+	}
+
+	rt := privacy.DetectRuntimeStatus(ctx, utaHome, "")
+	runtimePref := cfg.EffectiveRuntime()
+
+	findVerifiedGGUF := func(installed []privacy.InstalledModel) (string, string) {
+		for _, im := range installed {
+			if strings.EqualFold(im.ID, preset) && im.Verified && strings.TrimSpace(im.Path) != "" {
+				return im.Path, im.SHA256
+			}
+		}
+		return "", ""
+	}
+	ollamaHasPreset := func(ollamaModels []string) (string, bool) {
+		if len(ollamaModels) == 0 {
+			return "", false
+		}
+		resolved := privacy.ResolveOllamaModelName(utaHome, preset, ollamaModels)
+		lowRes := strings.ToLower(strings.TrimSpace(resolved))
+		for _, avail := range ollamaModels {
+			lowAvail := strings.ToLower(strings.TrimSpace(avail))
+			if lowAvail == lowRes || lowAvail == lowRes+":latest" {
+				return strings.TrimSpace(avail), true
+			}
+		}
+		return "", false
+	}
+
+	var autoDownloadErr error
+	ensureLocalGGUF := func() (string, string) {
+		if p, sha := findVerifiedGGUF(rt.InstalledModels); p != "" {
+			return p, sha
+		}
+		if !req.PrivacyAutoDownload || !hasCurated || utaHome == "" {
+			return "", ""
+		}
+		dlRes, dlErr := privacy.NewHFDownloader().Download(ctx, spec, utaHome, nil)
+		if dlErr != nil {
+			autoDownloadErr = dlErr
+			return "", ""
+		}
+		return dlRes.LocalPath, dlRes.SHA256
+	}
+
+	if (runtimePref == privacy.RuntimeAuto || runtimePref == privacy.RuntimeOllama) && rt.OllamaAvailable {
+		if modelName, ok := ollamaHasPreset(rt.OllamaModels); ok {
+			localExt := privacy.NewLocalSLMExtractor(privacy.LocalSLMOptions{
+				Endpoint:        rt.OllamaURL + "/v1",
+				Model:           modelName,
+				DisableThinking: privacy.BoolPtr(disableThinking),
+			})
+			sh, serr := privacy.NewShield(sessionID, cfg, localExt)
+			if serr != nil {
+				return nil, nil, false, serr
+			}
+			return sh, nil, true, nil
+		}
+		if ggufPath, ggufSHA := ensureLocalGGUF(); ggufPath != "" {
+			tagSpec := spec
+			if !hasCurated {
+				tagSpec = privacy.ModelSpec{ID: preset}
+			}
+			tag := privacy.OllamaModelTag(tagSpec)
+			if ierr := privacy.ImportGGUFToOllama(ctx, rt.OllamaURL, tag, ggufPath, ggufSHA, disableThinking); ierr == nil {
+				_ = privacy.UpdateManifestOllamaModel(utaHome, preset, tag)
+				localExt := privacy.NewLocalSLMExtractor(privacy.LocalSLMOptions{
+					Endpoint:        rt.OllamaURL + "/v1",
+					Model:           tag,
+					DisableThinking: privacy.BoolPtr(disableThinking),
+				})
+				sh, serr := privacy.NewShield(sessionID, cfg, localExt)
+				if serr != nil {
+					return nil, nil, false, serr
+				}
+				return sh, nil, true, nil
+			}
+		}
+	}
+
+	if (runtimePref == privacy.RuntimeAuto || runtimePref == privacy.RuntimeLlamaServer) && rt.LlamaServerFound {
+		if ggufPath, _ := ensureLocalGGUF(); ggufPath != "" {
+			srv, serr := privacy.StartLlamaServer(ctx, privacy.LlamaServerOptions{
+				BinPath:   rt.LlamaServerPath,
+				UTAHome:   utaHome,
+				ModelPath: ggufPath,
+				Offline:   true,
+			})
+			if serr == nil {
+				localExt := privacy.NewLocalSLMExtractor(privacy.LocalSLMOptions{
+					Endpoint:        srv.OpenAIEndpoint(),
+					Model:           preset,
+					DisableThinking: privacy.BoolPtr(disableThinking),
+				})
+				sh, shErr := privacy.NewShield(sessionID, cfg, localExt)
+				if shErr != nil {
+					_ = srv.Close()
+					return nil, nil, false, shErr
+				}
+				return sh, srv, true, nil
+			}
+		}
+	}
+
+	if cfg.IsFailClosed() {
+		if autoDownloadErr != nil {
+			return nil, nil, false, fmt.Errorf(
+				"%w: hybrid privacy shield could not download model %q (%v); run 'uta privacy setup' or pass '--privacy-shield deterministic'",
+				privacy.ErrLocalExtractorUnavailable, preset, autoDownloadErr,
+			)
+		}
+		return nil, nil, false, fmt.Errorf(
+			"%w: hybrid privacy shield requires a reachable local SLM (Ollama or llama-server with a verified GGUF model for %q); run 'uta privacy setup' or pass '--privacy-shield deterministic'",
+			privacy.ErrLocalExtractorUnavailable, preset,
+		)
+	}
+
+	// Explicit fail-open: degrade to deterministic mode cleanly without blocking.
+	sh, serr := privacy.NewShield(sessionID, cfg, unavailableLocalExtractor{reason: "no reachable local SLM runtime"})
+	if serr != nil {
+		return nil, nil, false, serr
+	}
+	return sh, nil, true, nil
+}
+
 func roleFromContext(ctx context.Context) provider.Role {
 	if ctx == nil {
 		return provider.RoleWorker
@@ -857,6 +1191,11 @@ func (s *Supervisor) validateRunRequest(req RunRequest) error {
 	if err := req.Isolation.Validate(); err != nil {
 		return err
 	}
+	if strings.TrimSpace(req.PrivacyShield) != "" {
+		if _, err := privacy.ParseMode(req.PrivacyShield); err != nil {
+			return err
+		}
+	}
 	if req.StatePatches != nil && !req.StatePatches.IsEmpty() {
 		if err := req.StatePatches.Validate(); err != nil {
 			return err
@@ -989,6 +1328,24 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 	}
 
 	sessionID := uuid.NewString()
+
+	// Session-scoped Local Privacy Shield: resolve config, optional local SLM
+	// runtime (Ollama / llama-server / auto-download), and fail closed before
+	// creating a session if hybrid mode is unreachable.
+	sessionShield, llamaSrv, ownsShield, privErr := setupSessionPrivacyShield(ctx, sessionID, req)
+	if privErr != nil {
+		return RunResult{}, privErr
+	}
+	if llamaSrv != nil {
+		defer func() { _ = llamaSrv.Close() }()
+	}
+	if ownsShield && sessionShield != nil {
+		defer func() { _ = sessionShield.Close() }()
+	}
+	if sessionShield != nil {
+		ctx = withPrivacyShield(ctx, sessionShield)
+	}
+
 	now := time.Now()
 	metaJSON := ""
 	if req.HandoffFrom != "" || req.ResumedFromSession != "" {
@@ -1012,6 +1369,26 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		Surface:      req.Surface,
 	}); err != nil {
 		return RunResult{}, fmt.Errorf("create session: %w", err)
+	}
+
+	// Emit zero-leak privacy audit summary (category counts ONLY, never raw
+	// values) on session exit — registered after sessionShield.Close() so LIFO
+	// defer order captures counts before vault zeroization.
+	if sessionShield != nil {
+		defer func() {
+			summary := sessionShield.AuditSummary()
+			counts := summary.CategoryCounts
+			if counts == nil {
+				counts = map[string]int{}
+			}
+			s.emit(sessionID, "", trajectory.SubtaskStdout, map[string]any{
+				"type":            "privacy_audit_summary",
+				"mode":            string(sessionShield.Config().Mode),
+				"total_vaulted":   summary.TotalVaulted,
+				"total_one_way":   summary.TotalOneWay,
+				"category_counts": counts,
+			})
+		}()
 	}
 
 	// Hard wall-clock budget: when the workflow specifies budget.max_wall_seconds,
@@ -1039,6 +1416,9 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 	}
 	if req.Isolation.Enabled() {
 		goalPayload["isolation"] = req.Isolation.Mode
+	}
+	if sessionShield != nil {
+		goalPayload["privacy_shield"] = string(sessionShield.Config().Mode)
 	}
 	if req.HandoffFrom != "" {
 		goalPayload["handoff_from"] = req.HandoffFrom
@@ -1177,6 +1557,9 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 				if errors.Is(planErr, ErrHITLDenied) || errors.Is(context.Cause(ctx), ErrHITLDenied) {
 					return s.terminateHITLDenied(sessionID, planErr)
 				}
+				if pErr := privacyFailClosedFromErrOrContext(planErr, ctx); pErr != nil {
+					return s.terminatePrivacyFailed(sessionID, pErr)
+				}
 				s.emit(sessionID, "", trajectory.PlanFallback, map[string]any{"error": planErr.Error()})
 				plan = FallbackPlan(req.Goal)
 				planFell = true
@@ -1241,6 +1624,9 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 			if errors.Is(stratErr, ErrHITLDenied) || errors.Is(context.Cause(ctx), ErrHITLDenied) {
 				return s.terminateHITLDenied(sessionID, stratErr)
 			}
+			if pErr := privacyFailClosedFromErrOrContext(stratErr, ctx); pErr != nil {
+				return s.terminatePrivacyFailed(sessionID, pErr)
+			}
 			if errors.Is(stratErr, ErrBreakpointAborted) {
 				s.emit(sessionID, "", trajectory.RunCancelled, map[string]any{"reason": stratErr.Error()})
 				s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "cancelled", ""))
@@ -1271,6 +1657,9 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 		// "hitl_denied" rather than "cancelled".
 		if cause := context.Cause(ctx); cause != nil && errors.Is(cause, ErrHITLDenied) {
 			return s.terminateHITLDenied(sessionID, cause)
+		}
+		if pErr := privacyFailClosedFromErrOrContext(nil, ctx); pErr != nil {
+			return s.terminatePrivacyFailed(sessionID, pErr)
 		}
 
 		// Cancellation detection: distinguish user/timeout cancel from clean finish.
@@ -1327,6 +1716,8 @@ func (s *Supervisor) Run(ctx context.Context, req RunRequest) (RunResult, error)
 				cause = c
 			}
 			return s.terminateHITLDenied(sessionID, cause)
+		} else if pErr := privacyFailClosedFromErrOrContext(synthErr, ctx); pErr != nil {
+			return s.terminatePrivacyFailed(sessionID, pErr)
 		} else {
 			finalText = joinOutcomes(outcomes)
 			ref, _ := s.deps.Blobs.Put([]byte(finalText), "txt")
@@ -1889,7 +2280,7 @@ func (s *Supervisor) callProvider(ctx context.Context, sessionID, subtaskID stri
 		if susp := suspendedFromErrOrContext(err, ctx); susp != nil {
 			return result, susp
 		}
-		if errors.Is(err, budget.ErrBudgetExceeded) || errors.Is(err, ErrHITLDenied) {
+		if errors.Is(err, budget.ErrBudgetExceeded) || errors.Is(err, ErrHITLDenied) || isPrivacyFailClosedErr(err) {
 			return result, err
 		}
 		if errors.Is(err, provider.ErrTransport) && attempt < maxRetries {
@@ -1930,6 +2321,36 @@ func (s *Supervisor) callSingleProviderAttempt(
 				"error":    limitErr.Error(),
 			})
 			return provider.RunResult{}, limitErr
+		}
+	}
+
+	// Local Privacy Shield routing:
+	//  - Built-in API providers receive opts.PrivacyShield for direct wire-boundary masking.
+	//  - External CLI providers (claude, codex, gemini, agy) MUST pass API-key
+	//    eligibility checks and run behind a loopback VendorProxy; OAuth/proprietary
+	//    CLIs fail closed with ErrPrivacyCLIUnsupported so disk files never leak.
+	if shield := privacyShieldFromContext(ctx); shield != nil {
+		if isExternalCLIProvider(prov.Name()) {
+			effectiveCLIEnv := append(os.Environ(), opts.Env...)
+			spec, eligErr := privacy.CheckCLIProxyEligibility(prov.Name(), effectiveCLIEnv)
+			if eligErr != nil {
+				if cancelFn := runCancelFromContext(ctx); cancelFn != nil {
+					cancelFn(eligErr)
+				}
+				return provider.RunResult{}, eligErr
+			}
+			proxy, proxyErr := privacy.StartVendorProxy(spec, shield)
+			if proxyErr != nil {
+				return provider.RunResult{}, fmt.Errorf("start privacy proxy for %s: %w", prov.Name(), proxyErr)
+			}
+			defer func() {
+				closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = proxy.Close(closeCtx)
+			}()
+			opts.Env = withEnvOverride(opts.Env, proxy.EnvOverride())
+		} else {
+			opts.PrivacyShield = shield
 		}
 	}
 	events := make(chan provider.Event, 64)
@@ -2024,6 +2445,12 @@ func (s *Supervisor) callSingleProviderAttempt(
 
 	if susp := suspendedFromErrOrContext(err, ctx); susp != nil {
 		return result, susp
+	}
+	if isPrivacyFailClosedErr(err) {
+		if cancelFn := runCancelFromContext(ctx); cancelFn != nil {
+			cancelFn(err)
+		}
+		return result, err
 	}
 	if cause := context.Cause(ctx); cause != nil && errors.Is(cause, ErrHITLDenied) {
 		return result, cause
@@ -2143,6 +2570,24 @@ func (s *Supervisor) terminateHITLDenied(sessionID string, cause error) (RunResu
 		cause = ErrHITLDenied
 	}
 	return RunResult{SessionID: sessionID, Status: "hitl_denied", Subtasks: subs}, cause
+}
+
+// terminatePrivacyFailed finalizes a run that failed closed due to a privacy
+// shield constraint (e.g., an unsupported OAuth external CLI or an unreachable
+// local SLM extractor in hybrid fail-closed mode).
+func (s *Supervisor) terminatePrivacyFailed(sessionID string, cause error) (RunResult, error) {
+	reason := "privacy shield fail-closed"
+	if cause != nil {
+		reason = cause.Error()
+	}
+	s.emit(sessionID, "", trajectory.RunFailed, map[string]any{
+		"reason": "privacy shield fail-closed",
+		"error":  reason,
+	})
+	s.dbErr(sessionID, "", "mark_session", s.deps.Store.MarkSession(sessionID, "failed", ""))
+	subs, listErr := s.deps.Store.SubtaskListBySession(sessionID, 0, 0)
+	s.dbErr(sessionID, "", "subtask_list", listErr)
+	return RunResult{SessionID: sessionID, Status: "failed", Subtasks: subs}, cause
 }
 
 // terminateBudgetExhausted finalizes a run that has hit a resource cap.
@@ -2532,6 +2977,8 @@ func classifyError(err error, runCtx context.Context) string {
 		return "conflict"
 	case errors.Is(err, ErrWorkspace):
 		return "workspace"
+	case isPrivacyFailClosedErr(err):
+		return "privacy"
 	}
 	return "unknown"
 }

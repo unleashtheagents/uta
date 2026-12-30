@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/unleashtheagents/uta/internal/privacy"
 	"github.com/unleashtheagents/uta/internal/provider"
 )
 
@@ -76,7 +77,7 @@ func renderTranscript(msgs []nebiusChatMessage) string {
 
 // oneShot is a plain non-streaming chat completion used for side calls
 // (history compaction).
-func (p *chatProfile) oneShot(ctx context.Context, client *http.Client, apiKey, baseURL, model, system, user string, maxTokens int, effort string, env []string) (string, int64, int64, error) {
+func (p *chatProfile) oneShot(ctx context.Context, client *http.Client, apiKey, baseURL, model, system, user string, maxTokens int, effort string, env []string, shield *privacy.Shield) (string, int64, int64, error) {
 	msgs := []nebiusChatMessage{}
 	if system != "" {
 		msgs = append(msgs, nebiusChatMessage{Role: "system", Content: system})
@@ -85,6 +86,13 @@ func (p *chatProfile) oneShot(ctx context.Context, client *http.Client, apiKey, 
 	chatReq := nebiusChatRequest{Model: model, Messages: msgs, ReasoningEffort: effort}
 	p.capOutput(&chatReq, maxTokens)
 	p.applyRequestOptions(&chatReq, env, baseURL, model)
+	if shield != nil {
+		maskedMsgs, err := maskOutboundMessages(ctx, shield, chatReq.Messages)
+		if err != nil {
+			return "", 0, 0, fmt.Errorf("privacy shield mask: %w", err)
+		}
+		chatReq.Messages = maskedMsgs
+	}
 	body, err := json.Marshal(chatReq)
 	if err != nil {
 		return "", 0, 0, err
@@ -115,7 +123,11 @@ func (p *chatProfile) oneShot(ctx context.Context, client *http.Client, apiKey, 
 	if len(parsed.Choices) == 0 {
 		return "", parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, fmt.Errorf("empty response")
 	}
-	return strings.TrimSpace(stripThinkTags(parsed.Choices[0].Message.Content)), parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, nil
+	summary := strings.TrimSpace(stripThinkTags(parsed.Choices[0].Message.Content))
+	if shield != nil && summary != "" {
+		summary, _ = shield.Deanonymize(summary)
+	}
+	return summary, parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, nil
 }
 
 // compactHistory summarizes the older part of history with the compact tier
@@ -151,10 +163,11 @@ func (n *Nebius) compactHistory(ctx context.Context, client *http.Client, apiKey
 	_, _, model, _ := n.resolveConfigForRole(opts.Env, provider.RoleCompact)
 	compactCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	shield := n.activePrivacyShield(opts)
 	summary, in, out, err := p.oneShot(compactCtx, client, apiKey, baseURL, model,
 		"You compact the earlier part of a conversation between a user and a coding agent so the agent can continue without it. Keep: the user's goals and constraints, decisions made, files and symbols touched, commands run and their outcomes, open questions, and anything the agent promised to do. Drop pleasantries and repeated tool output. Write dense prose or bullets, at most 600 words.",
 		"Conversation so far:\n\n"+renderTranscript(older)+"\n\nWrite the compacted summary.",
-		1200, p.offEffort, opts.Env)
+		1200, p.offEffort, opts.Env, shield)
 	if err != nil || summary == "" {
 		if events != nil {
 			pl, _ := json.Marshal(map[string]any{"type": "history_compacted", "ok": false, "error": fmt.Sprint(err),
@@ -162,6 +175,11 @@ func (n *Nebius) compactHistory(ctx context.Context, client *http.Client, apiKey
 			events <- provider.Event{Kind: provider.EventStdoutChunk, Timestamp: time.Now(), Payload: pl}
 		}
 		return history, in, out
+	}
+	if shield != nil {
+		if drifted := shield.DetectDrift(summary); len(drifted) > 0 {
+			emitPrivacyDriftWarning(events, p.name, model, "history_compaction", drifted)
+		}
 	}
 	newHistory := append([]nebiusChatMessage(nil), system...)
 	newHistory = append(newHistory,

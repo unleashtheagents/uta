@@ -3186,3 +3186,175 @@ tr.diff-line.has-comments .diff-add-btn,
     height: 320px;
   }
 }
+
+/* Sprint S7 Local Privacy Shield & Hugging Face Models Panel */
+.privacy-meta-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--rule);
+  background: var(--bg-2);
+  margin-bottom: var(--s-3);
+}
+
+.privacy-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+
+.privacy-runtime-select {
+  min-width: 240px;
+}
+
+.privacy-models-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: var(--s-3);
+}
+
+.privacy-model-card {
+  background: var(--bg-2);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-md);
+  padding: var(--s-3);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.privacy-model-card.is-default {
+  border-color: rgba(124, 92, 255, 0.36);
+}
+
+.privacy-model-card.is-installed {
+  border-top: 2px solid var(--mint);
+}
+
+.privacy-model-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+
+.privacy-model-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.privacy-model-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.privacy-model-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--rule);
+  background: var(--bg);
+}
+
+.privacy-model-kv {
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+
+.privacy-model-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.privacy-setup-result {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.privacy-tester {
+  padding-top: var(--s-4);
+  border-top: 1px solid var(--rule);
+}
+
+.privacy-tester-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+
+.privacy-input {
+  width: 100%;
+  min-height: 96px;
+  font-size: 12px;
+}
+
+.privacy-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.privacy-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-3);
+}
+
+.privacy-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.privacy-pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  padding: 6px 10px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--rule);
+}
+
+.privacy-output {
+  border: none;
+  border-radius: 0;
+  min-height: 110px;
+  max-height: 300px;
+}
+
+@media (max-width: 640px) {
+  .privacy-models-grid,
+  .privacy-compare-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .privacy-runtime-select {
+    width: 100%;
+    min-width: 0;
+  }
+}

@@ -28,6 +28,29 @@ mission hello_world {
   emit greeting
 }`;
 
+const PRIVACY_SHIELD_OPTIONS = [
+  {
+    value: 'off',
+    label: 'Off',
+    hint: 'No local prompt anonymization before cloud provider calls.',
+  },
+  {
+    value: 'deterministic',
+    label: 'Deterministic (Regex + PII + .uta/privacy.yaml)',
+    hint: 'Sub-millisecond local masking for PII, internal hosts, and .uta/privacy.yaml custom terms; hard secrets scrubbed one-way.',
+  },
+  {
+    value: 'hybrid',
+    label: 'Hybrid (Local SLM via Ollama/llama-server)',
+    hint: 'Stage 1 deterministic + Stage 2 local Hugging Face SLM span extraction with reversible session vault (fail-closed if unavailable).',
+  },
+];
+
+function privacyHintFor(mode) {
+  const found = PRIVACY_SHIELD_OPTIONS.find((opt) => opt.value === mode);
+  return found ? found.hint : PRIVACY_SHIELD_OPTIONS[0].hint;
+}
+
 let wideObserver = null;
 
 function attachWideModalClass() {
@@ -155,6 +178,19 @@ export function openNewRunModal(ctx, { initialTab = 'goal' } = {}) {
     placeholder: 'auto',
   });
 
+  let privacyTouched = false;
+  const privacyHintEl = el('span', { class: 'field-hint', text: privacyHintFor('off') });
+  const privacySel = el('select', {
+    class: 'select',
+    'aria-label': 'Local Privacy Shield',
+    onChange: () => {
+      privacyTouched = true;
+      privacyHintEl.textContent = privacyHintFor(privacySel.value);
+    },
+  }, PRIVACY_SHIELD_OPTIONS.map((opt) =>
+    el('option', { value: opt.value, text: opt.label })
+  ));
+
   const isolateCheck = el('input', { type: 'checkbox' });
   const reviewPlanCheck = el('input', { type: 'checkbox' });
   const goalStatusHost = el('div', { class: 'mt-3' });
@@ -275,7 +311,7 @@ export function openNewRunModal(ctx, { initialTab = 'goal' } = {}) {
       el('span', { text: 'Starting orchestrated run…' }),
     ]));
 
-    const payload = { goal };
+    const payload = { goal, privacy_shield: privacySel.value || 'off' };
     if (modeSel.value) payload.mode = modeSel.value;
     if (workerSel.value) payload.worker = workerSel.value;
     const maxN = Number(maxSubtasksInput.value);
@@ -305,6 +341,7 @@ export function openNewRunModal(ctx, { initialTab = 'goal' } = {}) {
             el('span', { class: 'mono text-xs', text: res.session_id || 'session created' }),
             res.worker ? badge(res.worker, 'default') : null,
             res.mode ? badge(res.mode, 'accent') : null,
+            res.privacy_shield && res.privacy_shield !== 'off' ? badge(`shield: ${res.privacy_shield}`, 'mint') : null,
           ]),
           res.session_id ? el('button', {
             type: 'button',
@@ -421,6 +458,11 @@ export function openNewRunModal(ctx, { initialTab = 'goal' } = {}) {
           ]),
         ]),
         el('div', { class: 'field' }, [
+          el('label', { class: 'field-label', text: 'Local Privacy Shield' }),
+          privacySel,
+          privacyHintEl,
+        ]),
+        el('div', { class: 'field' }, [
           el('label', { class: 'check-row' }, [
             reviewPlanCheck,
             el('span', { text: 'Review plan before executing (Plan Studio)' }),
@@ -461,11 +503,28 @@ export function openNewRunModal(ctx, { initialTab = 'goal' } = {}) {
     title: 'New Run & Mission Check',
     body: el('div', null, [tabBar, panelHost]),
     footer: [footHost],
+    onClose: () => {
+      modalOpen = false;
+    },
   });
   attachWideModalClass();
   renderBody();
 
-  // Refresh /api/providers quietly so banner & Launch button match live server state.
+  // Refresh /api/providers and /api/privacy/status quietly so defaults match live server state.
+  api.privacyStatus().then((st) => {
+    if (!modalOpen || privacyTouched || !st || typeof st !== 'object') return;
+    const backdrop = document.getElementById('modal-backdrop');
+    if (backdrop && backdrop.hidden) {
+      modalOpen = false;
+      return;
+    }
+    const mode = String(st.mode || '').toLowerCase();
+    if (PRIVACY_SHIELD_OPTIONS.some((opt) => opt.value === mode)) {
+      privacySel.value = mode;
+      privacyHintEl.textContent = privacyHintFor(mode);
+    }
+  }).catch(() => {});
+
   api.providers().then((fresh) => {
     if (!modalOpen || !Array.isArray(fresh)) return;
     const backdrop = document.getElementById('modal-backdrop');

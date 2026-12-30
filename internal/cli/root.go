@@ -420,7 +420,7 @@ func NewRootCmd() *cobra.Command {
 	addTo("start", newQuickstartCmd(), newHelloCmd(), newDemoCmd(), newSetupCmd(), newDoctorCmd(), newInitCmd(), newAuthCmd(), newLimitsCmd(), newProvidersCmd(), newNebiusCmd())
 	addTo("orchestrate", newRunCmd(), newRaceCmd(), newPlanCmd(), newPRCmd(), newIssueCmd(), shellCmd, newMissionCmd(), newResumeCmd(), newUndoCmd(), newWorkspacesCmd(), newDiscussCmd(), newImproveCmd(), newOptimizeCmd(), newAuditCmd(), newEvalCmd(), newShadowCmd(), newHITLCmd(), rootAutomationsCmd(), newDaemonCmd(), newAttachCmd())
 	addTo("inspect", newSessionsCmd(), newTrajectoryCmd(), newLedgerCmd(), newReplayCmd(), newBenchCmd(), newPerfCmd(), newDashCmd(), newBrowserCmd())
-	addTo("workspace", newTemplatesCmd(), newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newHooksCmd(), newPermissionsCmd(), newSandboxCmd(), newTeleportCmd())
+	addTo("workspace", newTemplatesCmd(), newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newHooksCmd(), newPermissionsCmd(), newSandboxCmd(), newPrivacyCmd(), newTeleportCmd())
 	addTo("data", newMemoryCmd(), newRecallCmd(), newIdeasCmd(), newExportDBCmd(), newImportCmd())
 	addTo("integrate", newServeCmd())
 

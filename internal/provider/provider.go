@@ -15,6 +15,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/unleashtheagents/uta/internal/privacy"
 )
 
 // Capability is a free-form tag a provider advertises. The supervisor and CLI
@@ -83,6 +85,11 @@ type RunOptions struct {
 	// to Lightning) without the prompt author spelling out a model. Empty
 	// is treated as RoleWorker. Providers that drive a single CLI ignore it.
 	Role Role
+
+	// PrivacyShield, when non-nil, enables wire-boundary reversible
+	// anonymization on outbound API calls and streaming/JSON restoration on
+	// inbound responses for cloud OpenAI-compatible providers.
+	PrivacyShield *privacy.Shield
 }
 
 // Role is the orchestration role of one provider call. See RunOptions.Role.
@@ -122,6 +129,7 @@ const (
 //     for a dollar budget cap to trip on gemini calls.
 //   - declarative (YAML providers): no usage reporting yet; the budget's
 //     token + USD dimensions are inert for them.
+//
 // Usage captures normalized token accounting for a single provider call,
 // including optional prompt-cache read/write token breakdowns when reported
 // by the upstream API or CLI.

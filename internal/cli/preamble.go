@@ -49,6 +49,10 @@ type orchestrationPreambleConfig struct {
 	// when empty.
 	Surface string
 
+	// PrivacyShield, when non-empty, forwards an explicit privacy shield mode
+	// override ("off", "deterministic", "hybrid") onto RunRequest targets.
+	PrivacyShield string
+
 	// AutoApprove sets autoApprove=true on the post-profile toolGate (e.g.
 	// `uta run -y` or confirmed `uta issue`). Explicit deny rules and
 	// profile allowed/denied filtering still apply first.
@@ -254,6 +258,7 @@ type preambleTarget interface {
 	setHooks(h *hooks.Manager)
 	setVibe(vibe string)
 	setSurface(surface string)
+	setPrivacyShield(mode string)
 	envSlice() []string
 	setEnv(env []string)
 	preApproveList() []string
@@ -301,8 +306,14 @@ func (t *runPreambleTarget) setSurface(surface string) {
 	}
 }
 
-func (t *runPreambleTarget) envSlice() []string     { return t.req.Env }
-func (t *runPreambleTarget) setEnv(env []string)    { t.req.Env = env }
+func (t *runPreambleTarget) setPrivacyShield(mode string) {
+	if mode != "" {
+		t.req.PrivacyShield = mode
+	}
+}
+
+func (t *runPreambleTarget) envSlice() []string       { return t.req.Env }
+func (t *runPreambleTarget) setEnv(env []string)      { t.req.Env = env }
 func (t *runPreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
 
 func (t *runPreambleTarget) capabilityRules() (allowed, denied []string) {
@@ -349,8 +360,10 @@ func (t *resumePreambleTarget) setSurface(surface string) {
 	}
 }
 
-func (t *resumePreambleTarget) envSlice() []string     { return t.req.Env }
-func (t *resumePreambleTarget) setEnv(env []string)    { t.req.Env = env }
+func (t *resumePreambleTarget) setPrivacyShield(string) {}
+
+func (t *resumePreambleTarget) envSlice() []string       { return t.req.Env }
+func (t *resumePreambleTarget) setEnv(env []string)      { t.req.Env = env }
 func (t *resumePreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
 
 func (t *resumePreambleTarget) capabilityRules() (allowed, denied []string) {
@@ -399,8 +412,10 @@ func (t *improvePreambleTarget) setSurface(surface string) {
 	}
 }
 
-func (t *improvePreambleTarget) envSlice() []string     { return t.req.Env }
-func (t *improvePreambleTarget) setEnv(env []string)    { t.req.Env = env }
+func (t *improvePreambleTarget) setPrivacyShield(string) {}
+
+func (t *improvePreambleTarget) envSlice() []string       { return t.req.Env }
+func (t *improvePreambleTarget) setEnv(env []string)      { t.req.Env = env }
 func (t *improvePreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
 
 func (t *improvePreambleTarget) capabilityRules() (allowed, denied []string) {
@@ -461,8 +476,10 @@ func (t *auditPreambleTarget) setSurface(surface string) {
 	}
 }
 
-func (t *auditPreambleTarget) envSlice() []string     { return t.req.Env }
-func (t *auditPreambleTarget) setEnv(env []string)    { t.req.Env = env }
+func (t *auditPreambleTarget) setPrivacyShield(string) {}
+
+func (t *auditPreambleTarget) envSlice() []string       { return t.req.Env }
+func (t *auditPreambleTarget) setEnv(env []string)      { t.req.Env = env }
 func (t *auditPreambleTarget) preApproveList() []string { return t.req.PreApproveTools }
 
 func (t *auditPreambleTarget) capabilityRules() (allowed, denied []string) {
@@ -541,6 +558,8 @@ func (t *missionPreambleTarget) setSurface(surface string) {
 		t.req.Surface = surface
 	}
 }
+
+func (t *missionPreambleTarget) setPrivacyShield(string) {}
 
 func (t *missionPreambleTarget) envSlice() []string {
 	if t.req == nil {
@@ -640,6 +659,8 @@ func (t *discussionPreambleTarget) setSurface(surface string) {
 		t.req.Surface = surface
 	}
 }
+
+func (t *discussionPreambleTarget) setPrivacyShield(string) {}
 
 func (t *discussionPreambleTarget) envSlice() []string {
 	if t.req == nil {
@@ -804,6 +825,9 @@ func applyOrchestrationPreamble(
 	}
 	if target != nil {
 		target.setSurface(surface)
+		if ps := strings.TrimSpace(cfg.PrivacyShield); ps != "" {
+			target.setPrivacyShield(ps)
+		}
 	}
 
 	effMode := effectiveModeName(mode)
