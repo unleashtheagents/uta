@@ -1,14 +1,18 @@
-# `uta serve --web` — 10-View Embedded Local Control Plane
+# `uta serve --web` — 11-View Embedded Local Control Plane & Installable Mobile PWA
 
 `uta serve --web` launches `uta`'s self-contained, zero-build, loopback-bound
 HTTP Control Plane (`http://127.0.0.1:8080`) compiled directly into the single
 Go binary via `//go:embed` (`internal/web/assets/`). It ships zero npm runtime
-dependencies and zero external CDN requests, streams live telemetry over
-Server-Sent Events (SSE) with `Last-Event-ID` reconnection and polling fallback,
-and co-hosts **Streamable HTTP MCP (`2025-11-25`)** on `/mcp`, **A2A Discovery
-& JSON-RPC 2.0** on `/.well-known/agent-card.json` and `/api/a2a/rpc`,
-**AG-UI SSE** on `/api/ag-ui/stream`, and **HMAC-signed HITL webhook callbacks**
-on `/api/hitl/callback`.
+dependencies and zero external CDN requests, installs as a standalone **Mobile
+PWA** (`/manifest.webmanifest`, `/sw.js`) with **pure-Go terminal QR pairing**
+(`uta serve --web --pair`), streams live telemetry over Server-Sent Events (SSE)
+with `Last-Event-ID` reconnection and polling fallback, proxies per-worktree dev
+servers over a loopback SSRF-locked reverse proxy (`/preview/{id}/`), exposes a
+CSP-safe **Web Terminal VT drawer** for detached `uta daemon` hosts, and
+co-hosts **Streamable HTTP MCP (`2025-11-25`)** on `/mcp`, **A2A Discovery &
+JSON-RPC 2.0** on `/.well-known/agent-card.json` and `/api/a2a/rpc`, **AG-UI
+SSE** on `/api/ag-ui/stream`, and **HMAC-signed HITL webhook callbacks** on
+`/api/hitl/callback`.
 
 ## Quick Start
 
@@ -18,10 +22,22 @@ uta serve --web --open
 
 # Explore an isolated, zero-key offline demo DB (~/.uta untouched)
 uta serve --web --open --demo
-# (equivalent: uta demo --web --open)
+uta demo --web --open
 
 # Custom port with optional Bearer token protection for /api/*, /.well-known/agent-card.json, and /mcp
 UTA_WEB_TOKEN="$(openssl rand -hex 24)" uta serve --web --port 9090
+
+# Enable single-use QR pairing for the Installable Mobile PWA (default 5m invite TTL, auth enforced automatically)
+uta serve --web --pair --port 8080
+uta serve --web --pair --pair-ttl 10m --pair-url https://devbox.tailnet.ts.net:8080 --port 8080
+
+# Companion CLI workflows surfaced live in the cockpit (Terminal VT drawer, #/board queue, CDP preview check)
+uta daemon start
+uta daemon status
+uta daemon ps
+uta automations list
+uta automations queue
+uta browser check http://127.0.0.1:8080 --assert-selector "#app-shell" --fail-on-console
 ```
 
 When launched inside a project directory (`.uta/project.yaml` or git root), the
@@ -60,14 +76,31 @@ worktrees, and PRs to that workspace.
     integration (`GET /api/races`, `GET /api/races/{id}`,
     `POST /api/races/{id}/pick`).
   - `worktrees.go`, `search.go`, `prs.go` — git worktrees + inline diff review
-    re-prompts, unified `GET /api/search`, and GitHub PR inspection/replies.
+    re-prompts (plus `Deps.OnWorktreeCleanup` hook for automatic dev-server stop
+    and `.uta/workspace.yaml` teardown on Discard/Integrate), unified
+    `GET /api/search`, and GitHub PR inspection/replies.
+  - `board.go` — 4-column `#/board` Kanban aggregator (`GET /api/board`) and
+    atomic `<stateDir>/automations/queue.json` review queue endpoints
+    (`GET /api/automations/queue`, `POST /api/automations/queue/{id}/action`).
+  - `preview.go` — per-worktree `DevServerController` endpoints
+    (`GET/POST /api/worktrees/{id}/devserver`) and strictly loopback-only
+    SSRF-locked reverse proxy (`GET/POST /preview/{id}/...`).
+  - `terminal.go` — detached `DaemonController` endpoints
+    (`GET /api/daemon/hosts`, ANSI-stripped redacted SSE stream, audited stdin,
+    and host stop).
+  - `pwa.go` — `PairManager` single-use QR pairing (`POST /api/pair/exchange`,
+    `GET /api/pair/status`), pure-Go ISO/IEC 18004 V1–6 Reed-Solomon terminal
+    QR encoder (`RenderTerminalQR`), and static `/manifest.webmanifest` +
+    `/sw.js` PWA handlers.
   - `governance.go` & `protocols.go` — dashboard snapshot, providers, HITL
     queue/callbacks, cost, bi-temporal memory, whiteboard, ideas, skills,
     co-hosted `/mcp`, interactive MCP tester, ACP snippets, and A2A JSON-RPC.
   - `internal/web/assets/` (`embed.go` exporting `var Assets embed.FS`) — all
-    HTML, CSS, SVG, fonts (`Fraunces`, `Geist`, `IBM Plex Mono`), and ES
-    modules (`js/` + `js/views/`) compiled into the single binary to run
-    completely offline.
+    HTML, CSS, SVG, fonts (`Fraunces`, `Geist`, `IBM Plex Mono`), PWA manifest
+    & service worker (`manifest.webmanifest`, `sw.js`), Web Terminal drawer
+    (`js/terminal.js`), and ES modules (`js/` + `js/views/`, including
+    `js/views/board.js`) compiled into the single binary to run completely
+    offline.
 - **`gzip` + `ETag` / `304 Not Modified` asset delivery:** `serveEmbeddedAsset`
   caches every embedded asset in memory (`sync.Map`) with a SHA-256 `ETag`
   (`"<hex>"` uncompressed, weak `W/"<hex>"` when gzipped) and
@@ -93,9 +126,10 @@ worktrees, and PRs to that workspace.
 
 ---
 
-## The 10 Views
+## The 11 Views
 
-Hash-routed persistent shell with a collapsible `01`–`10` left navigation rail,
+Hash-routed persistent shell with a collapsible `01`–`11` left navigation rail,
+topbar **`>_ Terminal`** button (`T`) opening the detached daemon VT drawer,
 top **`[+ New Run]`** modal (supporting orchestrated runs with **Review Plan
 in Plan Studio** / `review_plan` and optional `pause_before` node breakpoints,
 plus live `.steer` static checks), and `Cmd+K` / `Ctrl+K` focus-trapped command
@@ -112,7 +146,8 @@ palette backed by unified backend search (`GET /api/search`):
 | `07` | `#/modes` | **Modes & Ideas** | Dynamic trait-dispatched MissionProfile panes rendered from `/api/dash` plus the project Ideas backlog. |
 | `08` | `#/providers` | **Providers & Skills** | Detected CLI, `kind: openai`, and `kind: acp` provider cards, Nebius × Nemotron 5-tier routing map, and discovered `AGENTS.md` / `SKILL.md` / hooks catalog. |
 | `09` | `#/protocols` | **Protocols (MCP / ACP / A2A)** | **Interactive MCP Tool Tester** (`POST /api/mcp/invoke` using MCP `ToolAnnotations` for `confirm: true` guards), **Interactive MCP Resource Reader** (`GET /api/mcp/resource`), MCP schema & SEP-1686 async `tasks/*` browser, copyable Zed / JetBrains / Neovim ACP config snippets, A2A Agent Card viewer (including `securitySchemes` when `UTA_WEB_TOKEN` is set), and **Interactive A2A JSON-RPC Tester** (`POST /api/a2a/rpc` with `message/send`, `message/stream` SSE, `tasks/get`, `tasks/resubscribe`, `tasks/cancel`). |
-| `10` | `#/worktrees` | **Worktrees & PRs** | Isolated worktree cards (branch, head, clean/dirty, file/± stats), client-side **Unified / Split** diff viewer with **inline diff line comments → Re-prompt Worker** (`POST /api/worktrees/{id}/review`), **Integrate** & **Discard** confirm drawers, **Races (Best-of-N)** side-by-side candidate diff picker with `verifyguard` `TAMPERED` alerts and 1-click **Pick & Integrate** (`GET /api/races`, `POST /api/races/{id}/pick`), plus GitHub PR list, thread viewer, and reply composer. |
+| `10` | `#/worktrees` | **Worktrees & PRs** | Isolated worktree cards (branch, head, clean/dirty, file/± stats), **1-click IDE deep-links** (`VS Code`, `Cursor`, `Zed`) + **`Copy ACP`**, **Dev Server & Live Preview** panel (`/preview/{id}/` sandboxed iframe, live logs, **Visual DOM Review** → OWASP ASI01 `POST /api/worktrees/{id}/review`), client-side **Unified / Split** diff viewer with inline diff line comments, **Integrate** & **Discard** confirm drawers (auto-stopping dev servers & running trusted `.uta/workspace.yaml` teardown), **Races (Best-of-N)** side-by-side candidate diff picker with `verifyguard` `TAMPERED` alerts and 1-click **Pick & Integrate** (`GET /api/races`, `POST /api/races/{id}/pick`), plus GitHub PR list, thread viewer, and reply composer. |
+| `11` | `#/board` | **Mission Board (Kanban & Queue)** | Unified 4-column Kanban board (**Queued**, **In Progress**, **In Review**, **Done**) aggregating `<stateDir>/automations/queue.json`, active/stored sessions, linked worktrees, Best-of-N races, and backlog ideas with kind/search filters, 1-click **Mark Merged** / **Requeue** / **Dismiss** queue actions, and direct jumps to Sessions, Worktrees, Races, and the Daemon Terminal drawer. |
 
 ---
 
@@ -425,13 +460,125 @@ response:
 - Clicking any grouped result (`Sessions`, `Memory`, `Events & Errors`,
   `Ideas`, `Worktrees`) jumps directly to the matching view or session.
 
+### 10. `#/board` Kanban Mission Board & Automation Review Queue (`GET /api/board`, `/api/automations/queue`)
+
+View `11` (`#/board`, shortcut `G` then `B`) unifies every active and queued
+engineering task into four columns (**Queued**, **In Progress**, **In Review**,
+**Done**):
+
+- **`GET /api/board`** aggregates five card kinds (`queue`, `session`,
+  `worktree`, `race`, `idea`) across `<stateDir>/automations/queue.json`,
+  active runs and recent SQLite sessions, linked git worktrees, persisted
+  Best-of-N races, and improvement backlog ideas, returning sorted columns,
+  per-column totals, and `kind_counts`.
+- **`GET /api/automations/queue`** reads `<stateDir>/automations/queue.json`
+  (matching [`uta automations`](automations-and-preview.md)'s `QueueFile`
+  schema, 8 MiB safety cap, optional `?status=` filter, secret-redacted).
+- **`POST /api/automations/queue/{id}/action`** accepts
+  `{"action": "dismiss" | "requeue" | "mark_merged"}` (same-origin protected),
+  atomically rewrites `queue.json` (`0600`), and notifies connected SSE clients
+  so all open browser/mobile tabs refresh immediately.
+
+### 11. Worktree Preview Reverse-Proxy, Visual DOM Review & 1-Click IDE Deep-Links
+
+Inside `#/worktrees`, every worktree card now integrates live previewing, visual
+feedback, and instant editor handoff:
+
+- **1-click IDE deep-links & `Copy ACP`:** Every worktree card renders direct
+  `vscode://file/...`, `cursor://file/...`, and `zed://file/...` deep-links
+  (URL-encoded from the worktree's absolute path) plus a **`Copy ACP`** button
+  copying a worktree-scoped `uta serve --acp` JSON snippet with `cwd`.
+- **Managed Dev Server & Loopback Preview Reverse-Proxy
+  (`GET/POST /api/worktrees/{id}/devserver`, `/preview/{id}/...`):**
+  - `POST /api/worktrees/{id}/devserver` (`{"action": "start" | "stop"}`) drives
+    `Deps.DevServer` (`workspace.DevServerManager`), starting the
+    content-hash-trusted `.uta/workspace.yaml` `run.command` on an allocated
+    loopback port (`127.0.0.1`) inside `sandbox.Current()` and returning the
+    redacted 128 KiB log tail (`GET ?lines=100`, max `500`) and
+    `preview_url: "/preview/<id>/"`.
+  - **`/preview/{id}/...`** proxies HTTP requests **strictly to
+    `127.0.0.1:<port>`** via a custom loopback-only `DialContext` (bypassing
+    `HTTP_PROXY`/`HTTPS_PROXY` and rejecting any non-loopback host or invalid
+    port with `403` to prevent SSRF). Outbound proxy requests strip
+    `Authorization`, `Proxy-Authorization`, `Cookie`, and `X-Forwarded-*` /
+    `Forwarded` headers; upstream responses strip `Set-Cookie` and
+    `X-Frame-Options`, apply `Content-Security-Policy: frame-ancestors 'self'`,
+    and rewrite root-relative or loopback `Location` redirects under
+    `/preview/{id}`.
+  - Discarding or integrating a worktree invokes `Deps.OnWorktreeCleanup` to
+    stop its managed dev server and run trusted `.uta/workspace.yaml` teardown
+    automatically.
+- **Visual DOM Review → OWASP ASI01 `POST /api/worktrees/{id}/review`:**
+  Directly below the sandboxed preview iframe (`sandbox="allow-scripts
+  allow-forms allow-popups"`), operators can capture a relative target file,
+  CSS selector, rendered element text excerpt, pasted browser console errors,
+  and visual review note, dispatching them through the existing OWASP
+  ASI01-fenced `POST /api/worktrees/{id}/review` endpoint to re-prompt a worker
+  in that exact worktree.
+
+### 12. Web Terminal VT Drawer (`GET /api/daemon/hosts`, SSE Stream & Audited Stdin)
+
+Click **`>_ Terminal`** in the top bar (or press **`T`**, or launch from
+`#/board` or `Cmd+K`) to open the CSP-safe **Web Terminal VT Pane** backed by
+`Deps.Daemon` (lazily dialing [`uta daemon`](cloud-and-daemon.md)):
+
+- **`GET /api/daemon/hosts`** returns running and recent detached daemon hosts
+  (cleanly returning an empty list rather than `500` when `uta daemon` is not
+  started).
+- **`GET /api/daemon/hosts/{id}/stream`** streams initial scrollback followed by
+  live SSE chunks (wired through `daemon.Client.StreamLive` so scrollback is
+  never duplicated), stripping ANSI escape sequences (`StripANSI`) and
+  redacting secrets before rendering into a `<pre role="log">` viewport with
+  Follow, Reconnect, Clear, Copy, and `Send Ctrl-C` controls.
+- **`POST /api/daemon/hosts/{id}/input`** forwards up to **64 KiB** of stdin
+  attributed to the authenticated web principal (`web:<user>` or
+  `web-paired:<user>`), logging every write to `<stateDir>/daemon-audit.jsonl`
+  (`0600`, redacted preview) and into the daemon's SHA-256 compliance ledger.
+- **`POST /api/daemon/hosts/{id}/stop`** audits and terminates a selected host.
+
+### 13. Installable Mobile PWA & QR Pairing (`uta serve --web --pair`)
+
+`uta serve --web` is an installable Progressive Web App so operators can triage
+HITL approvals, monitor `#/board`, inspect diffs, and attach to daemon hosts
+from a phone or tablet over LAN or Tailscale:
+
+- **Static PWA assets:** `/manifest.webmanifest` (`application/manifest+json`,
+  standalone display, shortcuts to `#/board`, `#/approvals`, and `#/worktrees`)
+  and `/sw.js` (`application/javascript`, `Service-Worker-Allowed: /`,
+  `Cache-Control: no-cache`), which caches the embedded static shell for
+  offline startup, strictly bypasses `/api/*`, `/preview/*`, `/mcp`, and
+  `/.well-known/*`, and includes a Web Push notification scaffold.
+- **Zero-dependency terminal QR pairing (`uta serve --web --pair`):**
+  - Passing `--pair` enables `PairManager` (automatically requiring auth even
+    when `UTA_WEB_TOKEN` is unset), generates a **single-use 128-bit pairing
+    code** (default TTL `5m`, configurable via `--pair-ttl`), optionally
+    registers an explicit LAN/Tailscale base URL host via `--pair-url`, and
+    renders a scannable **pure-Go ISO/IEC 18004 V1–6 Byte-mode Reed-Solomon
+    QR code** (`RenderTerminalQR`) directly in the terminal alongside the URL
+    and expiry.
+  - Scanning the QR code opens `/?pair=<code>` on mobile; `app.js`
+    automatically exchanges the single-use code via
+    **`POST /api/pair/exchange`** (per-IP rate-limited to 10 attempts/min,
+    constant-time scan, single-use consumption, max 32 active paired tokens
+    with 24h TTL), setting an `HttpOnly`, `SameSite=Strict` `uta_web_token`
+    cookie and returning the bearer token with `Cache-Control: no-store`.
+  - **`GET /api/pair/status`** reports active redacted token IDs, expiry times,
+    and pending invite counts without exposing secret token values.
+
 ---
 
 ## HTTP Endpoint Reference
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /` | Embedded 10-view SPA control plane |
+| `GET /` | Embedded 11-view SPA control plane |
+| `GET /manifest.webmanifest` | PWA Web App Manifest (`application/manifest+json`) |
+| `GET /sw.js` | Offline shell PWA Service Worker (`Service-Worker-Allowed: /`, bypasses `/api/*`, `/preview/*`, `/mcp`, `/.well-known/*`) |
+| `POST /api/pair/exchange` | Exchange a single-use `--pair` QR code for a 24h paired bearer token + `HttpOnly` cookie (per-IP rate-limited, `Cache-Control: no-store`) |
+| `GET /api/pair/status` | Redacted count and metadata of active paired tokens and pending pairing invites |
+| `GET /api/board` | 4-column Kanban board (`queued`, `in_progress`, `in_review`, `done`) across automation queue, sessions, worktrees, races, and ideas |
+| `GET /api/automations/queue` | List persistent `<stateDir>/automations/queue.json` items (optional `?status=` filter, redacted) |
+| `POST /api/automations/queue/{id}/action` | Apply queue action (`dismiss`, `requeue`, `mark_merged`) atomically to `queue.json` |
 | `GET /api/dash` | Multi-mode dashboard snapshot (`?mode=<name>` optional), threads, retrospectives, KPIs |
 | `GET /api/search?q=<query>&limit=20` | Unified redacted search across `sessions`, `memory`, `events`, `ideas`, and `worktrees` (`limit` `1..50`, default `20`) |
 | `GET /api/events/stream` | Real-time SSE stream (`Last-Event-ID` supported, secret-redacted) |
@@ -467,9 +614,16 @@ response:
 | `GET /api/skills` | Discovered workspace rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), `SKILL.md` skills & hooks |
 | `GET /api/worktrees` | Active/kept git worktrees and status |
 | `GET /api/worktrees/{id}/diff` | Redacted worktree diff |
-| `POST /api/worktrees/{id}/review` | Dispatch inline diff line comments (`{comments, worker?, mode?, goal?}`) to re-prompt a governed worker in that worktree |
-| `POST /api/worktrees/{id}/integrate` | Integrate a worktree back into workspace |
-| `POST /api/worktrees/{id}/discard` | Discard a worktree |
+| `GET /api/worktrees/{id}/devserver` | Inspect per-worktree managed dev-server status, loopback port, `preview_url`, and redacted logs (`?lines=100`, max `500`) |
+| `POST /api/worktrees/{id}/devserver` | Start or stop a worktree's `.uta/workspace.yaml` dev server (`{"action": "start" \| "stop"}`) |
+| `GET/POST /preview/{id}/...` | Strictly loopback-only (`127.0.0.1:<port>`) SSRF-locked reverse proxy to a running worktree dev server |
+| `POST /api/worktrees/{id}/review` | Dispatch inline diff line comments or Visual DOM Review notes (`{comments, worker?, mode?, goal?}`) to re-prompt a governed worker in that worktree |
+| `POST /api/worktrees/{id}/integrate` | Integrate a worktree back into workspace (auto-stops dev server & runs trusted `.uta/workspace.yaml` teardown) |
+| `POST /api/worktrees/{id}/discard` | Discard a worktree (auto-stops dev server & runs trusted `.uta/workspace.yaml` teardown) |
+| `GET /api/daemon/hosts` | List detached `uta daemon` session hosts (returns empty list cleanly if daemon is not running) |
+| `GET /api/daemon/hosts/{id}/stream` | ANSI-stripped, secret-redacted SSE stream of scrollback + live output for a detached daemon host |
+| `POST /api/daemon/hosts/{id}/input` | Send principal-attributed, audited stdin (max 64 KiB) to a detached daemon host |
+| `POST /api/daemon/hosts/{id}/stop` | Audit and stop a detached daemon host |
 | `GET /api/races` | List persisted Best-of-N tournament records from `<stateDir>/races/*.json` |
 | `GET /api/races/{id}` | Inspect one recorded race tournament and every candidate's diff, verification, tamper status, and judge score |
 | `POST /api/races/{id}/pick` | Atomically integrate a clean winning race candidate (`{candidate_id, cleanup_losers}`) and optionally clean up losing worktrees |
@@ -487,33 +641,45 @@ response:
 
 ## Security Posture
 
-1. **Strict loopback bind & DNS-rebinding guard:** Listens on `127.0.0.1:<port>`
-   and rejects any request whose `Host` header is not `127.0.0.1`, `localhost`,
-   or `::1` (`IsLocalhostHost` → `403 Forbidden`).
+1. **Strict loopback bind, DNS-rebinding guard & explicit pairing hosts:**
+   Listens on `127.0.0.1:<port>` and rejects any request whose `Host` header is
+   not `127.0.0.1`, `localhost`, or `::1` (`IsLocalhostHost` → `403 Forbidden`)
+   — unless explicitly registered via `uta serve --web --pair --pair-url <url>`
+   on `PairManager` for LAN/Tailscale mobile pairing.
 2. **Host + port same-origin CSRF enforcement:** Every mutating API route
    (`POST`, `PUT`, `DELETE`) enforces `IsSameOriginLocalRequest`, checking
    `Sec-Fetch-Site` (`same-origin` or `none`) **and exact host + port equality**
-   between `Origin` (on loopback `127.0.0.1` / `localhost` / `::1`) and `Host`
-   (resolving default HTTP `80` / HTTPS `443` ports when omitted). This blocks
-   both external cross-origin requests and **cross-port localhost CSRF** from
-   other local servers. JSON mutation bodies are capped at 1 MiB
-   (`http.MaxBytesReader`).
-3. **Optional Bearer token (`UTA_WEB_TOKEN`):** When set, `WrapMiddleware`
-   enforces constant-time Bearer verification (via `Authorization: Bearer` or
-   the `uta_web_token` cookie for browser `EventSource` SSE connections so
-   tokens never appear in URL query strings) on **all `/api/*` routes** (except
-   `/api/hitl/callback`, which validates its own HMAC-SHA256 token against
-   `UTA_HITL_WEBHOOK_SECRET` with persistent SQLite replay protection in
-   `hitl_nonces`), **`/.well-known/agent-card.json`**, and co-hosted **`/mcp`**
-   (with RFC 9728 `/.well-known/oauth-protected-resource` metadata; falling back
-   to `UTA_MCP_TOKEN` for `/mcp` if `UTA_WEB_TOKEN` is unset). The static SPA
-   shell (`/`) stays accessible so the browser UI can prompt for a token on
-   `401` and reconnect SSE immediately.
-4. **Strict CSP & XSS-safe DOM:** Serves
-   `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'`,
-   `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Dynamic
-   UI elements are built via `document.createElement` / `textContent` with zero
-   inline `<script>` tags or `onclick=` attributes.
+   between `Origin` (on loopback `127.0.0.1` / `localhost` / `::1`, or a
+   registered `--pair-url` host) and `Host` (resolving default HTTP `80` /
+   HTTPS `443` ports when omitted). This blocks both external cross-origin
+   requests and **cross-port localhost CSRF** from other local servers. JSON
+   mutation bodies are capped at 1 MiB (`http.MaxBytesReader`).
+3. **Optional Bearer token (`UTA_WEB_TOKEN`) & QR Pairing (`--pair`):** When
+   `UTA_WEB_TOKEN` is set or `--pair` is enabled (`PairManager.SetRequireAuth`),
+   `WrapMiddlewareWithPairing` enforces constant-time verification against
+   `UTA_WEB_TOKEN` or active single-use-exchanged paired tokens (via
+   `Authorization: Bearer` or the `HttpOnly` `uta_web_token` cookie for browser
+   `EventSource` SSE connections so tokens never appear in URL query strings)
+   on **all `/api/*` routes** (except `/api/hitl/callback`, which validates its
+   own HMAC-SHA256 token against `UTA_HITL_WEBHOOK_SECRET` with persistent
+   SQLite replay protection in `hitl_nonces`, and `POST /api/pair/exchange`
+   when pairing is enabled, which is per-IP rate-limited and single-use),
+   **`/.well-known/agent-card.json`**, and co-hosted **`/mcp`** (with RFC 9728
+   `/.well-known/oauth-protected-resource` metadata; falling back to
+   `UTA_MCP_TOKEN` for `/mcp` if `UTA_WEB_TOKEN` is unset). The static SPA
+   shell (`/`), `/manifest.webmanifest`, and `/sw.js` stay accessible so the
+   browser/PWA can prompt for a token or complete `?pair=<code>` auto-exchange
+   on boot.
+4. **Strict CSP, loopback-locked `/preview/*` & XSS-safe DOM:** Serves
+   `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'`,
+   `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer` on the
+   control plane. The `/preview/{id}/...` reverse proxy locks dials strictly to
+   `127.0.0.1:<port>` (blocking SSRF and bypassing ambient HTTP proxies), strips
+   inbound control-plane credentials and upstream `Set-Cookie` /
+   `X-Frame-Options`, and sets `Content-Security-Policy: frame-ancestors 'self'`.
+   Dynamic UI elements are built via `document.createElement` / `textContent`
+   with zero `innerHTML`, zero inline `<script>` tags, and zero `onclick=`
+   attributes.
 5. **Egress secret & opt-in PII redaction + OWASP ASI01 fencing:** All serialized
    trajectory events, spans, checkpoints, diffs, race records, search results
    (`/api/search`), PR threads, memory facts, whiteboard entries, MCP outputs,
@@ -531,8 +697,9 @@ response:
 |---|---|
 | `Cmd+K` / `Ctrl+K` | Open focus-trapped Command Palette (instant view/action filter + debounced `GET /api/search` across sessions, memory, events, ideas, and worktrees) |
 | `N` | Open **New Run / `.steer` Check** modal |
+| `T` | Open **Web Terminal VT Pane** for detached `uta daemon` hosts |
 | `/` | Focus search/filter input in the active view |
-| `G` then `O/S/A/C/M/L/D/P/I/W` | Jump to Overview, Sessions, Approvals, Cost, Memory, Ledger, Modes, Providers, Protocols, or Worktrees |
+| `G` then `O/S/A/C/M/L/D/P/I/W/B` | Jump to Overview, Sessions, Approvals, Cost, Memory, Ledger, Modes, Providers, Protocols, Worktrees, or Mission Board (`#/board`) |
 | `J` / `K` | Move selection down / up |
 | `A` / `D` | Approve / focus Deny reason (in Approvals view) |
 | `F` | Toggle live follow in Transcript |

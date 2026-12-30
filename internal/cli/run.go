@@ -22,6 +22,7 @@ import (
 	"github.com/unleashtheagents/uta/internal/profile"
 	"github.com/unleashtheagents/uta/internal/provider"
 	"github.com/unleashtheagents/uta/internal/redact"
+	"github.com/unleashtheagents/uta/internal/sandbox"
 	"github.com/unleashtheagents/uta/internal/state"
 	"github.com/unleashtheagents/uta/internal/store"
 	"github.com/unleashtheagents/uta/internal/trajectory"
@@ -41,12 +42,17 @@ func handoffDepthLimit(req engine.RunRequest) int {
 	return profile.DefaultMaxHandoffDepth
 }
 
+// runRunnerRegistry returns the sandbox runner registry consulted by
+// `uta run --runner`. Overridable in tests for deterministic runner checks.
+var runRunnerRegistry = sandbox.DefaultRunnerRegistry
+
 func newRunCmd() *cobra.Command {
 	var (
 		goal           string
 		workerName     string
 		plannerName    string
 		synthName      string
+		runnerName     string
 		compactOver    int
 		maxParallel    int
 		maxSubtasks    int
@@ -230,6 +236,27 @@ func newRunCmd() *cobra.Command {
 				return errors.New("--goal-max-iterations must be >= 1")
 			}
 
+			selectedRunnerKey := strings.ToLower(strings.TrimSpace(runnerName))
+			if selectedRunnerKey == "" {
+				selectedRunnerKey = "local"
+			}
+			runnerReg := runRunnerRegistry()
+			selectedRunner, rerr := runnerReg.Get(selectedRunnerKey)
+			if rerr != nil {
+				return fmt.Errorf("invalid --runner %q: %w (run 'uta teleport runners' to list supported backends)", runnerName, rerr)
+			}
+			if selectedRunnerKey != "local" {
+				avail, reason := selectedRunner.Available(cmd.Context())
+				if !avail {
+					detail := strings.TrimSpace(reason)
+					if detail == "" {
+						detail = "backend is not configured or unavailable"
+					}
+					return fmt.Errorf("runner %q is unavailable: %s (run 'uta teleport runners' to inspect runner setup)", selectedRunner.Name(), detail)
+				}
+				defer func() { _ = selectedRunner.Close() }()
+			}
+
 			app, err := newApp(cmd.Context())
 			if err != nil {
 				return err
@@ -318,6 +345,12 @@ func newRunCmd() *cobra.Command {
 			// appended last, win on duplicate keys (later entries override
 			// earlier ones in os/exec's env handling).
 			subtaskEnv := append(workflowEnv, app.ProjectSubtaskEnv()...)
+			if selectedRunnerKey != "local" {
+				subtaskEnv = append(subtaskEnv, "UTA_RUNNER="+selectedRunner.Name())
+				if !printJSONL {
+					fmt.Fprintf(cmd.ErrOrStderr(), "[uta] runner=%s (%s)\n", selectedRunner.Name(), formatRunnerCaps(selectedRunner.Capabilities()))
+				}
+			}
 			rtCfg := loadResolvedRuntimeConfig(app, workflowFallback, workflowRedactPII, subtaskEnv, cmd.ErrOrStderr())
 			subtaskEnv = applyRuntimeEnvFlags(subtaskEnv, rtCfg)
 			fallbackRouter := engine.NewFallbackRouter(app.Registry, rtCfg.Fallback, subtaskEnv)
@@ -616,6 +649,7 @@ func newRunCmd() *cobra.Command {
 
 	cmd.Flags().StringVarP(&goal, "goal", "g", "", "the goal to orchestrate")
 	cmd.Flags().StringVar(&workerName, "worker", "", "default worker provider (claude|gemini|...)")
+	cmd.Flags().StringVar(&runnerName, "runner", "local", "execution sandbox runner backend (local|docker-sbx|sprites|e2b|ssh)")
 	cmd.Flags().StringVar(&plannerName, "planner", "", "planner provider (defaults to worker)")
 	cmd.Flags().StringVar(&synthName, "synth", "", "synthesizer provider (defaults to worker)")
 	cmd.Flags().IntVar(&compactOver, "compact-over", 0, "compact subtask outputs longer than N chars with the synthesizer's compact tier (nebius: Nemotron 3 Nano) before synthesis; 0 = off")

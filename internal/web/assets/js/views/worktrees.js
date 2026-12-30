@@ -18,6 +18,32 @@ function safeExternalURL(raw) {
   return '';
 }
 
+function encodeIDEPath(rawPath) {
+  const normalized = String(rawPath || '').trim().replace(/\\/g, '/');
+  if (!normalized) return '';
+  const segments = normalized.replace(/^\/+/, '').split('/').filter(Boolean);
+  return '/' + segments.map((seg) => encodeURIComponent(seg)).join('/');
+}
+
+function buildIDEDeepLink(scheme, rawPath) {
+  const encoded = encodeIDEPath(rawPath);
+  if (!encoded) return '';
+  return `${scheme}://file${encoded}`;
+}
+
+function buildWorktreeACPSnippet(wt) {
+  const payload = {
+    agent_servers: {
+      uta: {
+        command: 'uta',
+        args: ['serve', '--acp'],
+        ...(wt?.path ? { cwd: wt.path } : {}),
+      },
+    },
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
 function parseUnifiedDiff(rawDiff) {
   const text = String(rawDiff || '');
   if (!text.trim()) return [];
@@ -437,6 +463,163 @@ export async function mount(root, ctx, initialParam = '') {
   let reviewWorker = '';
   let reviewBusy = false;
   let reviewError = '';
+
+  // Dev Server & Live Preview + Visual DOM Review state
+  let previewWtId = '';
+  let devServerData = null;
+  let devServerLoading = false;
+  let devServerBusy = false;
+  let devServerError = '';
+  let previewFrameNonce = 0;
+  let previewPollTimer = null;
+  let domReviewFile = '';
+  let domReviewSelector = '';
+  let domReviewElementText = '';
+  let domReviewConsoleErrors = '';
+  let domReviewNote = '';
+  let domReviewWorker = '';
+  let domReviewBusy = false;
+  let domReviewError = '';
+  let unmounted = false;
+
+  const stopPreviewPoll = () => {
+    if (previewPollTimer) {
+      clearInterval(previewPollTimer);
+      previewPollTimer = null;
+    }
+  };
+
+  const syncPreviewPoll = () => {
+    stopPreviewPoll();
+    if (!unmounted && previewWtId && devServerData?.running) {
+      previewPollTimer = setInterval(() => {
+        if (!unmounted && previewWtId && !document.hidden) {
+          refreshDevServer(previewWtId, { silent: true });
+        }
+      }, 3000);
+    }
+  };
+
+  const refreshDevServer = async (wtId, { silent = false } = {}) => {
+    if (!wtId) return;
+    if (!silent) {
+      devServerLoading = true;
+      devServerError = '';
+      render();
+    }
+    try {
+      const res = await api.worktreeDevServer(wtId, 120);
+      if (previewWtId !== wtId || unmounted) return;
+      devServerData = res;
+      devServerError = '';
+      syncPreviewPoll();
+    } catch (err) {
+      if (previewWtId !== wtId || unmounted) return;
+      devServerError = extractErrMessage(err, 'Could not query dev server.');
+      stopPreviewPoll();
+    } finally {
+      devServerLoading = false;
+      if (!unmounted) render();
+    }
+  };
+
+  const openPreviewPanel = async (wt) => {
+    if (!wt) return;
+    if (previewWtId === wt.id) {
+      previewWtId = '';
+      devServerData = null;
+      devServerError = '';
+      stopPreviewPoll();
+      render();
+      return;
+    }
+    previewWtId = wt.id;
+    devServerData = null;
+    devServerError = '';
+    domReviewError = '';
+    if (!domReviewWorker) domReviewWorker = defaultReviewWorker();
+    if (!domReviewFile && diffData?.id === wt.id && Array.isArray(diffData?.files) && diffData.files[0]?.path) {
+      domReviewFile = diffData.files[0].path;
+    }
+    await refreshDevServer(wt.id);
+  };
+
+  const triggerDevServerAction = async (wt, action) => {
+    if (!wt || devServerBusy) return;
+    devServerBusy = true;
+    devServerError = '';
+    render();
+    try {
+      const res = await api.worktreeDevServerAction(wt.id, action);
+      if (unmounted) return;
+      devServerData = res;
+      if (action === 'start') {
+        previewFrameNonce += 1;
+        toast(`Dev server started on port ${res?.port || '—'}`, 'ok', 2800);
+      } else {
+        toast(`Dev server stopped for ${wt.branch || wt.id}`, 'ok', 2400);
+      }
+      syncPreviewPoll();
+    } catch (err) {
+      const msg = extractErrMessage(err, `Dev server ${action} failed.`);
+      devServerError = msg;
+      toast(`Dev server ${action} failed: ${msg}`, 'err', 4000);
+    } finally {
+      devServerBusy = false;
+      if (!unmounted) render();
+    }
+  };
+
+  const submitVisualDOMReview = async (wt) => {
+    if (!wt || domReviewBusy || wt.is_main) return;
+    const selector = domReviewSelector.trim();
+    const elementText = domReviewElementText.trim();
+    const consoleErrors = domReviewConsoleErrors.trim();
+    const note = domReviewNote.trim();
+    if (!selector && !elementText && !consoleErrors && !note) {
+      domReviewError = 'Provide a selector, element text, console error, or review note.';
+      render();
+      return;
+    }
+    const targetFile = domReviewFile.trim() || 'ui/dom-review.md';
+    const parts = [];
+    if (selector) parts.push(`CSS Selector: ${selector}`);
+    if (elementText) parts.push(`Element Text: ${elementText}`);
+    if (consoleErrors) parts.push(`Console Errors:\n${consoleErrors}`);
+    if (note) parts.push(`Reviewer Note: ${note}`);
+    const body = parts.join('\n\n');
+
+    domReviewBusy = true;
+    domReviewError = '';
+    render();
+    try {
+      const payload = {
+        goal: 'Apply visual DOM review fixes from live preview inspection',
+        comments: [{ file: targetFile, body }],
+      };
+      if (domReviewWorker) payload.worker = domReviewWorker;
+      const res = await api.worktreeReview(wt.id, payload);
+      domReviewSelector = '';
+      domReviewElementText = '';
+      domReviewConsoleErrors = '';
+      domReviewNote = '';
+      toast(`Dispatched visual DOM review on ${wt.branch || wt.id}`, 'ok', 3400);
+      ctx.refreshActiveRuns?.();
+      ctx.refreshBase?.();
+      if (res?.session_id) {
+        domReviewBusy = false;
+        ctx.navigate(`sessions/${encodeURIComponent(res.session_id)}`);
+        return;
+      }
+    } catch (err) {
+      const msg = extractErrMessage(err, 'Visual DOM review dispatch failed.');
+      domReviewError = msg;
+      toast(`Visual review failed: ${msg}`, 'err', 4200);
+    } finally {
+      domReviewBusy = false;
+      if (!unmounted) render();
+    }
+  };
 
   const getCommentsFor = (wtId) => commentsByWt.get(wtId) || [];
   const setCommentsFor = (wtId, list) => {
@@ -986,6 +1169,239 @@ export async function mount(root, ctx, initialParam = '') {
     ]);
   };
 
+  const renderPreviewPanel = () => {
+    if (!previewWtId) return null;
+    const wt = (wtData?.worktrees || []).find((w) => w.id === previewWtId);
+    if (!wt) return null;
+
+    const available = devServerData?.available !== false;
+    const running = Boolean(devServerData?.running && devServerData?.preview_url);
+    const statusText = devServerData?.status || (devServerLoading ? 'loading' : 'stopped');
+    const logs = Array.isArray(devServerData?.logs) ? devServerData.logs : [];
+    const previewURL = running
+      ? `${devServerData.preview_url}${previewFrameNonce ? `?r=${previewFrameNonce}` : ''}`
+      : '';
+
+    const workers = getAvailableWorkers();
+    if (domReviewWorker && !workers.includes(domReviewWorker)) workers.unshift(domReviewWorker);
+
+    const fileInput = el('input', {
+      type: 'text',
+      class: 'input mono',
+      placeholder: 'Target relative file (e.g. src/App.tsx or ui/dom-review.md)',
+      value: domReviewFile,
+      disabled: domReviewBusy || Boolean(wt.is_main),
+    });
+    fileInput.addEventListener('input', () => { domReviewFile = fileInput.value; });
+
+    const selectorInput = el('input', {
+      type: 'text',
+      class: 'input mono',
+      placeholder: 'CSS selector (e.g. #checkout-btn, .hero-card)',
+      value: domReviewSelector,
+      disabled: domReviewBusy || Boolean(wt.is_main),
+    });
+    selectorInput.addEventListener('input', () => { domReviewSelector = selectorInput.value; });
+
+    const elemTextInput = el('input', {
+      type: 'text',
+      class: 'input',
+      placeholder: 'Rendered element text excerpt…',
+      value: domReviewElementText,
+      disabled: domReviewBusy || Boolean(wt.is_main),
+    });
+    elemTextInput.addEventListener('input', () => { domReviewElementText = elemTextInput.value; });
+
+    const consoleTa = el('textarea', {
+      class: 'textarea mono',
+      placeholder: 'Paste browser console errors or warnings (optional)…',
+      value: domReviewConsoleErrors,
+      disabled: domReviewBusy || Boolean(wt.is_main),
+    });
+    consoleTa.addEventListener('input', () => { domReviewConsoleErrors = consoleTa.value; });
+
+    const noteTa = el('textarea', {
+      class: 'textarea',
+      placeholder: 'Describe the visual / DOM bug or change for the agent to fix…',
+      value: domReviewNote,
+      disabled: domReviewBusy || Boolean(wt.is_main),
+    });
+    noteTa.addEventListener('input', () => { domReviewNote = noteTa.value; });
+
+    const workerSel = el('select', {
+      class: 'select',
+      'aria-label': 'Worker provider for visual DOM review',
+      disabled: domReviewBusy || Boolean(wt.is_main),
+    }, [
+      el('option', { value: '', text: 'Worker: auto', selected: domReviewWorker === '' }),
+      ...workers.map((w) => el('option', { value: w, text: w, selected: w === domReviewWorker })),
+    ]);
+    workerSel.addEventListener('change', () => { domReviewWorker = workerSel.value; });
+
+    const domReviewForm = el('form', {
+      class: 'dom-review-form mt-4',
+      onSubmit: (e) => {
+        e.preventDefault();
+        submitVisualDOMReview(wt);
+      },
+    }, [
+      el('div', { class: 'flex items-center justify-between gap-2 wrap mb-2' }, [
+        el('div', { class: 'flex items-center gap-2 wrap' }, [
+          el('span', { class: 'mono text-xs cell-primary', text: 'VISUAL DOM REVIEW' }),
+          badge('OWASP ASI01 fenced', 'accent'),
+          wt.is_main ? badge('main worktree read-only', 'warn') : null,
+        ]),
+        el('span', { class: 'mono text-xs muted', text: 'Submits to POST /api/worktrees/{id}/review' }),
+      ]),
+      domReviewError ? el('div', { class: 'diag-banner is-err mb-3' }, [
+        badge('error', 'hot'),
+        el('span', { class: 'text-xs', text: domReviewError }),
+      ]) : null,
+      el('div', { class: 'dom-review-grid' }, [
+        el('div', { class: 'field' }, [
+          el('label', { class: 'field-label', text: 'Target File (relative path)' }),
+          fileInput,
+        ]),
+        el('div', { class: 'field' }, [
+          el('label', { class: 'field-label', text: 'CSS Selector' }),
+          selectorInput,
+        ]),
+        el('div', { class: 'field' }, [
+          el('label', { class: 'field-label', text: 'Element Text' }),
+          elemTextInput,
+        ]),
+        el('div', { class: 'field' }, [
+          el('label', { class: 'field-label', text: 'Worker' }),
+          workerSel,
+        ]),
+      ]),
+      el('div', { class: 'dom-review-grid' }, [
+        el('div', { class: 'field' }, [
+          el('label', { class: 'field-label', text: 'Console Errors' }),
+          consoleTa,
+        ]),
+        el('div', { class: 'field' }, [
+          el('label', { class: 'field-label', text: 'Visual Review Note' }),
+          noteTa,
+        ]),
+      ]),
+      el('div', { class: 'flex items-center justify-end gap-2' }, [
+        el('button', {
+          type: 'submit',
+          class: 'btn btn-primary btn-sm',
+          text: domReviewBusy ? 'Dispatching…' : 'Send Visual Review to Worker',
+          disabled: domReviewBusy || Boolean(wt.is_main),
+        }),
+      ]),
+    ]);
+
+    let devBody;
+    if (devServerLoading && !devServerData) {
+      devBody = loadingState('Checking worktree dev server…');
+    } else if (!available) {
+      devBody = el('div', { class: 'panel-body' }, [
+        el('div', { class: 'diag-banner is-warn mb-3' }, [
+          badge('controller unavailable', 'warn'),
+          el('span', { class: 'text-sm', text: 'DevServer controller is not wired on this server instance. Start `uta serve --web` with DevServerManager enabled to launch live loopback previews.' }),
+        ]),
+        domReviewForm,
+      ]);
+    } else {
+      devBody = el('div', { class: 'panel-body' }, [
+        devServerError ? el('div', { class: 'diag-banner is-err mb-3' }, [
+          badge('error', 'hot'),
+          el('span', { class: 'text-sm', text: devServerError }),
+        ]) : null,
+        running
+          ? el('div', { class: 'preview-frame-wrap mb-3' }, [
+            el('div', { class: 'preview-frame-bar mono text-xs' }, [
+              el('span', { class: 'muted', text: `loopback proxy · ${devServerData.preview_url}` }),
+              el('div', { class: 'flex items-center gap-2' }, [
+                el('button', {
+                  type: 'button',
+                  class: 'btn btn-ghost btn-sm',
+                  text: 'Reload Frame',
+                  onClick: () => {
+                    previewFrameNonce += 1;
+                    render();
+                  },
+                }),
+                el('a', {
+                  href: devServerData.preview_url,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  class: 'btn btn-ghost btn-sm',
+                  text: 'Open ↗',
+                }),
+              ]),
+            ]),
+            el('iframe', {
+              class: 'preview-iframe',
+              src: previewURL,
+              title: `Live preview for ${wt.branch || wt.id}`,
+              sandbox: 'allow-scripts allow-forms allow-popups',
+            }),
+          ])
+          : el('div', { class: 'empty-state mb-3' }, [
+            el('h3', { class: 'empty-title', text: 'Dev server stopped' }),
+            el('p', { class: 'empty-sub', text: 'Click Start Dev Server to launch a loopback-only reverse-proxied live preview for this worktree.' }),
+          ]),
+        el('div', { class: 'mb-2 flex items-center justify-between gap-2' }, [
+          el('span', { class: 'mono text-xs muted', text: `DEV SERVER LOGS (${logs.length} lines)` }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-sm',
+            text: 'Refresh Logs',
+            onClick: () => refreshDevServer(wt.id),
+          }),
+        ]),
+        el('pre', {
+          class: 'code-block preview-logs',
+          text: logs.length ? logs.join('\n') : '(no dev server log lines yet)',
+        }),
+        domReviewForm,
+      ]);
+    }
+
+    return el('section', { class: 'panel preview-panel mt-4' }, [
+      el('div', { class: 'panel-head' }, [
+        el('div', { class: 'flex items-center gap-2 wrap' }, [
+          el('h2', { class: 'panel-title', text: `DEV SERVER & LIVE PREVIEW · ${wt.branch || wt.id}` }),
+          badge(statusText),
+          devServerData?.port ? badge(`127.0.0.1:${devServerData.port}`, 'info') : null,
+        ]),
+        el('div', { class: 'flex items-center gap-2 wrap' }, [
+          available && !running ? el('button', {
+            type: 'button',
+            class: 'btn btn-sm btn-primary',
+            text: devServerBusy ? 'Starting…' : 'Start Dev Server',
+            disabled: devServerBusy,
+            onClick: () => triggerDevServerAction(wt, 'start'),
+          }) : null,
+          available && running ? el('button', {
+            type: 'button',
+            class: 'btn btn-sm btn-danger',
+            text: devServerBusy ? 'Stopping…' : 'Stop Dev Server',
+            disabled: devServerBusy,
+            onClick: () => triggerDevServerAction(wt, 'stop'),
+          }) : null,
+          el('button', {
+            type: 'button',
+            class: 'btn btn-sm',
+            text: 'Close',
+            onClick: () => {
+              previewWtId = '';
+              devServerData = null;
+              stopPreviewPoll();
+              render();
+            },
+          }),
+        ]),
+      ]),
+      devBody,
+    ]);
+  };
+
   const renderWorktreesTab = () => {
     if (wtLoading && !wtData) return loadingState('Discovering git worktrees…');
     if (wtError) {
@@ -1011,7 +1427,12 @@ export async function mount(root, ctx, initialParam = '') {
 
     const cards = el('div', { class: 'wt-grid' }, worktrees.map((wt) => {
       const isSelected = wt.id === selectedWtId;
-      const cls = `wt-card${wt.is_main ? ' is-main' : ''}${wt.dirty ? ' is-dirty' : ''}${isSelected ? ' is-selected' : ''}`;
+      const isPreviewOpen = wt.id === previewWtId;
+      const cls = `wt-card${wt.is_main ? ' is-main' : ''}${wt.dirty ? ' is-dirty' : ''}${isSelected || isPreviewOpen ? ' is-selected' : ''}`;
+      const vscodeURL = buildIDEDeepLink('vscode', wt.path);
+      const cursorURL = buildIDEDeepLink('cursor', wt.path);
+      const zedURL = buildIDEDeepLink('zed', wt.path);
+
       return el('article', { class: cls }, [
         el('div', { class: 'wt-head' }, [
           el('div', { class: 'wt-branch-wrap' }, [
@@ -1037,12 +1458,30 @@ export async function mount(root, ctx, initialParam = '') {
           el('span', { class: 'text-mint', text: `+${wt.additions ?? 0}` }),
           el('span', { class: 'text-hot', text: `-${wt.deletions ?? 0}` }),
         ]),
+        wt.path ? el('div', { class: 'wt-ide-row' }, [
+          el('span', { class: 'mono text-xs muted', text: 'Open in:' }),
+          vscodeURL ? el('a', { href: vscodeURL, rel: 'noopener noreferrer', class: 'btn btn-ghost btn-sm wt-ide-link', text: 'VS Code' }) : null,
+          cursorURL ? el('a', { href: cursorURL, rel: 'noopener noreferrer', class: 'btn btn-ghost btn-sm wt-ide-link', text: 'Cursor' }) : null,
+          zedURL ? el('a', { href: zedURL, rel: 'noopener noreferrer', class: 'btn btn-ghost btn-sm wt-ide-link', text: 'Zed' }) : null,
+          el('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-sm wt-ide-link',
+            text: 'Copy ACP',
+            onClick: () => copyText(buildWorktreeACPSnippet(wt), `Copied ACP config for ${wt.branch || wt.id}`),
+          }),
+        ]) : null,
         el('div', { class: 'wt-actions' }, [
           el('button', {
             type: 'button',
             class: `btn btn-sm${isSelected ? ' btn-primary' : ''}`,
             text: 'Diff',
             onClick: () => loadDiff(wt),
+          }),
+          el('button', {
+            type: 'button',
+            class: `btn btn-sm${isPreviewOpen ? ' btn-primary' : ''}`,
+            text: isPreviewOpen ? 'Hide Preview' : 'Preview',
+            onClick: () => openPreviewPanel(wt),
           }),
           !wt.is_main ? el('button', {
             type: 'button',
@@ -1060,7 +1499,7 @@ export async function mount(root, ctx, initialParam = '') {
       ]);
     }));
 
-    return el('div', null, [cards, renderDiffPanel()]);
+    return el('div', null, [cards, renderPreviewPanel(), renderDiffPanel()]);
   };
 
   const loadPRs = async () => {
@@ -1616,6 +2055,12 @@ export async function mount(root, ctx, initialParam = '') {
         el('button', {
           type: 'button',
           class: 'btn',
+          text: 'Daemon Terminal',
+          onClick: () => ctx.openTerminal && ctx.openTerminal(),
+        }),
+        el('button', {
+          type: 'button',
+          class: 'btn',
           text: 'Refresh',
           onClick: () => {
             if (activeTab === 'prs') {
@@ -1628,6 +2073,9 @@ export async function mount(root, ctx, initialParam = '') {
               if (selectedWtId) {
                 const wt = (wtData?.worktrees || []).find((w) => w.id === selectedWtId);
                 if (wt) loadDiff(wt);
+              }
+              if (previewWtId) {
+                refreshDevServer(previewWtId);
               }
             }
           },
@@ -1688,6 +2136,9 @@ export async function mount(root, ctx, initialParam = '') {
     },
     onEvent() {},
     onKey() { return false; },
-    unmount() {},
+    unmount() {
+      unmounted = true;
+      stopPreviewPoll();
+    },
   };
 }

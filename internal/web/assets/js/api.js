@@ -196,7 +196,78 @@ export const api = {
     method: 'POST',
     body: { jsonrpc: '2.0', id: 1, method, params },
   }),
+  // Sprint S6 Daily-Driver endpoints
+  pairExchange: (code) => request('/api/pair/exchange', { method: 'POST', body: { code }, noAuthPrompt: true }),
+  pairStatus: () => request('/api/pair/status'),
+  worktreeDevServer: (id, lines = 100) => request(`/api/worktrees/${encodeURIComponent(id)}/devserver${qs({ lines })}`),
+  worktreeDevServerAction: (id, action) => request(`/api/worktrees/${encodeURIComponent(id)}/devserver`, { method: 'POST', body: { action } }),
+  board: () => request('/api/board'),
+  automationsQueue: (status = '') => request(`/api/automations/queue${qs({ status })}`),
+  automationQueueAction: (id, action) => request(`/api/automations/queue/${encodeURIComponent(id)}/action`, { method: 'POST', body: { action } }),
+  daemonHosts: () => request('/api/daemon/hosts'),
+  daemonHostInput: (id, input) => request(`/api/daemon/hosts/${encodeURIComponent(id)}/input`, { method: 'POST', body: { input } }),
+  daemonHostStop: (id) => request(`/api/daemon/hosts/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} }),
 };
+
+// Opens a fetch-based SSE stream for a detached daemon host so Bearer auth
+// headers and immediate AbortController teardown work consistently.
+export function openDaemonStream(hostID, { onOpen, onScrollback, onChunk, onEOF, onError } = {}) {
+  const ctrl = new AbortController();
+  const url = `/api/daemon/hosts/${encodeURIComponent(hostID)}/stream`;
+
+  (async () => {
+    try {
+      const resp = await fetch(url, {
+        headers: authHeaders(),
+        credentials: 'same-origin',
+        signal: ctrl.signal,
+      });
+      if (!resp.ok || !resp.body) {
+        const text = (await resp.text().catch(() => '')).trim();
+        const err = new Error(text || `${resp.status} ${resp.statusText}`);
+        err.status = resp.status;
+        if (onError) onError(err);
+        return;
+      }
+      if (onOpen) onOpen();
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (!ctrl.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let evtName = 'message';
+          const dataLines = [];
+          for (const line of frame.split('\n')) {
+            if (line.startsWith(':')) continue;
+            if (line.startsWith('event:')) evtName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+          }
+          if (!dataLines.length) continue;
+          let parsed = null;
+          try {
+            parsed = JSON.parse(dataLines.join('\n'));
+          } catch {
+            continue;
+          }
+          if (evtName === 'scrollback' && onScrollback) onScrollback(parsed);
+          else if (evtName === 'chunk' && onChunk) onChunk(parsed);
+          else if (evtName === 'eof' && onEOF) onEOF(parsed);
+        }
+      }
+      if (!ctrl.signal.aborted && onEOF) onEOF({ host_id: hostID, status: 'eof' });
+    } catch (err) {
+      if (err?.name !== 'AbortError' && onError) onError(err);
+    }
+  })();
+
+  return () => ctrl.abort();
+}
 
 // Stream manager: prefers SSE with Last-Event-ID + exponential backoff; falls back to 3s polling.
 // Uses fetch streaming when Bearer token is configured (EventSource cannot send Authorization headers).

@@ -307,7 +307,7 @@ func (s *Server) handleWorktreeDiff(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWorktreeIntegrate(w http.ResponseWriter, r *http.Request) {
-	if !IsSameOriginLocalRequest(r) {
+	if !s.isSameOriginRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
@@ -358,6 +358,10 @@ func (s *Server) handleWorktreeIntegrate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if s.deps.OnWorktreeCleanup != nil {
+		s.deps.OnWorktreeCleanup(r.Context(), target.ID, target.Path)
+	}
+
 	s.hub.Notify()
 	writeJSONRedacted(w, http.StatusOK, map[string]any{
 		"ok":     true,
@@ -370,7 +374,7 @@ func (s *Server) handleWorktreeIntegrate(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleWorktreeDiscard(w http.ResponseWriter, r *http.Request) {
-	if !IsSameOriginLocalRequest(r) {
+	if !s.isSameOriginRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "cross-origin request denied")
 		return
 	}
@@ -401,6 +405,12 @@ func (s *Server) handleWorktreeDiscard(w http.ResponseWriter, r *http.Request) {
 	if !filepath.IsAbs(target.Path) {
 		writeJSONError(w, http.StatusBadRequest, "invalid worktree path")
 		return
+	}
+
+	// Stop any running preview dev server and execute trusted workspace teardown
+	// while the worktree directory still exists on disk.
+	if s.deps.OnWorktreeCleanup != nil {
+		s.deps.OnWorktreeCleanup(r.Context(), target.ID, target.Path)
 	}
 
 	runDir := s.workdir()

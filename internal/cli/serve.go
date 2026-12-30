@@ -44,6 +44,9 @@ func newServeCmd() *cobra.Command {
 		webMode        bool
 		webOpen        bool
 		webDemo        bool
+		webPair        bool
+		webPairTTL     time.Duration
+		webPairURL     string
 		port           int
 		acpWorker      string
 		acpDirect      bool
@@ -103,6 +106,18 @@ For client setup snippets, run:
 			if webOpen && !webMode {
 				return errors.New("--open requires --web")
 			}
+			if webPair && !webMode {
+				return errors.New("--pair requires --web")
+			}
+			if cmd.Flags().Changed("pair-ttl") && !webMode {
+				return errors.New("--pair-ttl requires --web")
+			}
+			if strings.TrimSpace(webPairURL) != "" && !webMode {
+				return errors.New("--pair-url requires --web")
+			}
+			if webPairTTL <= 0 {
+				return errors.New("--pair-ttl must be > 0")
+			}
 
 			ctx, cancel := signalContext(cmd.Context())
 			defer cancel()
@@ -123,6 +138,9 @@ For client setup snippets, run:
 					OpenBrowser: webOpen,
 					Demo:        true,
 					DemoDir:     demoDir,
+					Pair:        webPair,
+					PairTTL:     webPairTTL,
+					PairURL:     webPairURL,
 				})
 			}
 
@@ -137,6 +155,9 @@ For client setup snippets, run:
 				app.Store.SetSurface(principal.SurfaceWeb)
 				return runWebServerWithOptions(ctx, app, port, cmd.ErrOrStderr(), webServerOptions{
 					OpenBrowser: webOpen,
+					Pair:        webPair,
+					PairTTL:     webPairTTL,
+					PairURL:     webPairURL,
 				})
 
 			case acpMode:
@@ -166,6 +187,9 @@ For client setup snippets, run:
 	cmd.Flags().BoolVar(&webMode, "web", false, "launch the interactive web dashboard HTTP server")
 	cmd.Flags().BoolVar(&webOpen, "open", false, "open the web dashboard URL in your default browser (with --web)")
 	cmd.Flags().BoolVar(&webDemo, "demo", false, "seed an isolated offline demo DB (with --web, zero keys, ~/.uta untouched)")
+	cmd.Flags().BoolVar(&webPair, "pair", false, "enable mobile PWA QR pairing with a short-lived single-use code (with --web)")
+	cmd.Flags().DurationVar(&webPairTTL, "pair-ttl", web.DefaultPairCodeTTL, "lifetime of the single-use QR pairing code (with --web --pair)")
+	cmd.Flags().StringVar(&webPairURL, "pair-url", "", "optional LAN or Tailscale base URL override for the QR pairing link (with --web --pair)")
 	cmd.Flags().IntVar(&port, "port", 8080, "HTTP server port (--web defaults to 8080, --mcp-http defaults to 8081)")
 	cmd.Flags().StringVar(&acpWorker, "worker", "", "default worker provider for --acp mode")
 	cmd.Flags().BoolVar(&acpDirect, "direct", false, "start --acp sessions in direct single-worker mode (/direct toggles)")
@@ -187,6 +211,9 @@ type webServerOptions struct {
 	OpenBrowser bool
 	Demo        bool
 	DemoDir     string
+	Pair        bool
+	PairTTL     time.Duration
+	PairURL     string
 }
 
 // openBrowserFunc launches rawURL in the user's default browser. Tests swap
@@ -213,6 +240,9 @@ func openBrowserOS(rawURL string) error {
 }
 
 func runWebServerWithOptions(ctx context.Context, app *App, port int, errOut io.Writer, opts webServerOptions) error {
+	if errOut == nil {
+		errOut = io.Discard
+	}
 	token := strings.TrimSpace(os.Getenv("UTA_WEB_TOKEN"))
 	mcpToken := strings.TrimSpace(os.Getenv("UTA_MCP_TOKEN"))
 	authLabel := "none (localhost only)"
@@ -229,8 +259,33 @@ func runWebServerWithOptions(ctx context.Context, app *App, port int, errOut io.
 	addr := ln.Addr().String()
 	urlStr := "http://" + addr
 
-	deps := buildWebDeps(ctx, app, errOut, token)
+	deps, cleanupDeps := buildWebDepsWithCleanup(ctx, app, errOut, token)
+	defer cleanupDeps()
 	deps.MCPToken = mcpToken
+
+	var pairInvite *web.PairInvite
+	if opts.Pair {
+		pm := web.NewPairManager()
+		if token == "" {
+			pm.SetRequireAuth(true)
+			authLabel = "paired bearer token required (--pair; UTA_WEB_TOKEN unset)"
+		} else {
+			authLabel = "bearer (UTA_WEB_TOKEN + --pair mobile tokens)"
+		}
+		deps.PairManager = pm
+
+		pairBaseURL := strings.TrimSpace(opts.PairURL)
+		if pairBaseURL == "" {
+			pairBaseURL = urlStr
+		}
+		pairTTL := opts.PairTTL
+		if pairTTL <= 0 {
+			pairTTL = web.DefaultPairCodeTTL
+		}
+		inv := pm.CreatePairCode(pairBaseURL, pairTTL)
+		pairInvite = &inv
+	}
+
 	handler := web.NewHandler(deps)
 	server := &http.Server{
 		Handler:           handler,
@@ -248,7 +303,7 @@ func runWebServerWithOptions(ctx context.Context, app *App, port int, errOut io.
 	fmt.Fprintf(errOut, "  mode:     %s\n", modeTag)
 	fmt.Fprintf(errOut, "  project:  %s   version: %s\n", mcpProjectLabel(app), version.Version)
 	fmt.Fprintf(errOut, "  auth:     %s\n", authLabel)
-	if token == "" && mcpToken != "" {
+	if token == "" && !opts.Pair && mcpToken != "" {
 		fmt.Fprintf(errOut, "  warning:  UTA_MCP_TOKEN is set without UTA_WEB_TOKEN — co-hosted /mcp requires UTA_MCP_TOKEN, while /api/* remains unauthenticated on localhost; set UTA_WEB_TOKEN to protect all web endpoints\n")
 	}
 	if opts.OpenBrowser {
@@ -256,6 +311,16 @@ func runWebServerWithOptions(ctx context.Context, app *App, port int, errOut io.
 			fmt.Fprintf(errOut, "  browser:  could not open automatically (%v) — open the URL above\n", berr)
 		} else {
 			fmt.Fprintf(errOut, "  browser:  opened %s\n", urlStr)
+		}
+	}
+	if pairInvite != nil {
+		fmt.Fprintf(errOut, "\nmobile PWA pairing (single-use · expires %s):\n", pairInvite.ExpiresAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(errOut, "  pair url: %s\n", pairInvite.URL)
+		fmt.Fprintf(errOut, "  code:     %s\n", pairInvite.Code)
+		if pairInvite.QR != "" {
+			fmt.Fprintf(errOut, "\n%s\n", pairInvite.QR)
+		} else {
+			fmt.Fprintf(errOut, "  qr:       (omitted: pairing URL exceeds QR capacity; open pair url directly)\n")
 		}
 	}
 	fmt.Fprintf(errOut, "  stop:     press Ctrl-C\n")

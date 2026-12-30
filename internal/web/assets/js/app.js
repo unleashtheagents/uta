@@ -1,8 +1,9 @@
 // Main bootstrap, hash router, global state store, SSE wiring, and event delegation.
 
-import { api, LiveStream, onTokenChange } from './api.js';
+import { api, LiveStream, onTokenChange, setToken } from './api.js';
 import { el, svgEl, replace, loadingState, emptyState, badge, fmtUSD, closeDrawer, closeModal, toast, shortID } from './ui.js';
 import { PaletteAndKeys } from './palette.js';
+import { openTerminalDrawer } from './terminal.js';
 
 import * as overviewView from './views/overview.js';
 import * as sessionsView from './views/sessions.js';
@@ -14,6 +15,7 @@ import * as modesView from './views/modes.js';
 import * as providersView from './views/providers.js';
 import * as protocolsView from './views/protocols.js';
 import * as worktreesView from './views/worktrees.js';
+import * as boardView from './views/board.js';
 import { openNewRunModal } from './views/newrun.js';
 
 const THEME_KEY = 'uta.web.theme';
@@ -37,6 +39,7 @@ const VIEWS = {
   providers: providersView,
   protocols: protocolsView,
   worktrees: worktreesView,
+  board: boardView,
 };
 
 const state = {
@@ -475,6 +478,7 @@ const ctx = {
   navigate,
   updateChrome,
   openNewRun: (initialTab = 'goal') => openNewRunModal(ctx, { initialTab }),
+  openTerminal: (opts = {}) => openTerminalDrawer(ctx, opts),
   refreshActiveRuns: async () => {
     try {
       const res = await api.runsActive();
@@ -623,9 +627,38 @@ function handleSSE(eventName, payload) {
   }
 }
 
+async function consumeURLPairCode() {
+  try {
+    const url = new URL(window.location.href);
+    const code = (url.searchParams.get('pair') || '').trim();
+    if (!code) return;
+    url.searchParams.delete('pair');
+    const nextHash = url.hash || '#/overview';
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${nextHash}`);
+    const res = await api.pairExchange(code);
+    if (res && res.token) {
+      setToken(res.token);
+      toast('Device paired with uta control plane', 'ok', 3200);
+    }
+  } catch (err) {
+    toast(`Pairing failed: ${formatFetchError(err)}`, 'err', 4200);
+  }
+}
+
+function registerServiceWorker() {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+  try {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => null);
+  } catch {
+    // Graceful no-op in restricted contexts
+  }
+}
+
 async function init() {
   applyTheme(loadTheme());
   mountNotifButton();
+  registerServiceWorker();
+  await consumeURLPairCode();
   const shell = document.getElementById('app-shell');
   if (shell && loadRailCollapsed()) shell.classList.add('rail-collapsed');
 
@@ -635,6 +668,7 @@ async function init() {
     toggleTheme,
     toggleRail,
     openNewRun: (initialTab) => openNewRunModal(ctx, { initialTab }),
+    openTerminal: () => openTerminalDrawer(ctx),
     getViewHandler: () => activeView,
   });
   palette.init();
@@ -661,6 +695,8 @@ async function init() {
       palette.open();
     } else if (action === 'open-new-run') {
       openNewRunModal(ctx, { initialTab: 'goal' });
+    } else if (action === 'open-terminal') {
+      openTerminalDrawer(ctx);
     } else if (action === 'close-palette') {
       if (e.target === trigger) palette.close();
     } else if (action === 'open-shortcuts') {

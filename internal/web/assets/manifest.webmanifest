@@ -1,0 +1,36 @@
+{
+  "name": "uta · Agent Control Plane",
+  "short_name": "uta",
+  "description": "Local-first multi-agent control plane, Kanban mission board, live worktree preview, and HITL approvals.",
+  "start_url": "/#/overview",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#08080b",
+  "theme_color": "#7c5cff",
+  "icons": [
+    {
+      "src": "/assets/mark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Mission Board",
+      "short_name": "Board",
+      "url": "/#/board"
+    },
+    {
+      "name": "Approvals (HITL)",
+      "short_name": "HITL",
+      "url": "/#/approvals"
+    },
+    {
+      "name": "Worktrees & Preview",
+      "short_name": "Worktrees",
+      "url": "/#/worktrees"
+    }
+  ]
+}

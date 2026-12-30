@@ -17,11 +17,13 @@ const GO_MAP = {
   p: 'providers',
   i: 'protocols',
   w: 'worktrees',
+  b: 'board',
 };
 
 const SHORTCUT_DOCS = [
   ['Cmd/Ctrl + K', 'Open command palette'],
   ['N', 'Launch new run / .steer check'],
+  ['T', 'Open Daemon Terminal VT pane'],
   ['/', 'Focus search / filter input'],
   ['G then O', 'Go to Overview'],
   ['G then S', 'Go to Sessions'],
@@ -33,6 +35,7 @@ const SHORTCUT_DOCS = [
   ['G then P', 'Go to Providers & Skills'],
   ['G then I', 'Go to Protocols (MCP/ACP)'],
   ['G then W', 'Go to Worktrees & PRs'],
+  ['G then B', 'Go to Mission Board (Kanban)'],
   ['J / K', 'Move selection down / up'],
   ['A / D', 'Approve / Deny (Approvals)'],
   ['F', 'Toggle follow live (Transcript)'],
@@ -48,12 +51,13 @@ function isTypingTarget(target) {
 }
 
 export class PaletteAndKeys {
-  constructor({ state, navigate, toggleTheme, toggleRail, openNewRun, getViewHandler }) {
+  constructor({ state, navigate, toggleTheme, toggleRail, openNewRun, openTerminal, getViewHandler }) {
     this.state = state;
     this.navigate = navigate;
     this.toggleTheme = toggleTheme;
     this.toggleRail = toggleRail;
     this.openNewRun = openNewRun;
+    this.openTerminal = openTerminal;
     this.getViewHandler = getViewHandler;
     this.selectedIdx = 0;
     this.items = [];
@@ -205,7 +209,9 @@ export class PaletteAndKeys {
       { kind: 'view', title: 'Providers & Skills', meta: 'G P', run: () => this.navigate('providers') },
       { kind: 'view', title: 'Protocols (MCP & ACP)', meta: 'G I', run: () => this.navigate('protocols') },
       { kind: 'view', title: 'Worktrees & PRs', meta: 'G W', run: () => this.navigate('worktrees') },
+      { kind: 'view', title: 'Mission Board (Kanban & Queue)', meta: 'G B', run: () => this.navigate('board') },
       { kind: 'action', title: 'New Run (Launch Goal)', meta: 'N', run: () => this.openNewRun && this.openNewRun('goal') },
+      { kind: 'action', title: 'Open Daemon Terminal VT Pane', meta: 'T', run: () => this.openTerminal && this.openTerminal() },
       { kind: 'action', title: 'Steer Check (.steer diagnostics)', meta: 'mission', run: () => this.openNewRun && this.openNewRun('steer') },
       { kind: 'action', title: 'Toggle Dark / Light Theme', meta: 'theme', run: () => this.toggleTheme() },
       { kind: 'action', title: 'Toggle Sidebar Rail', meta: 'layout', run: () => this.toggleRail() },
@@ -478,6 +484,11 @@ export class PaletteAndKeys {
     if (key === 'n' && !isOverlayOpen() && this.openNewRun) {
       e.preventDefault();
       this.openNewRun('goal');
+      return;
+    }
+    if (key === 't' && !isOverlayOpen() && this.openTerminal) {
+      e.preventDefault();
+      this.openTerminal();
       return;
     }
     if (e.key === '/') {

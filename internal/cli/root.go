@@ -369,6 +369,15 @@ const zeroProviderOnboardingText = `Welcome to uta — 0 providers detected, and
   1. Run right now (zero keys):  uta demo
   2. Connect an agent or key:    uta setup   (or install claude / agy / codex / gemini)`
 
+// rootAutomationsCmd is populated in init() to break Go's static package-var
+// initialization cycle between automationsExecutorFactory -> defaultAutomationsExecutor
+// -> NewRootCmd -> newAutomationsCmd -> newAutomationsRunCmd -> automationsExecutorFactory.
+var rootAutomationsCmd func() *cobra.Command
+
+func init() {
+	rootAutomationsCmd = func() *cobra.Command { return newAutomationsCmd() }
+}
+
 // NewRootCmd builds and returns the root `uta` Cobra command tree.
 func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
@@ -409,9 +418,9 @@ func NewRootCmd() *cobra.Command {
 	root.Flags().Bool("print-jsonl", false, "stream trajectory events as JSONL when running a natural-language goal")
 
 	addTo("start", newQuickstartCmd(), newHelloCmd(), newDemoCmd(), newSetupCmd(), newDoctorCmd(), newInitCmd(), newAuthCmd(), newLimitsCmd(), newProvidersCmd(), newNebiusCmd())
-	addTo("orchestrate", newRunCmd(), newRaceCmd(), newPlanCmd(), newPRCmd(), newIssueCmd(), shellCmd, newMissionCmd(), newResumeCmd(), newUndoCmd(), newWorkspacesCmd(), newDiscussCmd(), newImproveCmd(), newOptimizeCmd(), newAuditCmd(), newEvalCmd(), newShadowCmd(), newHITLCmd())
-	addTo("inspect", newSessionsCmd(), newTrajectoryCmd(), newLedgerCmd(), newReplayCmd(), newBenchCmd(), newPerfCmd(), newDashCmd())
-	addTo("workspace", newTemplatesCmd(), newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newHooksCmd(), newPermissionsCmd(), newSandboxCmd())
+	addTo("orchestrate", newRunCmd(), newRaceCmd(), newPlanCmd(), newPRCmd(), newIssueCmd(), shellCmd, newMissionCmd(), newResumeCmd(), newUndoCmd(), newWorkspacesCmd(), newDiscussCmd(), newImproveCmd(), newOptimizeCmd(), newAuditCmd(), newEvalCmd(), newShadowCmd(), newHITLCmd(), rootAutomationsCmd(), newDaemonCmd(), newAttachCmd())
+	addTo("inspect", newSessionsCmd(), newTrajectoryCmd(), newLedgerCmd(), newReplayCmd(), newBenchCmd(), newPerfCmd(), newDashCmd(), newBrowserCmd())
+	addTo("workspace", newTemplatesCmd(), newProjectCmd(), newCtxCmd(), newThreadCmd(), newModeCmd(), newVibeCmd(), newSkillsCmd(), newHooksCmd(), newPermissionsCmd(), newSandboxCmd(), newTeleportCmd())
 	addTo("data", newMemoryCmd(), newRecallCmd(), newIdeasCmd(), newExportDBCmd(), newImportCmd())
 	addTo("integrate", newServeCmd())
 

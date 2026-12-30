@@ -2,9 +2,14 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#08080b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="uta">
   <title>uta · Agent Control Plane</title>
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="/assets/mark.svg">
   <link rel="stylesheet" href="/css/tokens.css">
   <link rel="stylesheet" href="/css/layout.css">
@@ -43,6 +48,10 @@
           <span class="conn-dot" id="conn-dot"></span>
           <span class="mono" id="conn-label">CONNECTING</span>
         </div>
+        <button type="button" class="btn btn-sm" id="terminal-trigger" data-action="open-terminal" title="Open Daemon Terminal VT Pane (T)">
+          <span class="mono">&gt;_</span>
+          <span>Terminal</span>
+        </button>
         <button type="button" class="btn btn-primary btn-sm topbar-new-run" id="new-run-trigger" data-action="open-new-run" title="Launch new run or check .steer (N)">
           <span>+ New Run</span>
         </button>
@@ -110,6 +119,11 @@
           <span class="rail-idx mono">10</span>
           <span class="rail-label">Worktrees &amp; PRs</span>
           <span class="rail-hint mono">GW</span>
+        </a>
+        <a href="#/board" class="rail-item" data-route="board" data-action="nav">
+          <span class="rail-idx mono">11</span>
+          <span class="rail-label">Mission Board</span>
+          <span class="rail-hint mono">GB</span>
         </a>
       </nav>
 

@@ -46,7 +46,7 @@ const (
 	// MaxRequestBodyBytes caps JSON mutation payloads at 1 MiB.
 	MaxRequestBodyBytes = 1 << 20
 	// CSPHeader enforces strict same-origin asset loading for the embedded SPA.
-	CSPHeader = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+	CSPHeader = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'"
 	// TokenCookieName is the cookie accepted alongside Bearer auth so browser
 	// EventSource/SSE connections can authenticate without tokens in query strings.
 	TokenCookieName = "uta_web_token"
@@ -149,6 +149,12 @@ type Deps struct {
 	Hub         *NotifyHub
 	LedgerCache *LedgerCache
 
+	// Optional Sprint S6 daily-driver hooks (wired by Wave 2 in serve_web.go).
+	PairManager       *PairManager
+	DevServer         DevServerController
+	Daemon            DaemonController
+	OnWorktreeCleanup func(ctx context.Context, wtID, workdir string)
+
 	// Host-provided callbacks.
 	MCPServer        func() *mcp.Server
 	DashBuilder      func(mode, tagKey string) (any, error)
@@ -193,6 +199,9 @@ type Server struct {
 	resumeMu sync.Mutex
 	resuming map[string]struct{}
 	resumeWG sync.WaitGroup
+
+	queueMu sync.Mutex
+	auditMu sync.Mutex
 
 	handler http.Handler
 }
@@ -239,13 +248,17 @@ func NewServer(deps Deps) *Server {
 	s.registerRunRoutes(mux)
 	s.registerPlanStudioRoutes(mux)
 	s.registerWorktreeRoutes(mux)
+	s.registerPreviewRoutes(mux)
+	s.registerBoardRoutes(mux)
+	s.registerTerminalRoutes(mux)
+	s.registerPWARoutes(mux)
 	s.registerRaceRoutes(mux)
 	s.registerPRRoutes(mux)
 	s.registerProtocolRoutes(mux)
 	s.registerSearchRoutes(mux)
 
 	rootHandler := s.newRootHandler(mux)
-	s.handler = WrapMiddleware(s.deps.Token, rootHandler)
+	s.handler = WrapMiddlewareWithPairing(s.deps.Token, s.deps.PairManager, rootHandler)
 	return s
 }
 
@@ -265,6 +278,9 @@ func (s *Server) LedgerCache() *LedgerCache { return s.ledgerCache }
 
 // ActiveRuns returns the server's active run registry.
 func (s *Server) ActiveRuns() *ActiveRunRegistry { return s.activeRuns }
+
+// PairManager returns the server's optional mobile PWA pairing manager.
+func (s *Server) PairManager() *PairManager { return s.deps.PairManager }
 
 // WaitForResumes waits until all asynchronously launched suspended-run resumes
 // complete or ctx expires.
@@ -418,6 +434,10 @@ func (s *Server) newRootHandler(mux *http.ServeMux) http.Handler {
 			s.handleA2ACard(w, r)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/preview/") {
+			s.handlePreviewProxy(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			h, pattern := mux.Handler(r)
 			if pattern == "" {
@@ -530,6 +550,20 @@ func IsSameOriginLocalRequest(r *http.Request) bool {
 	return true
 }
 
+func extractRequestToken(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	if c, err := r.Cookie(TokenCookieName); err == nil && c.Value != "" {
+		return c.Value
+	}
+	return ""
+}
+
 // CheckBearerToken enforces optional UTA_WEB_TOKEN authentication using
 // constant-time comparison. Accepts either "Authorization: Bearer <token>" or
 // the "uta_web_token" cookie (so browser EventSource/SSE connections can
@@ -538,32 +572,107 @@ func CheckBearerToken(r *http.Request, expected string) bool {
 	if expected == "" {
 		return true
 	}
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
-		got := strings.TrimSpace(auth[7:])
-		return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+	got := extractRequestToken(r)
+	if got == "" {
+		return false
 	}
-	if c, err := r.Cookie(TokenCookieName); err == nil && c.Value != "" {
-		return subtle.ConstantTimeCompare([]byte(c.Value), []byte(expected)) == 1
+	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+// CheckAuthToken validates a request against the configured UTA_WEB_TOKEN
+// and/or an active paired mobile token managed by PairManager.
+func CheckAuthToken(r *http.Request, expected string, pm *PairManager) bool {
+	requireAuth := expected != "" || (pm != nil && pm.RequireAuth())
+	if !requireAuth {
+		return true
+	}
+	got := extractRequestToken(r)
+	if got == "" {
+		return false
+	}
+	if expected != "" && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1 {
+		return true
+	}
+	if pm != nil && pm.ValidateToken(got) {
+		return true
 	}
 	return false
 }
 
+func isAllowedHost(hostHeader string, pm *PairManager) bool {
+	if IsLocalhostHost(hostHeader) {
+		return true
+	}
+	return pm != nil && pm.IsAllowedHost(hostHeader)
+}
+
+func (s *Server) isSameOriginRequest(r *http.Request) bool {
+	if IsSameOriginLocalRequest(r) {
+		return true
+	}
+	pm := s.deps.PairManager
+	if pm == nil || !pm.Enabled() {
+		return false
+	}
+	if sec := r.Header.Get("Sec-Fetch-Site"); sec != "" && sec != "same-origin" && sec != "none" {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	originHost := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if !pm.IsAllowedHost(originHost) {
+		return false
+	}
+	originPort := strings.TrimSpace(u.Port())
+	if originPort == "" {
+		if u.Scheme == "https" {
+			originPort = "443"
+		} else {
+			originPort = "80"
+		}
+	}
+	reqDefaultPort := "80"
+	if r.TLS != nil {
+		reqDefaultPort = "443"
+	}
+	reqHost, reqPort := splitHostPortDefault(r.Host, reqDefaultPort)
+	return reqHost != "" && originHost == reqHost && originPort == reqPort
+}
+
 // WrapMiddleware applies security headers, Host localhost verification,
-// and optional UTA_WEB_TOKEN auth on /api/* and /.well-known/agent-card.json
-// endpoints. The static shell on / stays accessible so the UI can prompt for
-// a token when /api/* returns 401. Co-hosted /mcp enforces Bearer auth (with
-// RFC 9728 WWW-Authenticate) via mcp.Server.HTTPHandler.
+// and optional UTA_WEB_TOKEN auth on /api/*, /preview/*, and
+// /.well-known/agent-card.json endpoints. The static shell on / stays
+// accessible so the UI can prompt for a token when /api/* returns 401.
+// Co-hosted /mcp enforces Bearer auth (with RFC 9728 WWW-Authenticate) via
+// mcp.Server.HTTPHandler.
 func WrapMiddleware(token string, next http.Handler) http.Handler {
+	return WrapMiddlewareWithPairing(token, nil, next)
+}
+
+// WrapMiddlewareWithPairing applies the same security guards as WrapMiddleware
+// while also accepting active paired tokens from pm and allowing public
+// POST /api/pair/exchange only when pm is enabled.
+func WrapMiddlewareWithPairing(token string, pm *PairManager, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		SetSecurityHeaders(w)
-		if !IsLocalhostHost(r.Host) {
+		if strings.HasPrefix(r.URL.Path, "/preview/") {
+			w.Header().Set("Content-Security-Policy", PreviewCSPHeader)
+		}
+		if !isAllowedHost(r.Host, pm) {
 			writeJSONError(w, http.StatusForbidden, "forbidden host")
 			return
 		}
-		needsAuth := (strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/hitl/callback") ||
-			r.URL.Path == "/.well-known/agent-card.json"
-		if needsAuth && !CheckBearerToken(r, token) {
+		isPublicPairExchange := r.URL.Path == "/api/pair/exchange" && r.Method == http.MethodPost && pm != nil && pm.Enabled()
+		needsAuth := (strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/hitl/callback" && !isPublicPairExchange) ||
+			r.URL.Path == "/.well-known/agent-card.json" ||
+			strings.HasPrefix(r.URL.Path, "/preview/")
+		if needsAuth && !CheckAuthToken(r, token, pm) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -632,7 +741,7 @@ var embeddedAssetCache sync.Map // rel path -> *cachedWebAsset
 
 func isCompressibleAssetExt(ext string) bool {
 	switch strings.ToLower(ext) {
-	case ".html", ".htm", ".js", ".mjs", ".css", ".svg", ".json", ".txt", ".xml":
+	case ".html", ".htm", ".js", ".mjs", ".css", ".svg", ".json", ".webmanifest", ".txt", ".xml":
 		return true
 	default:
 		return false
@@ -651,6 +760,8 @@ func assetContentType(rel string, data []byte) string {
 		return "image/svg+xml"
 	case ".json":
 		return "application/json; charset=utf-8"
+	case ".webmanifest":
+		return "application/manifest+json; charset=utf-8"
 	case ".woff2":
 		return "font/woff2"
 	}
@@ -779,7 +890,12 @@ func serveEmbeddedAsset(w http.ResponseWriter, r *http.Request) {
 
 	h := w.Header()
 	h.Set("Content-Type", asset.contentType)
-	h.Set("Cache-Control", AssetCacheControl)
+	if rel == "sw.js" {
+		h.Set("Service-Worker-Allowed", "/")
+		h.Set("Cache-Control", "no-cache")
+	} else {
+		h.Set("Cache-Control", AssetCacheControl)
+	}
 	h.Set("ETag", etag)
 	if asset.compressible {
 		h.Add("Vary", "Accept-Encoding")

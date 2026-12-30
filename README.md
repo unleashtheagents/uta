@@ -15,7 +15,7 @@ brew install unleashtheagents/tap/uta
 # 2. See tailored missions for THIS repo (or run an isolated zero-key offline tour)
 uta quickstart                         # detects repo stack, test gate & installed agents -> 3 tailored missions
 uta demo                               # zero API keys & zero CLIs: isolated temp DB (~/.uta untouched)
-uta demo --web --open                  # explore the 10-view embedded Web Control Plane with seeded offline data
+uta demo --web --open                  # explore the 11-view embedded Web Control Plane with seeded offline data
 
 # 3. Just type your goal — uta auto-routes fast <2s answers vs. multi-agent isolated DAGs
 uta "explain @README.md and summarize the architecture"
@@ -40,7 +40,9 @@ A single coding CLI (`claude`, `agy`, `codex`, `gemini`) excels at one prompt in
 - **Smart auto-isolation, `.worktreeinclude` + CoW dependency cloning, AI Merge Referee & universal `uta undo`.** With `--isolate` or `--auto-isolate` (`UTA_ISOLATION=auto`), parallel waves execute in private git worktrees with zero-copy dependency hydration (`node_modules`, `.venv`, `venv`, `vendor` + `.worktreeinclude` — or opt-in APFS `cp -cR` / Linux Btrfs/XFS `--reflink=always` Copy-on-Write clones via `UTA_ISOLATION_COW=1`) and per-worker port namespacing (`UTA_WORKER_PORT_BASE`). Overlapping parallel edits reconcile automatically via `--on-conflict referee` (AI Merge Referee + gate verification), and `uta undo` rolls back file mutations across **every** provider. See [`docs/isolation.md`](docs/isolation.md).
 - **Pre-execution governance, universal lifecycle hooks (`uta hooks`), `--goal-loop`, OS sandboxing, OWASP ASI01 shield & PR/Issue automation.** Every entry point enforces unified capability gates (`.uta/permissions.yaml`, MissionProfiles, **universal lifecycle hooks** across `~/.uta/hooks.json` and trust-gated `.uta/hooks.json` / `.agents/hooks.json` / `.claude/settings.json` with SSRF/DNS-rebinding defense, composable blocking + parallel tripwire middleware, and trusted Claude `PreToolUse` projection via `uta hooks list|test|validate` — [`docs/hooks-and-swarm.md`](docs/hooks-and-swarm.md), plus hardened fail-closed Claude `PreToolUse` policy hooks, `--disallowedTools`, and ACP `session/request_permission` interception), evidence-enforced completion loops (`--goal-loop`, `--goal-max-iterations`), user spend caps (`uta limits`), OS-level sandboxing with full macOS Seatbelt + Linux `bubblewrap` parity across `claude`, `agy`, `codex`, and `gemini` plus `keychain_unless_env` tightening ([`docs/sandbox.md`](docs/sandbox.md)), anti-tamper verify guards ([`docs/verify-guard.md`](docs/verify-guard.md)), OWASP ASI01 cryptographic nonce fencing & prompt-injection scanning across web tools and **`uta issue run`** ([`docs/optimize-and-issues.md`](docs/optimize-and-issues.md)), stacked PRs with per-wave crash recovery (`uta pr --stack`, `uta pr stack status|sync|resume`), PR review sync (`uta pr sync`), autonomous CI + review repair (`uta pr watch --mode --reviews --reply-reviews`, [`docs/pr-watch.md`](docs/pr-watch.md)), and concurrent HMAC-signed HITL webhooks (`uta hitl notify` / `uta hitl verify-callback`, `UTA_HITL_CALLBACK_TTL`).
 - **Tamper-evident SHA-256 ledger, Ed25519 signatures, compliance packs & live OTel/OpenInference streaming.** Every recorded event chains the SHA-256 digest of its predecessor back to the principal and **per-session `Surface` (R5)** (`cli`, `shell`, `mcp`, `acp`, `web`, `ci`). Verify chains with `uta ledger verify`, sign heads with Ed25519 (`uta ledger keygen` / `sign`), export signed EU AI Act / NIST AI 600-1 / SOC 2 evidence bundles (`uta ledger pack` / `verify-pack` — [`docs/ledger.md`](docs/ledger.md)), and stream or push hierarchical GenAI + OpenInference (`AGENT`/`LLM`/`TOOL`) OTLP traces directly to Langfuse, Braintrust, Arize/Phoenix, or generic collectors via `UTA_OTEL_PRESET` or `uta trajectory <id> --otel-preset <langfuse|braintrust|arize|otlp>` ([`docs/otel-export.md`](docs/otel-export.md)).
-- **10-view embedded Web Control Plane + MCP `2025-11-25` + ACP + A2A + AG-UI.** Launch `uta serve --web --open --demo` for the zero-build 10-view browser cockpit featuring **Web Plan Studio** (`review_plan`, `awaiting_plan_approval`, `GET/POST /api/runs/{id}/plan`, OWASP ASI01-fenced inline plan comments), Live Director Steer (`POST /api/sessions/steer`), **counterfactual `state_patches` Fork** (`subtask_outputs`, `subtask_prompts`, `whiteboard_kv`, hash-chained `state_patched` ledger provenance) & **node breakpoints** (`pause_before`, `GET/POST /api/runs/{id}/breakpoint`), **Races (Best-of-N) side-by-side diff picker** (`GET /api/races`, `POST /api/races/{id}/pick`), offline `.html` Audit Snapshot export, opt-in desktop alerts, 30-day burn projection alerts, co-hosted Streamable HTTP MCP (`/mcp`), A2A Agent Card (`securitySchemes`) & interactive JSON-RPC/SSE tester (`POST /api/a2a/rpc` with `message/stream`, `tasks/resubscribe`, resumable `input-required`, and SQLite `a2a_tasks` persistence), AG-UI SSE (`GET /api/ag-ui/stream`), and concurrent HMAC HITL callbacks with durable `suspended_runs` auto-resume (`POST /api/hitl/callback`). Speak **MCP `2025-11-25`** (14 tools with `ToolAnnotations`, SEP-1686 async `tasks/{get,result,list,cancel}`, 5 resources/templates, prompts, Form + URL `elicitation/create`, `MCP-Protocol-Version`, RFC 9728 `/.well-known/oauth-protected-resource`, `isLocalhostHost` DNS-rebinding guard) over stdio or HTTP, and **ACP** over stdio for Zed, JetBrains, and Neovim. See [`docs/web-dashboard.md`](docs/web-dashboard.md), [`docs/mcp-server.md`](docs/mcp-server.md), and [`docs/acp.md`](docs/acp.md).
+- **Pluggable cloud/VM runners (`--runner`), `uta teleport` continuity & detached crash-proof `uta daemon` / `uta attach`.** Execute inside local OS sandboxes (`local`), local hardware microVMs (`docker-sbx` across macOS Virtualization.framework, Linux KVM, and Windows Hyper-V with private Docker-in-Docker), Fly.io Sprites (`sprites` with CoW checkpoints and `*.sprites.app` tunnels), E2B Firecracker BYOC (`e2b`), or remote SSH hosts (`ssh`) with uniform secret-env scrubbing and SSRF defenses. Move redacted, SHA-256-checksummed, zip-slip-hardened sessions and git patches across machines with `uta teleport export|import|runners`, and keep long-running commands alive across terminal disconnects with `uta daemon` (256 KiB ring-buffer scrollback, macOS idle-sleep guard, ledger-sealed secret-redacted keystroke auditing) and `uta attach <host-id>` (`Ctrl+]` detach). See [`docs/cloud-and-daemon.md`](docs/cloud-and-daemon.md).
+- **Multi-tracker adapters (`--tracker`), trust-gated `uta automations` (`CRON_TZ`), `.uta/workspace.yaml` dev servers & pure-Go CDP `uta browser check`.** Resolve issues across **GitHub**, **GitLab**, **Linear**, and **Jira** (plus inbound **Slack** HMAC-SHA256 + 5m replay verification) with OWASP ASI01 prompt-injection fencing (`uta issue run --tracker ...`). Schedule recurring 5-field `CRON_TZ` jobs and labeled-issue pollers in trust-gated `.uta/automations.yaml` feeding a persistent `<stateDir>/automations/queue.json` review queue (`uta automations list|validate|run|queue|watch`). Define content-hashed `.uta/workspace.yaml` `setup`/`run`/`teardown`/`ports` lifecycles managed by `DevServerManager` with automatic cleanup on worktree Discard/Integrate, and gate live UI previews with zero-dependency headless Chrome CDP assertions (`uta browser check <url>`). See [`docs/automations-and-preview.md`](docs/automations-and-preview.md).
+- **11-view embedded Web Control Plane + Mobile PWA & QR Pairing + MCP `2025-11-25` + ACP + A2A + AG-UI.** Launch `uta serve --web --open --demo` (or `uta serve --web --pair` for an installable Mobile PWA with pure-Go terminal QR pairing over `POST /api/pair/exchange`) for the zero-build 11-view browser cockpit featuring **`#/board` Kanban & Automation Review Queue** (`GET /api/board`, `/api/automations/queue`), **Worktree Preview Reverse-Proxy** (`/preview/{id}/`, loopback SSRF-locked, Visual DOM Review → ASI01 `POST /api/worktrees/{id}/review`, 1-click VS Code/Cursor/Zed deep-links), **Web Terminal VT drawer** (`T`, `GET /api/daemon/hosts`, SSE stream, audited stdin), **Web Plan Studio** (`review_plan`, `awaiting_plan_approval`, `GET/POST /api/runs/{id}/plan`, OWASP ASI01-fenced inline plan comments), Live Director Steer (`POST /api/sessions/steer`), **counterfactual `state_patches` Fork** & **node breakpoints** (`pause_before`, `GET/POST /api/runs/{id}/breakpoint`), **Races (Best-of-N) side-by-side diff picker** (`GET /api/races`, `POST /api/races/{id}/pick`), offline `.html` Audit Snapshot export, opt-in desktop alerts, 30-day burn projection alerts, co-hosted Streamable HTTP MCP (`/mcp`), A2A Agent Card (`securitySchemes`) & interactive JSON-RPC/SSE tester (`POST /api/a2a/rpc` with `message/stream`, `tasks/resubscribe`, resumable `input-required`, and SQLite `a2a_tasks` persistence), AG-UI SSE (`GET /api/ag-ui/stream`), and concurrent HMAC HITL callbacks with durable `suspended_runs` auto-resume (`POST /api/hitl/callback`). Speak **MCP `2025-11-25`** (14 tools with `ToolAnnotations`, SEP-1686 async `tasks/{get,result,list,cancel}`, 5 resources/templates, prompts, Form + URL `elicitation/create`, `MCP-Protocol-Version`, RFC 9728 `/.well-known/oauth-protected-resource`, `isLocalhostHost` DNS-rebinding guard) over stdio or HTTP, and **ACP** over stdio for Zed, JetBrains, and Neovim. See [`docs/web-dashboard.md`](docs/web-dashboard.md), [`docs/mcp-server.md`](docs/mcp-server.md), and [`docs/acp.md`](docs/acp.md).
 - **Bi-temporal memory, universal embeddings, CI-grade evals, GEPA `uta optimize` & `steer` v1 + full LSP.** Store bi-temporal institutional facts (`uta memory list|add|supersede|forget|dream`) indexed by FTS5/BM25 (with external-content delete/reindex consistency) + `sqlite-vec` KNN powered by Gemini, OpenAI, Nebius, or Ollama embeddings (`embed.go` — [`docs/memory.md`](docs/memory.md)), coordinate parallel workers via `whiteboard_write`/`whiteboard_read`/`memory_recall` ([`docs/memory-rag.md`](docs/memory-rag.md)), convene N-agent councils (`uta discuss --council`), distill passing runs into `SKILL.md` playbooks (`uta skills crystallize`), run CI-grade regression evals (`uta eval --trials --baseline --max-cost-delta --format markdown`, `judge:` rubrics, sandboxed `gate:`, and `uta eval export` — [`docs/eval.md`](docs/eval.md)), evolve `MissionProfile` guardrails along the Pareto frontier (`uta optimize`), and author statically checked `steer` v1 missions (`context load`, bounded unjudged `recall`, dynamic `par for`, `dedupe`/`split_lines`/`recall_memory`, `@k`/`@{Lens}` verification refinements) backed by a full stdio LSP (`uta mission lsp` — [`docs/steer.md`](docs/steer.md)).
 
 ## Install
@@ -61,7 +63,7 @@ go install github.com/unleashtheagents/uta/cmd/uta@latest
 ```sh
 uta quickstart --non-interactive       # inspect repo stack, verify gate, ready agents & 3 tailored starter missions
 uta demo                               # offline tour (zero keys, zero network, isolated temp DB, ~/.uta untouched)
-uta demo --web --open                  # explore the 10-view Web Control Plane populated with offline demo data
+uta demo --web --open                  # explore the 11-view Web Control Plane populated with offline demo data
 uta demo --instant --json              # zero-delay structured JSON tour for scripts & CI
 uta demo --record --fast               # opt-in: persist a hash-chained demo trajectory into your local ~/.uta store
 uta setup                              # optional 1-minute wizard: Nebius Token Factory key, daily USD cap, optional Tavily key
@@ -117,10 +119,27 @@ uta pr sync --verify 'go test ./...' --reply          # resolve PR review thread
 uta pr watch --mode dev --reviews --reply-reviews --verify 'go test ./...'
 uta issue run 42 --verify 'go test ./...' --dry-run   # OWASP ASI01 nonce-fenced GitHub Issue-to-PR preview
 uta issue run 42 --worker claude --verify 'go test ./...' --draft
+uta issue run ENG-123 --tracker linear --verify 'go test ./...' --dry-run   # multi-tracker: github|gitlab|linear|jira
 uta shell                                             # interactive shell: Tab completion, /steer, /studio, /direct, @agent, @file
 
-# Control plane: 10-view Web UI, ACP IDE server, MCP 2025-11-25, HITL webhooks, OTel presets & Ed25519 ledger
-uta serve --web --open --demo --port 8080             # 10-view Web Control Plane + /mcp + /api/a2a/rpc + /api/ag-ui/stream
+# Cloud/microVM runners, session teleport, detached daemon, CRON_TZ automations & headless CDP browser check
+uta teleport runners                                  # probe local, docker-sbx, sprites, e2b & ssh runner capabilities
+uta run -g "run full race suite" --runner docker-sbx -y
+uta teleport export latest -o handoff.tar.gz          # secret-redacted, SHA-256-checksummed session + git patch bundle
+uta teleport import handoff.tar.gz --apply-patch      # zip-slip hardened import + atomic git apply
+uta daemon start                                      # start detached crash-proof background daemon (256 KiB ring buffer)
+uta daemon spawn --name build -- go test -race ./...  # spawn detached ring-buffered session host
+uta daemon ps                                         # list daemon session hosts (`uta attach <host-id>`, Ctrl+] detach)
+uta attach <host-id>                                  # live SSE stream + ledger-sealed keystroke input
+uta automations list                                  # inspect user + trust-gated .uta/automations.yaml CRON_TZ rules
+uta automations validate                              # validate cron expressions, trackers & action schemas
+uta automations watch --once --dry-run                # evaluate one CRON_TZ / tracker tick
+uta automations queue                                 # inspect <stateDir>/automations/queue.json (synced with #/board)
+uta browser check http://127.0.0.1:3000 --assert-selector "#app" --fail-on-console --fail-on-network
+
+# Control plane: 11-view Web UI + PWA/QR pairing, ACP IDE server, MCP 2025-11-25, HITL webhooks, OTel presets & Ed25519 ledger
+uta serve --web --open --demo --port 8080             # 11-view Web Control Plane + #/board + /preview/{id}/ + /mcp + A2A + AG-UI
+uta serve --web --pair --port 8080                    # installable Mobile PWA with single-use terminal QR pairing
 uta serve --acp                                       # Agent Client Protocol server for Zed, JetBrains & Neovim
 uta serve --print-acp-config zed                      # print ready-to-paste ACP editor config (zed|jetbrains|neovim)
 uta serve --mcp-http --port 8081                      # standalone MCP 2025-11-25 Streamable HTTP at http://127.0.0.1:8081/mcp
@@ -245,7 +264,7 @@ $ uta run -g "add token-bucket rate limiting and race tests" --plan --auto-isola
 [uta] session 4f6c1b2a status=completed subtasks=3 duration=6s tokens=11,420 cost=$0.0058
 ```
 
-Run `uta dash` for the terminal multi-mode dashboard, or `uta serve --web --open` for the 10-view browser control plane.
+Run `uta dash` for the terminal multi-mode dashboard, or `uta serve --web --open` for the 11-view browser control plane.
 
 ## Zero-Config Endpoints (`kind: openai`) & Downstream ACP Agents (`kind: acp`)
 
@@ -280,7 +299,7 @@ uta run -f uta.yaml -y                                # run declarative DAG work
 
 For statically checked, budget-linear multi-agent programs with `context load`, bounded `recall`, dynamic `par for x in expr`, `dedupe` / `split_lines` / `recall_memory`, `judge … require k of n` (`@k` / `@{Lens}` refinements), `gate choose` + `if/else`, zero-token golden-journal tests (`uta mission test`), and full LSP (`uta mission lsp`), see [`docs/quickstart-and-templates.md`](docs/quickstart-and-templates.md) and [`docs/steer.md`](docs/steer.md).
 
-## Protocol Integrations: 10-View Web Control Plane, MCP `2025-11-25`, ACP & A2A
+## Protocol Integrations: 11-View Web Control Plane, Mobile PWA, MCP `2025-11-25`, ACP & A2A
 
 `uta` speaks all four standard agent/UI protocols from a single binary:
 
@@ -295,20 +314,25 @@ uta serve --print-mcp-config claude-code > .mcp.json
 uta serve --print-mcp-config cursor      > ~/.cursor/mcp.json
 uta serve --mcp-http --port 8081
 
-# 3. 10-View Web Control Plane + co-hosted /mcp + A2A (/api/a2a/rpc) + AG-UI (/api/ag-ui/stream)
+# 3. 11-View Web Control Plane + #/board Kanban + /preview/{id}/ + Mobile PWA QR pairing + /mcp + A2A + AG-UI
 uta serve --web --open --port 8080
+uta serve --web --pair --port 8080
 ```
 
-Full guides: [`docs/web-dashboard.md`](docs/web-dashboard.md), [`docs/race-and-plan.md`](docs/race-and-plan.md), [`docs/hooks-and-swarm.md`](docs/hooks-and-swarm.md), [`docs/mcp-server.md`](docs/mcp-server.md), [`docs/acp.md`](docs/acp.md), [`docs/otel-export.md`](docs/otel-export.md), and [`STATUS-AGENTIC-OS.md`](STATUS-AGENTIC-OS.md).
+Full guides: [`docs/web-dashboard.md`](docs/web-dashboard.md), [`docs/cloud-and-daemon.md`](docs/cloud-and-daemon.md), [`docs/automations-and-preview.md`](docs/automations-and-preview.md), [`docs/race-and-plan.md`](docs/race-and-plan.md), [`docs/hooks-and-swarm.md`](docs/hooks-and-swarm.md), [`docs/mcp-server.md`](docs/mcp-server.md), [`docs/acp.md`](docs/acp.md), [`docs/otel-export.md`](docs/otel-export.md), and [`STATUS-AGENTIC-OS.md`](STATUS-AGENTIC-OS.md).
 
 ## Layout
 
 ```text
 cmd/uta/                  # thin entrypoint
-internal/cli/             # cobra commands (`quickstart`, `templates`, `demo`, `run`, `race`, `plan`, `hooks`, `optimize`, `issue`, `pr`, `hitl`, `ledger`, `memory`, `eval`, `skills`, `mission`, `serve`), Plan Studio, multi-lane TUI
-internal/web/             # standalone 10-view embedded web cockpit (Web Plan Studio, counterfactual state-patch fork & breakpoints, Races diff picker, /mcp, A2A, AG-UI)
+internal/cli/             # cobra commands (`quickstart`, `templates`, `demo`, `run`, `race`, `plan`, `hooks`, `teleport`, `daemon`, `attach`, `automations`, `browser`, `optimize`, `issue`, `pr`, `hitl`, `ledger`, `memory`, `eval`, `skills`, `mission`, `serve`), Plan Studio, multi-lane TUI
+internal/web/             # standalone 11-view embedded web cockpit + Mobile PWA/QR pairing (`#/board` Kanban & automation queue, `/preview/{id}/` reverse proxy, Web Terminal VT drawer, Web Plan Studio, counterfactual fork & breakpoints, Races diff picker, /mcp, A2A, AG-UI)
+internal/daemon/          # crash-proof local control daemon, detached session hosts, 256 KiB ring-buffer SSE fan-out, macOS caffeinate sleep guard & ledger-sealed keystroke auditing
+internal/trackers/        # multi-tracker adapters (GitHub, GitLab, Linear, Jira + ADF, inbound Slack HMAC-SHA256 + 5m replay defense) with OWASP ASI01 fencing
+internal/automations/     # trust-gated `.uta/automations.yaml`, pure-Go 5-field `CRON_TZ` scheduler & atomic `<stateDir>/automations/queue.json` review queue
+internal/browser/         # zero-dependency pure-Go loopback RFC 6455 WebSocket & headless Chrome CDP verification gate (`uta browser check`)
 internal/templates/       # 6 embedded multi-agent coordinator recipes (`pr-review`, `bug-hunt`, `test-gen`, `security-audit`, `refactor-safe`, `council-adr`) in YAML & .steer
-internal/engine/          # supervisor — repo-map scout planner, pre-flight grill/plan artifacts, cross-vendor Best-of-N race, goal-loop Stop gate, ephemeral uta_board peer mailbox, state patches & node breakpoints, live steering & UTA_REPLAN:, auto-isolation & CoW hydration, Merge Referee, steer v1 walk
+internal/engine/          # supervisor — repo-map scout planner, pre-flight grill/plan artifacts, cross-vendor Best-of-N race, goal-loop Stop gate, ephemeral uta_board peer mailbox, state patches & node breakpoints, live steering & UTA_REPLAN:, auto-isolation & CoW hydration, Merge Referee, `teleport` bundles, steer v1 walk
 internal/hooks/           # universal runtime lifecycle hooks (~/.uta/hooks.json + trust-gated repo hooks), SSRF/DNS-rebinding guard, Claude PreToolUse compiler, composable blocking & parallel tripwire middleware
 internal/optimize/        # GEPA-inspired reflective trajectory signal mining, Pareto frontier scoring & MissionProfile patcher (`uta optimize`)
 internal/steer/           # steer v1 language lexer, parser, static checker (`context load`, `recall`, `@k`/`@{Lens}`, dynamic `par for`, combinators), formatter, JSON schema, AST inspector
@@ -325,13 +349,13 @@ internal/memory/          # bi-temporal facts, hybrid FTS5/BM25 (external-conten
 internal/whiteboard/      # SQLite-backed inter-agent shared blackboard, live steering mailbox & cross-vendor peer mailbox (`0015`)
 internal/skills/          # cross-ecosystem AGENTS.md / CLAUDE.md / GEMINI.md / SKILL.md discovery & `uta skills crystallize`
 internal/eval/            # CI-grade eval runner (`--trials` pass@k/pass^k, `--baseline`, `--max-cost-delta`, `judge:` rubrics, sandboxed `gate:`) & `uta eval export`
-internal/workspace/       # per-subtask git worktrees: private-index snapshot, .worktreeinclude + CoW hydration, 3-way merge back, cleanup
+internal/workspace/       # per-subtask git worktrees (private-index snapshot, .worktreeinclude + CoW hydration, 3-way merge), content-hashed `.uta/workspace.yaml` lifecycle & `DevServerManager`
 internal/trajectory/      # fan-out event bus + SQLite recorder
 internal/otel/            # OTLP/JSON GenAI + OpenInference child spans, presets (`langfuse`, `braintrust`, `arize`, `otlp`) & live async `StreamExporter`
 internal/store/           # pure-Go WAL SQLite + sqlite-vec + content-addressed SHA-256 blobs + per-session Surface
 internal/ledger/          # SHA-256 hash chain, detached Ed25519 signing (`keygen`/`sign`), & EU AI Act / NIST AI 600-1 / SOC 2 compliance packs (`docs/ledger.md`)
 internal/verifyguard/     # anti-tamper guard keeping repair turns from weakening tests, lint, or CI config (`docs/verify-guard.md`)
-internal/sandbox/         # macOS Seatbelt + Linux bubblewrap command confinement, path rules & secret-env filtering (`docs/sandbox.md`)
+internal/sandbox/         # macOS Seatbelt + Linux bubblewrap confinement, path rules, secret-env filtering & pluggable `Runner` backends (`local`, `docker-sbx`, `sprites`, `e2b`, `ssh` — `docs/sandbox.md`, `docs/cloud-and-daemon.md`)
 internal/sentinel/        # live trajectory anomaly, loop, error-rate & wall-clock watchdog
 internal/shadow/          # git-initialized sandbox profile replay & billed-token drift evaluation
 internal/ghpr/            # GitHub PR creation, stacked PR chains (`pr --stack` / `pr stack`), review thread sync (`pr sync`) & CI watch (`pr watch`)
